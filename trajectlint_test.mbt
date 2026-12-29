@@ -159,3 +159,18 @@ test "markdown reporter renders verdict and diagnostics cleanly" {
     Err(e) => fail(e)
   }
 }
+
+///|
+test "json reporter emits valid structured json with escaped findings" {
+  let bad =
+    #|{"id":"json_rep","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Hi"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:02Z","content":"Path C:\\Users\\dev\\a.txt","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(bad) {
+    Ok(rep) => {
+      let js = @trajectlint.render_json(rep)
+      assert_true(js.contains("\"verdict\":\"HOLD\""))
+      assert_true(js.contains("\"p0_count\":1"))
+      assert_true(js.contains("R06-PII-PATH"))
+    }
+    Err(e) => fail(e)
+  }
+}
