@@ -140,3 +140,44 @@ test('recursive JSON values, unclosed containers, log URLs, and Bearer log conte
   const logOut = JSON.parse(readFileSync(logDest, 'utf8')).turns[1].tool_calls[1].error_snippet
   assert.equal(logOut, 'request=https://example.invalid/lookup/[REDACTED_IP] [REDACTED_SECRET] expired')
 })
+
+test('quarter14 regressions: partial masks, escaped JSON keys, and short pins leave zero disk residual', t => {
+  const dir = mkdtempSync(join(tmpdir(),'trajectlint-q14-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+
+  // 1. Partial mask, escaped key, and short pin must be caught, redacted, and leave zero residual on disk
+  for (const [tag, field, snippet, marker, check] of [
+    ['partial-mask', 'error_snippet', '{"api_key":"[REDACTED]TEST-A2"}', 'TEST-A2', v => assert.equal(JSON.parse(v).api_key, '[REDACTED_SECRET]')],
+    ['escaped-key', 'error_snippet', '{"api\\u005fkey":"TEST-A3"}', 'TEST-A3', v => assert.equal(JSON.parse(v)['api_key'], '[REDACTED_SECRET]')],
+    ['short-pin', 'error_snippet', 'password=527', '527', v => assert.equal(v, '[REDACTED_SECRET]')],
+    ['short-pin-url', 'url', 'https://example.invalid/?password=527&view=a', '527', v => assert.equal(v, 'https://example.invalid/?password=[REDACTED_SECRET]&view=a')],
+  ]) {
+    const dest = join(dir, tag + '.jsonl')
+    const row = JSON.parse(sample)
+    row.turns[1].tool_calls[1].error_snippet = 'HTTP 404'
+    row.turns[1].tool_calls[1][field] = snippet
+    const p = spawnSync(process.execPath, ['cli.mjs', '-', '--redact', dest], {input: JSON.stringify(row), encoding: 'utf8'})
+    assert.equal(p.status, 0, p.stdout + p.stderr)
+    assert.ok(!(p.stdout + p.stderr).includes(marker))
+    const report = JSON.parse(p.stdout)
+    assert.equal(report.before.verdict, 'HOLD')
+    assert.equal(report.after.verdict, 'GO')
+    assert.equal(report.written, true)
+    const rawOut = readFileSync(dest, 'utf8')
+    assert.ok(!rawOut.includes(marker))
+    const parsedOut = JSON.parse(rawOut).turns[1].tool_calls[1][field]
+    check(parsedOut)
+  }
+
+  // 2. Unclosed container under an escaped sensitive key must HOLD and refuse to write
+  const openDest = join(dir, 'escaped-open.jsonl')
+  const openRow = JSON.parse(sample)
+  openRow.turns[1].tool_calls[1].error_snippet = '{"api\\u005fkey":{"slot":"TEST-A9"'
+  const openP = spawnSync(process.execPath, ['cli.mjs', '-', '--redact', openDest], {input: JSON.stringify(openRow), encoding: 'utf8'})
+  assert.equal(openP.status, 1, openP.stdout + openP.stderr)
+  assert.ok(!(openP.stdout + openP.stderr).includes('TEST-A9'))
+  const openReport = JSON.parse(openP.stdout)
+  assert.equal(openReport.verdict, 'HOLD')
+  assert.equal(openReport.written, false)
+  assert.equal(existsSync(openDest), false)
+})

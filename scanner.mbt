@@ -476,8 +476,10 @@ fn is_placeholder_secret(val : String) -> Bool {
   v == "redacted" ||
   v == "[redacted]" ||
   v == "[redacted_secret]" ||
-  v == "<redacted>" ||
-  v.has_prefix("[redacted")
+  v == "[redacted_ip]" ||
+  v == "[redacted_email]" ||
+  v == "[redacted_path]" ||
+  v == "<redacted>"
 }
 
 ///|
@@ -782,6 +784,137 @@ fn scan_json_value(
 }
 
 ///|
+fn hex_digit_val(c : Char) -> Int32? {
+  if c >= '0' && c <= '9' {
+    Some(c.to_int() - '0'.to_int())
+  } else if c >= 'a' && c <= 'f' {
+    Some(c.to_int() - 'a'.to_int() + 10)
+  } else if c >= 'A' && c <= 'F' {
+    Some(c.to_int() - 'A'.to_int() + 10)
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_hex4(chars : Array[Char], pos : Int32) -> Int32? {
+  if pos + 4 > chars.length() {
+    return None
+  }
+  let mut val = 0
+  for i = 0; i < 4; i = i + 1 {
+    match hex_digit_val(chars[pos + i]) {
+      Some(d) => val = (val << 4) | d
+      None => return None
+    }
+  }
+  Some(val)
+}
+
+///|
+/// Decode an RFC 8259 JSON key string starting at `quote_pos` (`chars[quote_pos] == '"'`).
+/// Supports all standard escapes including `\uXXXX` (case-insensitive hex) and UTF-16
+/// surrogate pairs. Caps raw scan length at 256 chars and decoded length at 64 chars.
+/// Returns `(decoded_key, closing_quote_index, ok)`.
+fn decode_json_key_string(
+  chars : Array[Char],
+  quote_pos : Int32,
+) -> (String, Int32, Bool) {
+  let n = chars.length()
+  if quote_pos >= n || chars[quote_pos] != '"' {
+    return ("", quote_pos, false)
+  }
+  let buf = StringBuilder()
+  let mut p = quote_pos + 1
+  let mut decoded_len = 0
+  while p < n && p - (quote_pos + 1) <= 256 {
+    let c = chars[p]
+    if c == '"' {
+      return (buf.to_string(), p, true)
+    }
+    if c.to_int() < 0x20 {
+      return ("", p, false)
+    }
+    if c == '\\' {
+      if p + 1 >= n {
+        return ("", p, false)
+      }
+      let esc = chars[p + 1]
+      match esc {
+        '"' => {
+          buf.write_char('"')
+          p = p + 2
+        }
+        '\\' => {
+          buf.write_char('\\')
+          p = p + 2
+        }
+        '/' => {
+          buf.write_char('/')
+          p = p + 2
+        }
+        'b' => {
+          buf.write_char('\u{08}')
+          p = p + 2
+        }
+        'f' => {
+          buf.write_char('\u{0C}')
+          p = p + 2
+        }
+        'n' => {
+          buf.write_char('\n')
+          p = p + 2
+        }
+        'r' => {
+          buf.write_char('\r')
+          p = p + 2
+        }
+        't' => {
+          buf.write_char('\t')
+          p = p + 2
+        }
+        'u' =>
+          match parse_hex4(chars, p + 2) {
+            Some(u1) =>
+              if u1 >= 0xD800 && u1 <= 0xDBFF {
+                if p + 11 < n && chars[p + 6] == '\\' && chars[p + 7] == 'u' {
+                  match parse_hex4(chars, p + 8) {
+                    Some(u2) =>
+                      if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                        let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                        buf.write_char(Int32::unsafe_to_char(cp))
+                        p = p + 12
+                      } else {
+                        return ("", p, false)
+                      }
+                    None => return ("", p, false)
+                  }
+                } else {
+                  return ("", p, false)
+                }
+              } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                return ("", p, false)
+              } else {
+                buf.write_char(Int32::unsafe_to_char(u1))
+                p = p + 6
+              }
+            None => return ("", p, false)
+          }
+        _ => return ("", p, false)
+      }
+    } else {
+      buf.write_char(c)
+      p = p + 1
+    }
+    decoded_len = decoded_len + 1
+    if decoded_len > 64 {
+      return ("", p, false)
+    }
+  }
+  ("", p, false)
+}
+
+///|
 /// Unified structured secret scanner for JSON (recursive values), HTTP headers, and query params.
 /// Shares a single parse pass for span detection, redaction, and uncertain-boundary signaling.
 fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
@@ -790,52 +923,42 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
   let mut uncertain = false
   let mut i = 0
   while i < n {
-    // Pattern A: JSON quoted key "key" <ws> : <ws> <json_value>
+    // Pattern A: JSON quoted key "key" <ws> : <ws> <json_value> (with RFC 8259 key decoding)
     if chars[i] == '"' {
-      let k_start = i + 1
-      let mut k_end = k_start
-      while k_end < n &&
-            chars[k_end] != '"' &&
-            chars[k_end] != '\n' &&
-            k_end - k_start < 48 {
-        k_end = k_end + 1
-      }
-      if k_end < n && chars[k_end] == '"' {
-        let key = chars_slice(chars, k_start, k_end)
-        if is_sensitive_key_name(key) {
-          let mut p = k_end + 1
+      let (key, k_end, key_ok) = decode_json_key_string(chars, i)
+      if key_ok && k_end < n && is_sensitive_key_name(key) {
+        let mut p = k_end + 1
+        while p < n && is_json_ws(chars[p]) {
+          p = p + 1
+        }
+        if p < n && chars[p] == ':' {
+          p = p + 1
           while p < n && is_json_ws(chars[p]) {
             p = p + 1
           }
-          if p < n && chars[p] == ':' {
-            p = p + 1
-            while p < n && is_json_ws(chars[p]) {
-              p = p + 1
+          let val_spans : Array[StructuredSpan] = []
+          let (next_pos, ok) = scan_json_value(chars, p, key, val_spans, 0)
+          if ok {
+            for vi = 0; vi < val_spans.length(); vi = vi + 1 {
+              found.push(val_spans[vi])
             }
-            let val_spans : Array[StructuredSpan] = []
-            let (next_pos, ok) = scan_json_value(chars, p, key, val_spans, 0)
-            if ok {
-              for vi = 0; vi < val_spans.length(); vi = vi + 1 {
-                found.push(val_spans[vi])
-              }
-              i = next_pos
-              continue
-            } else {
-              // Unclosed string/array/object or malformed JSON value under sensitive key:
-              // mark uncertain so audit/CLI enforces conservative HOLD and refuses to write.
-              uncertain = true
-              if p < n {
-                found.push({
-                  start: p,
-                  end: n,
-                  key,
-                  value: chars_slice(chars, p, n),
-                  replacement: "[REDACTED_SECRET]",
-                })
-              }
-              i = n
-              continue
+            i = next_pos
+            continue
+          } else {
+            // Unclosed string/array/object or malformed JSON value under sensitive key:
+            // mark uncertain so audit/CLI enforces conservative HOLD and refuses to write.
+            uncertain = true
+            if p < n {
+              found.push({
+                start: p,
+                end: n,
+                key,
+                value: chars_slice(chars, p, n),
+                replacement: "[REDACTED_SECRET]",
+              })
             }
+            i = n
+            continue
           }
         }
       }
@@ -868,13 +991,21 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
         while p < n && chars[p] == ' ' {
           p = p + 1
         }
+        let ws_before_sep = p > k_end
         if p < n && (chars[p] == '=' || chars[p] == ':') {
           let sep = chars[p]
           p = p + 1
+          let after_sep_pos = p
           while p < n && (chars[p] == ' ' || chars[p] == '\t') {
             p = p + 1
           }
+          let ws_after_sep = p > after_sep_pos
           let quoted = p < n && (chars[p] == '"' || chars[p] == '\'')
+          // Preserve empty prose assignments like "Set api_key= in this example." (R04b)
+          if sep == '=' && !ws_before_sep && ws_after_sep && !quoted {
+            i = p
+            continue
+          }
           let qchar = if quoted { chars[p] } else { ' ' }
           if quoted {
             p = p + 1
@@ -895,7 +1026,9 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
                 c == '\'' ||
                 c == '#' ||
                 c == ')' ||
-                c == ',' {
+                c == ',' ||
+                c == ';' ||
+                c == '}' {
                 break
               }
             } else if c == '\n' ||
@@ -910,7 +1043,7 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
             p = p + 1
           }
           let val = chars_slice(chars, v_start, p).trim().to_owned()
-          if val.length() >= 4 && !is_placeholder_secret(val) {
+          if val.length() >= 1 && !is_placeholder_secret(val) {
             let is_url_query = k_start > 0 &&
               (chars[k_start - 1] == '?' || chars[k_start - 1] == '&')
             let rep_s = if is_url_query { v_start } else { k_start }

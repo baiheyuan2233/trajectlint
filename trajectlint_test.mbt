@@ -658,3 +658,87 @@ test "P0: prefixed log URLs with IPv4 and Bearer credentials followed by prose a
     0,
   )
 }
+
+///|
+test "P0 regression: partial redacted placeholders must be caught while exact placeholders stay intact" {
+  // Partial masks with appended content must be flagged and redacted
+  let partial_a = "{\"api_key\":\"[REDACTED]TEST-A2\"}"
+  assert_true(@trajectlint.find_secret_leaks(partial_a).length() >= 1)
+  let out_a = @trajectlint.redact_sensitive(partial_a)
+  assert_eq(out_a, "{\"api_key\":\"[REDACTED_SECRET]\"}")
+  assert_true(!out_a.contains("TEST-A2"))
+  assert_eq(@trajectlint.find_secret_leaks(out_a).length(), 0)
+
+  let partial_b = "{\"api_key\":\"[REDACTED_SECRET]suffix\"}"
+  assert_true(@trajectlint.find_secret_leaks(partial_b).length() >= 1)
+  let out_b = @trajectlint.redact_sensitive(partial_b)
+  assert_eq(out_b, "{\"api_key\":\"[REDACTED_SECRET]\"}")
+  assert_true(!out_b.contains("suffix"))
+
+  // Exact complete placeholders and empty value remain preserved
+  for
+    safe in [
+      "{\"api_key\":\"[REDACTED_SECRET]\"}", "{\"api_key\":\"[REDACTED]\"}", "{\"api_key\":\"\"}",
+    ] {
+    assert_eq(@trajectlint.find_secret_leaks(safe).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(safe), safe)
+  }
+}
+
+///|
+test "P0 regression: RFC 8259 JSON-escaped sensitive keys are decoded before matching" {
+  // Lowercase hex escape, uppercase hex escape, and full key escape
+  for
+    sample in [
+      ("{\"api\\u005fkey\":\"TEST-A3\"}", "TEST-A3"),
+      ("{\"api\\u005Fkey\":\"TEST-A3\"}", "TEST-A3"),
+      (
+        "{\"\\u0061\\u0070\\u0069\\u005f\\u006b\\u0065\\u0079\":\"TEST-A3\"}", "TEST-A3",
+      ),
+    ] {
+    assert_true(@trajectlint.find_secret_leaks(sample.0).length() >= 1)
+    let clean = @trajectlint.redact_sensitive(sample.0)
+    assert_true(!clean.contains(sample.1))
+    assert_eq(@trajectlint.find_secret_leaks(clean).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(clean), clean)
+  }
+
+  // Escaped key with numeric value stays valid JSON string placeholder
+  let esc_num = "{\"api\\u005fkey\":12345}"
+  assert_true(@trajectlint.find_secret_leaks(esc_num).length() >= 1)
+  let esc_num_out = @trajectlint.redact_sensitive(esc_num)
+  assert_eq(esc_num_out, "{\"api\\u005fkey\":\"[REDACTED_SECRET]\"}")
+  assert_eq(@trajectlint.find_secret_leaks(esc_num_out).length(), 0)
+
+  // Escaped key with unclosed container must mark uncertain=true for conservative HOLD
+  let esc_unclosed = "{\"api\\u005fkey\":{\"slot\":\"TEST-A9\""
+  assert_true(@trajectlint.has_uncertain_redaction(esc_unclosed))
+}
+
+///|
+test "P0 regression: short values under explicit sensitive keys are protected without breaking empty example prose" {
+  for
+    pair in [
+      ("password=527", "527"),
+      ("password = 527", "527"),
+      ("password=\"527\"", "527"),
+      ("https://example.invalid/?password=527&view=a", "527"),
+      ("X-API-Key: 527", "527"),
+    ] {
+    assert_true(@trajectlint.find_secret_leaks(pair.0).length() >= 1)
+    let clean = @trajectlint.redact_sensitive(pair.0)
+    assert_true(!clean.contains(pair.1))
+    assert_eq(@trajectlint.find_secret_leaks(clean).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(clean), clean)
+  }
+
+  // Negative controls: empty assignment prose and safe placeholders remain untouched
+  for
+    safe in [
+      "Set api_key= in this example.", "password=", "password=null", "password=true",
+      "password=false", "password=[REDACTED]",
+    ] {
+    assert_eq(@trajectlint.find_secret_leaks(safe).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(safe), safe)
+  }
+}
