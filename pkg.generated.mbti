@@ -26,6 +26,8 @@ pub fn find_local_path_leaks(String) -> Array[String]
 
 pub fn find_secret_leaks(String) -> Array[String]
 
+pub fn find_structured_secrets(String) -> Array[(String, String)]
+
 pub fn has_nav_chrome_pollution(String) -> Bool
 
 pub fn has_truncation_marker(String) -> Bool

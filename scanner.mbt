@@ -44,7 +44,6 @@ pub fn content_fingerprint(s : String) -> String {
 }
 
 ///|
-/// Helper: ASCII lowercase conversion for case-insensitive matching.
 fn to_ascii_lower(s : String) -> String {
   let chars = s.to_array()
   let buf = StringBuilder()
@@ -60,13 +59,11 @@ fn to_ascii_lower(s : String) -> String {
 }
 
 ///|
-/// Helper: check if `haystack` contains `needle` (case-insensitive for ASCII).
 fn contains_ci(haystack : String, needle : String) -> Bool {
   to_ascii_lower(haystack).contains(to_ascii_lower(needle))
 }
 
 ///|
-/// Helper: slice Char array [start, end) into String.
 fn chars_slice(chars : Array[Char], start : Int32, end : Int32) -> String {
   let s = if start < 0 { 0 } else { start }
   let e = if end > chars.length() { chars.length() } else { end }
@@ -78,17 +75,100 @@ fn chars_slice(chars : Array[Char], start : Int32, end : Int32) -> String {
 }
 
 ///|
-/// Check if the preceding context before an `a.b.c.d` token indicates an RFC section
-/// number or software version string (e.g. "Section 5.3.2.1", "RFC 9110 5.3.2.1",
-/// "Chrome/132.0.6793.0", "v1.2.3.4") rather than a real IPv4 address.
+fn is_ascii_alpha(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+///|
+fn is_ascii_alnum(c : Char) -> Bool {
+  is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+///|
+fn starts_with_ci_at(
+  chars : Array[Char],
+  pos : Int32,
+  prefix : Array[Char],
+) -> Bool {
+  if pos + prefix.length() > chars.length() {
+    return false
+  }
+  for i = 0; i < prefix.length(); i = i + 1 {
+    let a = chars[pos + i]
+    let b = prefix[i]
+    let la = if a >= 'A' && a <= 'Z' {
+      Int32::unsafe_to_char(a.to_int() + 32)
+    } else {
+      a
+    }
+    let lb = if b >= 'A' && b <= 'Z' {
+      Int32::unsafe_to_char(b.to_int() + 32)
+    } else {
+      b
+    }
+    if la != lb {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Apply non-overlapping `(start, end, replacement)` spans onto `chars`.
+/// Spans are sorted by start index; overlapping spans are merged/skipped safely.
+fn apply_spans(
+  chars : Array[Char],
+  spans : Array[(Int32, Int32, String)],
+) -> String {
+  if spans.length() == 0 {
+    return chars_slice(chars, 0, chars.length())
+  }
+  // Simple insertion sort by (start asc, end desc)
+  for i = 1; i < spans.length(); i = i + 1 {
+    let cur = spans[i]
+    let mut j = i - 1
+    while j >= 0 &&
+          (spans[j].0 > cur.0 || (spans[j].0 == cur.0 && spans[j].1 < cur.1)) {
+      spans[j + 1] = spans[j]
+      j = j - 1
+    }
+    spans[j + 1] = cur
+  }
+  let buf = StringBuilder()
+  let mut cursor = 0
+  for i = 0; i < spans.length(); i = i + 1 {
+    let (s, e, rep) = spans[i]
+    if s < cursor || s >= e {
+      continue
+    }
+    for k = cursor; k < s; k = k + 1 {
+      buf.write_char(chars[k])
+    }
+    buf.write_string(rep)
+    cursor = e
+  }
+  for k = cursor; k < chars.length(); k = k + 1 {
+    buf.write_char(chars[k])
+  }
+  buf.to_string()
+}
+
+///|
+/// Check immediate preceding context before an `a.b.c.d` token.
+/// Only treats it as a benign section/version when the *immediately* preceding word
+/// is a section/version marker (so "Section 5.3.2.1 IP 5.3.2.1" preserves the first
+/// and still flags the second!).
 fn is_benign_dotted_quad(
   chars : Array[Char],
   start : Int32,
   octets : Array[Int32],
 ) -> Bool {
-  let prefix_start = if start >= 24 { start - 24 } else { 0 }
+  if octets[0] == 0 {
+    return true
+  }
+  // Check tight suffix immediately before start (ignoring single space/slash)
+  let prefix_start = if start >= 12 { start - 12 } else { 0 }
   let prefix = to_ascii_lower(chars_slice(chars, prefix_start, start))
-  // Version prefixes immediately preceding the number
   if prefix.has_suffix("v") ||
     prefix.has_suffix("v.") ||
     prefix.has_suffix("chrome/") ||
@@ -96,32 +176,23 @@ fn is_benign_dotted_quad(
     prefix.has_suffix("version ") ||
     prefix.has_suffix("ver ") ||
     prefix.has_suffix("release ") ||
-    prefix.has_suffix("build ") {
-    return true
-  }
-  // RFC / spec section references
-  if prefix.contains("section ") ||
-    prefix.contains("sec. ") ||
-    prefix.contains("clause ") ||
-    prefix.contains("appendix ") ||
-    prefix.contains("rfc ") ||
-    prefix.contains("§") {
-    return true
-  }
-  // Leading 0 in first octet (e.g. 0.1.2.3 version) or all-small RFC outline numbers
-  if octets[0] == 0 {
+    prefix.has_suffix("build ") ||
+    prefix.has_suffix("section ") ||
+    prefix.has_suffix("sec. ") ||
+    prefix.has_suffix("clause ") ||
+    prefix.has_suffix("appendix ") ||
+    prefix.has_suffix("§") ||
+    prefix.has_suffix("§ ") {
     return true
   }
   false
 }
 
 ///|
-/// Scan text for real IPv4 addresses while ignoring RFC section numbers & versions.
-/// Returns all detected IPv4 strings.
-pub fn find_ipv4_leaks(text : String) -> Array[String] {
-  let chars = text.to_array()
+/// Internal span finder for IPv4 leaks: returns `(start, end, ip_string)`.
+fn find_ipv4_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
   let n = chars.length()
-  let leaks : Array[String] = []
+  let spans : Array[(Int32, Int32, String)] = []
   let mut i = 0
   while i < n {
     if is_ascii_digit(chars[i]) &&
@@ -151,7 +222,6 @@ pub fn find_ipv4_leaks(text : String) -> Array[String] {
           pos = pos + 1
         }
       }
-      // Ensure not followed by another dot+digit (e.g. 1.2.3.4.5 OID)
       if valid &&
         pos < n &&
         (
@@ -161,13 +231,12 @@ pub fn find_ipv4_leaks(text : String) -> Array[String] {
         valid = false
       }
       if valid && octets.length() == 4 {
-        // Ignore loopback 127.0.0.1 and documentation/example 0.0.0.0
         let is_loopback = octets[0] == 127 &&
           octets[1] == 0 &&
           octets[2] == 0 &&
           octets[3] == 1
         if !is_loopback && !is_benign_dotted_quad(chars, start, octets) {
-          leaks.push(chars_slice(chars, start, pos))
+          spans.push((start, pos, chars_slice(chars, start, pos)))
         }
         i = pos
         continue
@@ -175,49 +244,514 @@ pub fn find_ipv4_leaks(text : String) -> Array[String] {
     }
     i = i + 1
   }
-  leaks
+  spans
 }
 
 ///|
-/// Scan text for local filesystem path leaks (Windows / macOS / Linux home paths).
-pub fn find_local_path_leaks(text : String) -> Array[String] {
-  let patterns = [
-    "C:\\Users\\", "D:\\Users\\", "C:/Users/", "D:/Users/", "/Users/", "/home/",
+/// Scan text for real IPv4 addresses while ignoring RFC section numbers & versions.
+pub fn find_ipv4_leaks(text : String) -> Array[String] {
+  let spans = find_ipv4_spans(text.to_array())
+  let out : Array[String] = []
+  for i = 0; i < spans.length(); i = i + 1 {
+    out.push(spans[i].2)
+  }
+  out
+}
+
+///|
+fn is_path_hard_stop(c : Char) -> Bool {
+  c == '"' ||
+  c == '\'' ||
+  c == '`' ||
+  c == '\n' ||
+  c == '\r' ||
+  c == '\t' ||
+  c == ',' ||
+  c == ';' ||
+  c == ')' ||
+  c == ']' ||
+  c == '}' ||
+  c == '<' ||
+  c == '>' ||
+  c == '|' ||
+  c == '。' ||
+  c == '，' ||
+  c == '；' ||
+  c == '）'
+}
+
+///|
+fn scan_full_path_end(
+  chars : Array[Char],
+  start : Int32,
+  prefix_len : Int32,
+) -> Int32 {
+  let n = chars.length()
+  let mut pos = start + prefix_len
+  let mut last_non_space = pos
+  while pos < n {
+    let c = chars[pos]
+    if is_path_hard_stop(c) {
+      break
+    }
+    if c == ' ' {
+      let mut look = pos + 1
+      let mut has_path_continuation = false
+      let mut words_ahead = 0
+      while look < n && !is_path_hard_stop(chars[look]) && words_ahead < 4 {
+        let lc = chars[look]
+        if lc == '\\' || lc == '/' {
+          has_path_continuation = true
+          break
+        }
+        if lc == '.' && look + 1 < n && is_ascii_alpha(chars[look + 1]) {
+          has_path_continuation = true
+          break
+        }
+        if lc == ' ' {
+          words_ahead = words_ahead + 1
+        }
+        look = look + 1
+      }
+      if !has_path_continuation {
+        break
+      }
+    } else {
+      last_non_space = pos + 1
+    }
+    pos = pos + 1
+  }
+  last_non_space
+}
+
+///|
+fn find_local_path_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
+  let n = chars.length()
+  let hits : Array[(Int32, Int32, String)] = []
+  let prefixes : Array[Array[Char]] = [
+    "c:\\users\\".to_array(),
+    "d:\\users\\".to_array(),
+    "c:/users/".to_array(),
+    "d:/users/".to_array(),
+    "/users/".to_array(),
+    "/home/".to_array(),
   ]
-  let hits : Array[String] = []
-  for i = 0; i < patterns.length(); i = i + 1 {
-    let pat = patterns[i]
-    if contains_ci(text, pat) {
-      hits.push(pat)
+  let mut i = 0
+  while i < n {
+    let mut matched_len = 0
+    for pi = 0; pi < prefixes.length(); pi = pi + 1 {
+      let p = prefixes[pi]
+      if p[0] == '/' &&
+        i > 0 &&
+        (
+          is_ascii_alnum(chars[i - 1]) ||
+          chars[i - 1] == '.' ||
+          chars[i - 1] == ':'
+        ) {
+        continue
+      }
+      if starts_with_ci_at(chars, i, p) {
+        matched_len = p.length()
+        break
+      }
     }
+    if matched_len > 0 {
+      let end = scan_full_path_end(chars, i, matched_len)
+      hits.push((i, end, chars_slice(chars, i, end)))
+      i = if end > i { end } else { i + matched_len }
+      continue
+    }
+    i = i + 1
   }
   hits
 }
 
 ///|
-/// Scan text for common secret / API key / token leaks.
+/// Scan text for full local filesystem path leaks (including paths with spaces).
+pub fn find_local_path_leaks(text : String) -> Array[String] {
+  let spans = find_local_path_spans(text.to_array())
+  let out : Array[String] = []
+  for i = 0; i < spans.length(); i = i + 1 {
+    out.push(spans[i].2)
+  }
+  out
+}
+
+///|
+fn is_placeholder_secret(val : String) -> Bool {
+  let v = to_ascii_lower(val.trim().to_owned())
+  v == "" ||
+  v == "null" ||
+  v == "none" ||
+  v == "true" ||
+  v == "false" ||
+  v == "***" ||
+  v == "redacted" ||
+  v == "[redacted]" ||
+  v == "[redacted_secret]" ||
+  v == "<redacted>" ||
+  v.has_prefix("[redacted")
+}
+
+///|
+fn normalize_key(k : String) -> String {
+  to_ascii_lower(k).replace_all(old="-", new="_")
+}
+
+///|
+fn is_sensitive_key_name(raw_key : String) -> Bool {
+  let k = normalize_key(raw_key)
+  k == "api_key" ||
+  k == "apikey" ||
+  k == "x_api_key" ||
+  k == "access_token" ||
+  k == "refresh_token" ||
+  k == "auth_token" ||
+  k == "x_auth_token" ||
+  k == "id_token" ||
+  k == "client_secret" ||
+  k == "app_secret" ||
+  k == "secret_key" ||
+  k == "private_key" ||
+  k == "password" ||
+  k == "passwd" ||
+  k == "authorization" ||
+  k == "bearer_token" ||
+  k.has_suffix("_api_key") ||
+  k.has_suffix("_secret") ||
+  k.has_suffix("_token")
+}
+
+///|
+/// Internal structured secret finder returning `(replace_start, replace_end, key, val)`.
+/// For JSON/Query/Header, replaces either the value (JSON/Query) or whole assignment.
+fn find_structured_secret_spans(
+  chars : Array[Char],
+) -> Array[(Int32, Int32, String, String)] {
+  let n = chars.length()
+  let found : Array[(Int32, Int32, String, String)] = []
+  let mut i = 0
+  while i < n {
+    // Pattern A: JSON quoted key "key" : "value"
+    if chars[i] == '"' {
+      let k_start = i + 1
+      let mut k_end = k_start
+      while k_end < n &&
+            chars[k_end] != '"' &&
+            chars[k_end] != '\n' &&
+            k_end - k_start < 48 {
+        k_end = k_end + 1
+      }
+      if k_end < n && chars[k_end] == '"' {
+        let key = chars_slice(chars, k_start, k_end)
+        if is_sensitive_key_name(key) {
+          let mut p = k_end + 1
+          while p < n && (chars[p] == ' ' || chars[p] == '\t') {
+            p = p + 1
+          }
+          if p < n && chars[p] == ':' {
+            p = p + 1
+            while p < n && (chars[p] == ' ' || chars[p] == '\t') {
+              p = p + 1
+            }
+            if p < n && chars[p] == '"' {
+              let v_start = p + 1
+              let mut v_end = v_start
+              while v_end < n && chars[v_end] != '"' && chars[v_end] != '\n' {
+                if chars[v_end] == '\\' && v_end + 1 < n {
+                  v_end = v_end + 2
+                } else {
+                  v_end = v_end + 1
+                }
+              }
+              if v_end < n && chars[v_end] == '"' {
+                let val = chars_slice(chars, v_start, v_end)
+                if !is_placeholder_secret(val) {
+                  found.push((v_start, v_end, key, val))
+                }
+                i = v_end + 1
+                continue
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Pattern B: Unquoted key=value or Header: value
+    if is_ascii_alpha(chars[i]) &&
+      (
+        i == 0 ||
+        (
+          !is_ascii_alnum(chars[i - 1]) &&
+          chars[i - 1] != '_' &&
+          chars[i - 1] != '-'
+        )
+      ) {
+      let k_start = i
+      let mut k_end = i
+      while k_end < n &&
+            (
+              is_ascii_alnum(chars[k_end]) ||
+              chars[k_end] == '_' ||
+              chars[k_end] == '-'
+            ) &&
+            k_end - k_start < 40 {
+        k_end = k_end + 1
+      }
+      let key = chars_slice(chars, k_start, k_end)
+      if is_sensitive_key_name(key) && k_end < n {
+        let mut p = k_end
+        while p < n && chars[p] == ' ' {
+          p = p + 1
+        }
+        if p < n && (chars[p] == '=' || chars[p] == ':') {
+          let sep = chars[p]
+          p = p + 1
+          while p < n && (chars[p] == ' ' || chars[p] == '\t') {
+            p = p + 1
+          }
+          let quoted = p < n && (chars[p] == '"' || chars[p] == '\'')
+          let qchar = if quoted { chars[p] } else { ' ' }
+          if quoted {
+            p = p + 1
+          }
+          let v_start = p
+          while p < n {
+            let c = chars[p]
+            if quoted {
+              if c == qchar || c == '\n' {
+                break
+              }
+            } else if sep == '=' {
+              if c == '&' ||
+                c == ' ' ||
+                c == '\n' ||
+                c == '\r' ||
+                c == '"' ||
+                c == '\'' ||
+                c == '#' ||
+                c == ')' ||
+                c == ',' {
+                break
+              }
+            } else if c == '\n' ||
+              c == '\r' ||
+              c == ',' ||
+              c == ';' ||
+              c == '"' ||
+              c == '\'' ||
+              c == '}' {
+              break
+            }
+            p = p + 1
+          }
+          let val = chars_slice(chars, v_start, p).trim().to_owned()
+          if val.length() >= 4 && !is_placeholder_secret(val) {
+            // For standalone "api_key=sk-learn" / "X-API-Key: sk-learn", replace entire match
+            // when it's not part of a URL query; for URL query (?api_key=VAL&x=2), replace VAL
+            let is_url_query = k_start > 0 &&
+              (chars[k_start - 1] == '?' || chars[k_start - 1] == '&')
+            let rep_s = if is_url_query { v_start } else { k_start }
+            let rep_e = if quoted && p < n { p + 1 } else { p }
+            found.push((rep_s, rep_e, key, val))
+          }
+          i = if p > i { p } else { i + 1 }
+          continue
+        }
+      }
+    }
+    i = i + 1
+  }
+  found
+}
+
+///|
+/// Extract structured secret `(key, value)` pairs from JSON, HTTP headers, and query params.
+pub fn find_structured_secrets(text : String) -> Array[(String, String)] {
+  let spans = find_structured_secret_spans(text.to_array())
+  let out : Array[(String, String)] = []
+  for i = 0; i < spans.length(); i = i + 1 {
+    out.push((spans[i].2, spans[i].3))
+  }
+  out
+}
+
+///|
+/// Check if character continues a secret token (alnum, _, -, or '.' if followed by alnum).
+fn is_secret_token_char(chars : Array[Char], pos : Int32) -> Bool {
+  let c = chars[pos]
+  if is_ascii_alnum(c) || c == '_' || c == '-' {
+    return true
+  }
+  if c == '.' && pos + 1 < chars.length() && is_ascii_alnum(chars[pos + 1]) {
+    return true
+  }
+  false
+}
+
+///|
+/// Internal span finder for all secret leaks (PEM blocks, Bearer tokens, prefixed keys,
+/// and structured JSON/Header/Query secrets). Returns `(start, end, label)`.
+fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
+  let n = chars.length()
+  let spans : Array[(Int32, Int32, String)] = []
+
+  // 1. Full PEM private key blocks
+  let pem_begin = "-----BEGIN ".to_array()
+  let pem_end_marker = "PRIVATE KEY-----".to_array()
+  let mut i = 0
+  while i < n {
+    if starts_with_ci_at(chars, i, pem_begin) {
+      // Find matching -----END ... PRIVATE KEY-----
+      let mut p = i + pem_begin.length()
+      let mut found_end = -1
+      while p < n {
+        if starts_with_ci_at(chars, p, "-----END ".to_array()) {
+          let mut q = p + 9
+          while q < n && chars[q] != '\n' {
+            if starts_with_ci_at(chars, q, pem_end_marker) {
+              found_end = q + pem_end_marker.length()
+              break
+            }
+            q = q + 1
+          }
+          if found_end > 0 {
+            break
+          }
+        }
+        p = p + 1
+      }
+      if found_end > 0 {
+        spans.push((i, found_end, "PEM_PRIVATE_KEY"))
+        i = found_end
+        continue
+      } else {
+        // Partial PEM header without END still counts as a leak
+        let mut q = i
+        while q < n && chars[q] != '\n' {
+          q = q + 1
+        }
+        if contains_ci(chars_slice(chars, i, q), "PRIVATE KEY-----") {
+          spans.push((i, q, "PEM_PRIVATE_KEY"))
+          i = q
+          continue
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  // 2. Structured JSON / Header / Query secrets
+  let struct_spans = find_structured_secret_spans(chars)
+  for si = 0; si < struct_spans.length(); si = si + 1 {
+    let (s, e, k, _) = struct_spans[si]
+    spans.push((s, e, "structured:" + k))
+  }
+
+  // 3. Standalone "Bearer <token>" (outside already-captured spans)
+  let bearer_kw = "bearer ".to_array()
+  i = 0
+  while i < n {
+    if (i == 0 || !is_ascii_alnum(chars[i - 1])) &&
+      starts_with_ci_at(chars, i, bearer_kw) {
+      let mut p = i + bearer_kw.length()
+      while p < n && chars[p] == ' ' {
+        p = p + 1
+      }
+      let t_start = p
+      while p < n && is_secret_token_char(chars, p) {
+        p = p + 1
+      }
+      let tok = chars_slice(chars, t_start, p)
+      if tok.length() >= 4 && !is_placeholder_secret(tok) {
+        let mut covered = false
+        for si = 0; si < spans.length(); si = si + 1 {
+          if i >= spans[si].0 && p <= spans[si].1 {
+            covered = true
+            break
+          }
+        }
+        if !covered {
+          spans.push((i, p, "Bearer"))
+        }
+      }
+      i = p
+      continue
+    }
+    i = i + 1
+  }
+
+  // 4. Prefixed API keys (sk-, ghp_, gho_, ghu_, AIzaSy, xoxb-, xoxp-)
+  let prefixes : Array[Array[Char]] = [
+    "sk-".to_array(),
+    "ghp_".to_array(),
+    "gho_".to_array(),
+    "ghu_".to_array(),
+    "AIzaSy".to_array(),
+    "xoxb-".to_array(),
+    "xoxp-".to_array(),
+  ]
+  i = 0
+  while i < n {
+    if i > 0 &&
+      (
+        is_ascii_alnum(chars[i - 1]) ||
+        chars[i - 1] == '_' ||
+        chars[i - 1] == '-'
+      ) {
+      i = i + 1
+      continue
+    }
+    let mut matched = false
+    for pi = 0; pi < prefixes.length(); pi = pi + 1 {
+      let pref = prefixes[pi]
+      if starts_with_ci_at(chars, i, pref) {
+        let mut end = i + pref.length()
+        while end < n && is_secret_token_char(chars, end) {
+          end = end + 1
+        }
+        let full_tok = chars_slice(chars, i, end)
+        let lower_tok = to_ascii_lower(full_tok)
+        let is_benign_pkg = lower_tok == "sk-learn" || lower_tok == "sk-image"
+        if !is_benign_pkg && end - i >= pref.length() + 4 {
+          let mut covered = false
+          for si = 0; si < spans.length(); si = si + 1 {
+            if i >= spans[si].0 && end <= spans[si].1 {
+              covered = true
+              break
+            }
+          }
+          if !covered {
+            spans.push(
+              (i, end, chars_slice(chars, i, i + pref.length()) + "***"),
+            )
+          }
+        }
+        i = end
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      i = i + 1
+    }
+  }
+  spans
+}
+
+///|
+/// Scan text for prefix-based secrets, Bearer tokens, PEM private keys, and structured secrets.
 pub fn find_secret_leaks(text : String) -> Array[String] {
-  let prefixes = ["sk-", "ghp_", "gho_", "ghu_", "AIzaSy", "xoxb-", "xoxp-"]
-  let hits : Array[String] = []
-  for i = 0; i < prefixes.length(); i = i + 1 {
-    let p = prefixes[i]
-    if text.contains(p) {
-      hits.push(p + "***")
-    }
+  let spans = find_all_secret_spans(text.to_array())
+  let out : Array[String] = []
+  for i = 0; i < spans.length(); i = i + 1 {
+    out.push(spans[i].2)
   }
-  if text.contains("-----BEGIN PRIVATE KEY-----") ||
-    text.contains("-----BEGIN RSA PRIVATE KEY-----") ||
-    text.contains("-----BEGIN EC PRIVATE KEY-----") {
-    hits.push("PEM_PRIVATE_KEY")
-  }
-  if contains_ci(text, "Authorization: Bearer ") {
-    hits.push("Authorization: Bearer ***")
-  }
-  hits
+  out
 }
 
 ///|
-/// Helper: check if a char is valid inside an email local-part or domain label.
 fn is_email_char(c : Char) -> Bool {
   (c >= 'a' && c <= 'z') ||
   (c >= 'A' && c <= 'Z') ||
@@ -229,17 +763,12 @@ fn is_email_char(c : Char) -> Bool {
 }
 
 ///|
-/// Scan text for email addresses while allowing explicitly whitelisted public domains
-/// (e.g. "ietf.org", "w3.org", "example.com" for public RFC author contacts).
-pub fn find_email_leaks(
-  text : String,
-  allowed_domains~ : Array[String] = [
-    "example.com", "example.org", "ietf.org", "w3.org",
-  ],
-) -> Array[String] {
-  let chars = text.to_array()
+fn find_email_spans(
+  chars : Array[Char],
+  allowed_domains : Array[String],
+) -> Array[(Int32, Int32, String)] {
   let n = chars.length()
-  let hits : Array[String] = []
+  let hits : Array[(Int32, Int32, String)] = []
   for i = 1; i < n - 3; i = i + 1 {
     if chars[i] == '@' {
       let mut left = i - 1
@@ -266,12 +795,28 @@ pub fn find_email_leaks(
           }
         }
         if !allowed {
-          hits.push(chars_slice(chars, left, right))
+          hits.push((left, right, chars_slice(chars, left, right)))
         }
       }
     }
   }
   hits
+}
+
+///|
+/// Scan text for email addresses while allowing explicitly whitelisted public domains.
+pub fn find_email_leaks(
+  text : String,
+  allowed_domains~ : Array[String] = [
+    "example.com", "example.org", "ietf.org", "w3.org",
+  ],
+) -> Array[String] {
+  let spans = find_email_spans(text.to_array(), allowed_domains)
+  let out : Array[String] = []
+  for i = 0; i < spans.length(); i = i + 1 {
+    out.push(spans[i].2)
+  }
+  out
 }
 
 ///|
@@ -321,23 +866,41 @@ pub fn find_coaching_phrases(text : String) -> Array[String] {
 }
 
 ///|
-/// Context-aware redactor: masks real IPv4 leaks, private emails, and local paths
-/// while preserving RFC section numbers, software versions, and public doc emails.
+/// Span-based, idempotent, context-aware redactor:
+/// masks full local paths (including spaces), secrets (PEM/Bearer/prefixed/JSON/Header/Query),
+/// real IPv4 addresses (preserving identical RFC section numbers in the same string),
+/// and private emails (preserving allowlisted public doc domains).
 pub fn redact_sensitive(text : String) -> String {
-  let leaks = find_ipv4_leaks(text)
-  let mut out = text
-  for i = 0; i < leaks.length(); i = i + 1 {
-    out = out.replace_all(old=leaks[i], new="[REDACTED_IP]")
+  let chars = text.to_array()
+  let all_spans : Array[(Int32, Int32, String)] = []
+
+  // 1. Local paths
+  let path_spans = find_local_path_spans(chars)
+  for i = 0; i < path_spans.length(); i = i + 1 {
+    all_spans.push((path_spans[i].0, path_spans[i].1, "[REDACTED_PATH]"))
   }
-  let emails = find_email_leaks(out)
-  for i = 0; i < emails.length(); i = i + 1 {
-    out = out.replace_all(old=emails[i], new="[REDACTED_EMAIL]")
+
+  // 2. All secrets (PEM, structured JSON/Header/Query, Bearer, prefixed keys)
+  let secret_spans = find_all_secret_spans(chars)
+  for i = 0; i < secret_spans.length(); i = i + 1 {
+    all_spans.push((secret_spans[i].0, secret_spans[i].1, "[REDACTED_SECRET]"))
   }
-  out = out.replace_all(old="C:\\Users\\", new="[REDACTED_PATH]\\")
-  out = out.replace_all(old="C:/Users/", new="[REDACTED_PATH]/")
-  out = out.replace_all(old="/Users/", new="[REDACTED_PATH]/")
-  out = out.replace_all(old="/home/", new="[REDACTED_PATH]/")
-  out
+
+  // 3. Real IPv4 spans (preserves adjacent RFC Section numbers!)
+  let ip_spans = find_ipv4_spans(chars)
+  for i = 0; i < ip_spans.length(); i = i + 1 {
+    all_spans.push((ip_spans[i].0, ip_spans[i].1, "[REDACTED_IP]"))
+  }
+
+  // 4. Private emails
+  let email_spans = find_email_spans(chars, [
+    "example.com", "example.org", "ietf.org", "w3.org",
+  ])
+  for i = 0; i < email_spans.length(); i = i + 1 {
+    all_spans.push((email_spans[i].0, email_spans[i].1, "[REDACTED_EMAIL]"))
+  }
+
+  apply_spans(chars, all_spans)
 }
 
 ///|
@@ -347,7 +910,6 @@ pub fn extract_host(url : String) -> String {
   let chars = lower.to_array()
   let n = chars.length()
   let mut start = 0
-  // Skip scheme:// if present
   for i = 0; i + 2 < n; i = i + 1 {
     if chars[i] == ':' && chars[i + 1] == '/' && chars[i + 2] == '/' {
       start = i + 3

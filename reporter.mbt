@@ -30,12 +30,12 @@ pub fn render_markdown(report : AuditReport) -> String {
     report.total_calls.to_string() +
     " tool calls, " +
     report.unique_valid_docs.to_string() +
-    " unique valid docs (" +
+    " distinct bodies summed per trajectory (" +
     report.valid_content_bytes.to_string() +
     " UTF-8 bytes)\n",
   )
   if report.findings.length() == 0 {
-    buf.write_string("\nAll checks passed with zero defects.\n")
+    buf.write_string("\nNo active rule matched.\n")
   } else {
     buf.write_string("\n## Diagnostics\n\n")
     for i = 0; i < report.findings.length(); i = i + 1 {
@@ -45,13 +45,14 @@ pub fn render_markdown(report : AuditReport) -> String {
         P1Warning => "P1"
         P2Info => "P2"
       }
+      let safe_traj = "traj#" + content_fingerprint(f.trajectory_id)
       buf.write_string(
         "- [" +
         sev +
         "] `" +
         f.rule_id +
         "` (" +
-        f.trajectory_id +
+        safe_traj +
         " @ " +
         f.location +
         "): " +
@@ -117,10 +118,11 @@ pub fn render_json(report : AuditReport) -> String {
       P1Warning => "P1"
       P2Info => "P2"
     }
+    let safe_traj = "traj#" + content_fingerprint(f.trajectory_id)
     buf.write_string("{\"rule_id\":\"" + escape_json_str(f.rule_id) + "\",")
     buf.write_string("\"severity\":\"" + sev + "\",")
     buf.write_string(
-      "\"trajectory_id\":\"" + escape_json_str(f.trajectory_id) + "\",",
+      "\"trajectory_ref\":\"" + escape_json_str(safe_traj) + "\",",
     )
     buf.write_string("\"location\":\"" + escape_json_str(f.location) + "\",")
     buf.write_string("\"message\":\"" + escape_json_str(f.message) + "\"}")
