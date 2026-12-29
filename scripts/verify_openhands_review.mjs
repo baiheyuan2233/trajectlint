@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto'
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {evaluateReviewCsv} from './openhands_metrics.mjs'
+import {evaluateNegativeSampleCsv, evaluateReviewCsv} from './openhands_metrics.mjs'
 
 // Unit & contract tests for OpenHands dual-window (61 + 67 = 128 items) stratified review importer
 // and local preview helper (synthetic inputs only — zero third-party text).
@@ -90,4 +90,23 @@ try {
   rmSync(dir, {recursive: true, force: true})
 }
 
-console.log(JSON.stringify({ok: true, checks_passed: 12, blank_0_31: 61, blank_32_63: 67, total_review_items: 128, weighted_precision_demo: 0.625}))
+// 6. Negative-sample (120 unchanged items) contract validation — strictly separate from 128 hit samples
+const negSheet = readFileSync('docs/openhands-negative-sample-120.csv', 'utf8')
+const rNeg = evaluateNegativeSampleCsv(negSheet)
+assert(rNeg.total_rows === 120 && rNeg.confirmed_n === 0 && rNeg.formal_fn_rate === null && rNeg.recall === null && !rNeg.is_synthetic_catalog,
+  `blank 120 negative sheet failed: ${JSON.stringify(rNeg)}`)
+
+const negLines = negSheet.replace(/^\uFEFF/, '').trim().split(/\r?\n/)
+mustThrow(() => evaluateNegativeSampleCsv(negLines.slice(0, -1).join('\n')), 'neg dropped row')
+const negTamper = [...negLines]; const ntc = negTamper[1].split(','); ntc[4] = '999999'; negTamper[1] = ntc.join(',')
+mustThrow(() => evaluateNegativeSampleCsv(negTamper.join('\n')), 'neg weight tamper')
+mustThrow(() => evaluateNegativeSampleCsv(sheet61), 'hit sheet passed to negative importer')
+mustThrow(() => evaluateReviewCsv(negSheet), 'negative sheet passed to hit importer')
+
+// Aggregate preview helper on negative sample sheet MUST emit 60 items for 0..31 and zero raw text
+const negPrev = spawnSync('python', ['scripts/openhands_local_review.py', '--window', '0..31', '--sheet', 'docs/openhands-negative-sample-120.csv'], {encoding: 'utf8'})
+assert(negPrev.status === 0, `neg preview exit=${negPrev.status} err=${negPrev.stderr}`)
+const negPrevObj = JSON.parse(negPrev.stdout)
+assert(negPrevObj.total_items === 60 && negPrevObj.window === '0..31', `neg preview wrong: ${negPrev.stdout}`)
+
+console.log(JSON.stringify({ok: true, checks_passed: 18, blank_0_31: 61, blank_32_63: 67, total_review_items: 128, negative_sample_items: 120, weighted_precision_demo: 0.625}))

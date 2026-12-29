@@ -206,7 +206,34 @@ pub(all) struct ProvenanceConfig {
 
 *(注：Stage A 修复了只读路径误做 `structuredClone`/脱敏与流式跳过 `validateRow` 的合同差异，因此历史 `c282820` 的 `cli-bench` 数据（`6,472 ms` vs `4,725 ms`）不可再作为流式性能达标依据；上表均在完全一致的输入验证与严格语义下实测。`--redact` 写盘模式仍保持原子安全写路径。)*
 
-### 5.2 剩余已知限制
+### 5.3 响应 `review-0a7b710` Stage B & C：重复结构键封口、128 位快照绑定与四对平衡优化前后对照
+
+- **Stage B（`e066929`）**：
+  - `b2_twopass.mbt` 新增零 `to_array()` UTF-16 代码单元级 `check_no_duplicate_structural_keys`，覆盖 16 个结构键（含转义等价键如 `"call\u005fid"`、`"t\u0075rns"`），接入 `parser.mbt` 与 `provenance.mbt`，在 Full、B1 与 B2 三引擎上统一拒绝 `shadow`；顶层重复 `"id"` 继续交由 `eval_pipeline.mjs` 控制。
+  - Pass 1/Pass 2 绑定 128 位快照长度+摘要令牌；`stream.mbt` `finish()` 在返回任何统计之前校验一致性，彻底拦截 `stale`、裸数组、伪造令牌、等长替换与 Pass-2 截断（返回空串报错）。
+  - `verify_b2_diff.mjs`（18×5 + 4 重复键 + 6 快照篡改 + 2,100 截断 + 120 随机种子 + 20 逆序）与 `review-0a7b710/b2diff.mjs`（18/18 `same`、18/18 `stable`）全部通过。
+- **Stage C（`d12a5c1`）**：
+  - 针对 `profile.jsonl`（`to_ascii_lower` + `contains_ci` 占 32.5% CPU 样本）：在 `scanner.mbt` 增加零分配 ASCII 快速路径、`to_array()` 消除（`utf8_byte_len` / `content_fingerprint`）与预规范化静态匹配串，在 `auditor.mbt`/`provenance.mbt` 每次工具调用仅小写化一次正文；在 `b2_twopass.mbt` 用 4 路原生 32 位偏移混合哈希替代 JS 模拟 `UInt64` 乘法。
+  - **四对平衡基准（`ABC,CBA,ACB,BCA` = 12 个独立新子进程，同一 10,000 行 / 28,370,029 B 样本，SHA-256 `a5de35178fc67a94f513dcfed3a50aa56831fe5b66f19b75e7c464ad344960a4`）**：
+
+| 版本 | 模式 | 标准中位耗时 | 上中位耗时 | 标准中位 RSS (KiB) | 上中位 RSS (KiB) | 对比 Full 时间 / RSS | 逐对达标 (`<=+10%` 且 `<=-20%`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
+| 优化前 (`e066929`) | A: `full` | 3,016.24 ms | — | 449,968 | — | 基线 | — |
+| 优化前 (`e066929`) | B: `B1 byte:65536` | 2,946.66 ms | — | 326,566 | — | `-2.31%` / `-27.42%` | `4/4` |
+| 优化前 (`e066929`) | C: `B2 old` | 5,126.66 ms | — | 373,226 | — | `+69.97%` / `-17.05%` | `0/4` |
+| **优化后 (`d12a5c1`)** | A: `full` | **1,527.52 ms** | 1,535.09 ms | 616,024 | 637,544 | 基线（耗时较优化前 `-49.36%`） | — |
+| **优化后 (`d12a5c1`)** | B: `B1 byte:65536` | **1,420.53 ms** | 1,425.82 ms | **282,444** | 282,752 | **`-7.00%` / `-54.15%`** | **`4/4`** (`-5.59/-52.54`, `-7.37/-55.75`, `-5.17/-42.87`, `-8.84/-56.19`) |
+| **优化后 (`d12a5c1`)** | C: `b2-stream` | **1,631.56 ms** | 1,632.68 ms | **271,384** | 271,980 | **`+6.81%` / `-55.95%`** | **`4/4`** (`+5.04/-54.25`, `+8.74/-56.99`, `+9.40/-45.39`, `+4.25/-58.11`) |
+
+  - **真实子进程 CLI 基准（5 次冷启动，进程启动至退出，`PeakWorkingSet64`，同一样本 `a5de3517…`）**：
+    - 仓库 `cli.mjs --provenance-strict` (Full)：`2,678.39 ms` / `340,604 KiB`（exit `0`）
+    - 仓库 `cli.mjs --provenance-strict --stream` (B1)：`2,656.28 ms` (`-0.83%`) / **`238,260 KiB` (`-30.05%`)**（exit `0`）
+    - 独立发行包 `dist/cli.mjs --provenance-strict` (Full)：`2,717.33 ms` / `341,844 KiB`（exit `0`）
+    - 独立发行包 `dist/cli.mjs --provenance-strict --stream` (B1)：`2,615.97 ms` (`-3.73%`) / **`237,284 KiB` (`-30.59%`)**（exit `0`）
+  - **B1 双峰诊断（临时脚本，各 4 个独立进程）**：`--hash-seed=11` 为 `1,643..1,722 ms`、`--hash-seed=22` 为 `1,650..1,702 ms`、关闭并发重编译 (`--no-concurrent-recompilation`) 为 `1,984..2,031 ms`（慢约 340 ms）。优化后样本内未再出现双峰分离，因此**不将**历史双峰单一归因于哈希种子。
+  - **5 类压力等价校验**：`all_unique_2000`、`dup_20pct`、`long_256_ids`、`single_traj_2000_calls`、`last_line_reverses_first` 在 Full / B1 / B2 上 **5/5 完全一致**。
+
+### 5.4 剩余已知限制
 
 - 仅验证**调用存在性、可用时间、执行模式与重试恢复链**，不验证语义支持关系或事实真伪。
 - `parse_provenance_trajectory_json` 目前会二次调用 `@json.parse`（一次经 `parse_trajectory_json`，一次提取增量字段），解析仍为 $O(N)$ 但存在约 2× 常数开销，后续可合并为单次 AST 解析。

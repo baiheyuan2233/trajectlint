@@ -9,6 +9,27 @@
 
 TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。
 
+## 60 秒离线快速上手（独立 CLI 发行包，零 `npm install` / 零 `moon.work`）
+
+从独立 CLI 发行包 `_build/publish/trajectlint-cli-0.2.0.zip`（与 Mooncakes 纯库归档分离，含 `.mjs` ESM 桥与显式 `"type": "module"` `package.json`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过）解压后直接运行：
+
+```sh
+node dist/cli.mjs --provenance-strict --stream examples/future_evidence.jsonl
+```
+
+同一份轨迹的 4 组同源受控对照（由 [`scripts/demo_controlled_comparison.mjs`](scripts/demo_controlled_comparison.mjs) 实时调用真实 MoonBit 桥生成）：
+
+| 变体 | 基础审计 | 兼容 Provenance | 严格 Provenance | 触发规则 | 哨兵回显 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `privacy_only`（仅含邮箱残留） | `HOLD` (75) | `HOLD` (75) | `HOLD` (75) | `R06-PII-EMAIL` | `false` |
+| `future_evidence_only`（仅跨轮引用未来结果） | `GO` (100) | `HOLD` (75) | `HOLD` (75) | `R08-FUTURE-EVIDENCE` | `false` |
+| `missing_citations_only`（仅缺回答引用） | `GO` (100) | `GO` (96) | `HOLD` (50) | `R08-UNVERIFIABLE-EVIDENCE` | `false` |
+| `fixed_clean_control`（修复后洁净对照） | `GO` (100) | `GO` (100) | `GO` (100) | 无 | `false` |
+
+- **适用边界**：`GO` 仅针对被扫描的输入数据与规则覆盖范围；公开数据集 `OpenHands/openhands-feedback` 因缺时区/引用/投递字段，回答级追溯显式标为 `unavailable`；不验证语义真伪或事实正确性。
+- **失败退出码**：`0` = 最终 `GO`，`1` = `HOLD`（含隐私、因果、不确定边界及严格模式不可核验），`2` = 参数/输入结构/重复结构键/快照篡改/IO 错误（独立发行包内缺失或损坏 `.mjs` 桥时绝不回退仓库 `_build/`，直接 stderr 结构化 JSON + 退出 `2`）。
+- **外部采用边界**：`integration/consumer`、`integration/demo_60s`、`examples/consumer_ci` 与 `scripts/verify_standalone_mbt_consumer.mjs` 均为**自建消费验证**；当前独立第三方维护者采用数为 **`0`**。
+
 ---
 
 ## 状态总览：已实现 vs 规划中

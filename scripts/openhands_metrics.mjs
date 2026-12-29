@@ -263,21 +263,156 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
   }
 }
 
-if (process.argv[1] && import.meta.url === fileURLToPath(new URL(`file:///${process.argv[1].replace(/\\/g, '/')}`)).replace(/\\/g, '/')) {
-  // noop guard below handles cross-platform CLI execution cleanly
+const NEG_ALLOWED = new Set(['', 'CLEAN', 'FN_LEAK', 'MIXED', 'UNCLEAR', 'OUT_OF_SCOPE'])
+const NEG_REQ_HEADER = ['window', 'leaf', 'field', 'length_bucket', 'stratum_n', 'sample_n', 'inclusion_prob', 'reviewer_a', 'reviewer_b', 'final_label', 'reason_code']
+
+export function evaluateNegativeSampleCsv(csvText, meta = {}) {
+  const lines = csvText.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim().length > 0)
+  if (lines.length < 2) throw new Error('negative sample CSV missing data rows')
+  const header = parseCsvLine(lines[0])
+  if (header.length !== NEG_REQ_HEADER.length || NEG_REQ_HEADER.some((k, i) => header[i] !== k)) {
+    throw new Error('unexpected negative sample CSV header')
+  }
+
+  let expectedSigs = null
+  let manifestRevision = meta.revision ?? 'synthetic'
+  let expectedCount = null
+  if (meta.allowSyntheticCatalog === true) {
+    if (Array.isArray(meta.expectedSample)) {
+      expectedSigs = new Set(meta.expectedSample.map(s => `${s.window}|${s.leaf}|${s.field}|${s.length_bucket}|${s.stratum_n}|${s.sample_n}|${s.inclusion_prob}`))
+      expectedCount = expectedSigs.size
+    }
+  } else {
+    const negMp = meta.negativeManifestPath
+      ? resolve(meta.negativeManifestPath)
+      : resolve(REPO_ROOT, 'docs/openhands-negative-manifest.json')
+    const negCsvPath = meta.negativeCsvPath
+      ? resolve(meta.negativeCsvPath)
+      : resolve(REPO_ROOT, 'docs/openhands-negative-sample-120.csv')
+    if (!existsSync(negMp)) throw new Error('formal negative-sample mode requires docs/openhands-negative-manifest.json')
+    const negManifest = meta.negativeManifest ?? JSON.parse(readFileSync(negMp, 'utf8'))
+    manifestRevision = negManifest.revision
+    expectedCount = negManifest.total_negative_sample_items
+    if (existsSync(negCsvPath)) {
+      const refLines = readFileSync(negCsvPath, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim().length > 0)
+      expectedSigs = new Set()
+      for (let i = 1; i < refLines.length; i++) {
+        const c = parseCsvLine(refLines[i])
+        expectedSigs.add(c.slice(0, 7).join('|'))
+      }
+    }
+  }
+
+  const seenKey = new Set()
+  const byStratum = new Map()
+  let confirmedN = 0, dualAgreedN = 0, adjudicatedN = 0, singleReviewerN = 0, unreviewedN = 0, pendingAdjudication = 0
+  const counts = {CLEAN: 0, FN_LEAK: 0, MIXED: 0, UNCLEAR: 0, OUT_OF_SCOPE: 0}
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = parseCsvLine(lines[i])
+    if (cols.length !== NEG_REQ_HEADER.length) throw new Error(`negative row ${i + 1} column count mismatch`)
+    const [win, leaf, field, bucket, strNStr, sampNStr, probStr, revA, revB, fin] = cols
+    if (win !== '0..31' && win !== '32..63') throw new Error(`invalid window '${win}' at row ${i + 1}`)
+    if (!leaf || !/^\d+$/.test(leaf)) throw new Error(`invalid leaf at row ${i + 1}`)
+    const wLeaf = `${win}:${leaf}`
+    if (seenKey.has(wLeaf)) throw new Error(`duplicate (window, leaf) '${wLeaf}' at row ${i + 1}`)
+    seenKey.add(wLeaf)
+    const strN = Number(strNStr), sampN = Number(sampNStr), prob = Number(probStr)
+    if (!Number.isInteger(strN) || strN <= 0 || !Number.isInteger(sampN) || sampN <= 0 || sampN > strN) {
+      throw new Error(`invalid stratum_n/sample_n at row ${i + 1}`)
+    }
+    if (!Number.isFinite(prob) || Math.abs(prob - Number((sampN / strN).toFixed(6))) > 1e-6) {
+      throw new Error(`inclusion_prob mismatch at row ${i + 1}`)
+    }
+    for (const lbl of [revA, revB, fin]) {
+      if (!NEG_ALLOWED.has(lbl)) throw new Error(`invalid negative label enum '${lbl}' at row ${i + 1}`)
+    }
+    const sig = cols.slice(0, 7).join('|')
+    if (expectedSigs && !expectedSigs.has(sig)) {
+      throw new Error(`negative row signature not in frozen catalog: ${sig}`)
+    }
+    const sk = `${win}|${field}|${bucket}`
+    if (!byStratum.has(sk)) {
+      byStratum.set(sk, {stratum_n: strN, sample_n: sampN, rows_seen: 0, confirmed: 0, fn_leak: 0, clean: 0})
+    }
+    const st = byStratum.get(sk)
+    if (st.stratum_n !== strN || st.sample_n !== sampN) throw new Error(`inconsistent stratum counts in ${sk}`)
+    st.rows_seen++
+
+    let effective = ''
+    if (fin) { effective = fin; adjudicatedN++ }
+    else if (revA && revB) {
+      if (revA === revB) { effective = revA; dualAgreedN++ }
+      else { pendingAdjudication++; continue }
+    } else if (revA || revB) { singleReviewerN++; continue }
+    else { unreviewedN++; continue }
+
+    confirmedN++
+    st.confirmed++
+    counts[effective]++
+    if (effective === 'FN_LEAK') st.fn_leak++
+    else if (effective === 'CLEAN') st.clean++
+  }
+
+  if (expectedCount !== null && seenKey.size !== expectedCount) {
+    throw new Error(`negative row count mismatch: expected ${expectedCount}, got ${seenKey.size}`)
+  }
+  if (expectedSigs && seenKey.size !== expectedSigs.size) {
+    throw new Error(`negative catalog size mismatch: expected ${expectedSigs.size}, got ${seenKey.size}`)
+  }
+  for (const [sk, st] of byStratum.entries()) {
+    if (st.rows_seen !== st.sample_n) {
+      throw new Error(`negative stratum ${sk} row count ${st.rows_seen} != declared sample_n ${st.sample_n}`)
+    }
+  }
+
+  let wFn = 0, wDen = 0, allComplete = true
+  for (const st of byStratum.values()) {
+    if (st.confirmed < st.sample_n) allComplete = false
+    const judged = st.clean + st.fn_leak
+    if (judged > 0) {
+      const w = st.stratum_n / judged
+      wFn += st.fn_leak * w
+      wDen += judged * w
+    }
+  }
+  const formalComplete = allComplete && unreviewedN === 0 && singleReviewerN === 0 && pendingAdjudication === 0 && wDen > 0
+  return {
+    kind: 'unchanged_field_negative_sample',
+    revision: manifestRevision,
+    is_synthetic_catalog: meta.allowSyntheticCatalog === true,
+    total_rows: seenKey.size,
+    confirmed_n: confirmedN,
+    dual_agreed_n: dualAgreedN,
+    adjudicated_n: adjudicatedN,
+    single_reviewer_n: singleReviewerN,
+    unreviewed_n: unreviewedN,
+    pending_adjudication: pendingAdjudication,
+    counts,
+    formal_fn_rate: formalComplete ? Number((wFn / wDen).toFixed(4)) : null,
+    recall: null,
+    recall_note: 'Separate negative-sample review; never merged into hit-only precision denominator.',
+    strata_count: byStratum.size,
+  }
 }
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
   let windowKey = null
+  let negativeMode = false
   let csvPath = null
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--window') windowKey = args[++i]
+    else if (args[i] === '--negative') negativeMode = true
     else if (!csvPath) csvPath = args[i]
   }
   if (!csvPath) {
-    console.error('usage: node scripts/openhands_metrics.mjs [--window 0..31|32..63] <review-sheet.csv>')
+    console.error('usage: node scripts/openhands_metrics.mjs [--negative | --window 0..31|32..63] <review-sheet.csv>')
     process.exit(2)
   }
   const text = readFileSync(csvPath, 'utf8')
-  console.log(JSON.stringify(evaluateReviewCsv(text, null, windowKey ? {window: windowKey} : {}), null, 2))
+  const out = negativeMode
+    ? evaluateNegativeSampleCsv(text)
+    : evaluateReviewCsv(text, null, windowKey ? {window: windowKey} : {})
+  console.log(JSON.stringify(out, null, 2))
 }

@@ -24,8 +24,10 @@
     "purpose": "Estimate false-negative / missed-leak rate separately from hit-only precision samples (cannot be merged into hit-only precision denominator).",
     "population_0_31": 3627,
     "population_32_63": 4574,
-    "proposed_strategy": "Stratified by field (content, message, extras) and length bucket (<1 KiB, 1..16 KiB, 16..160 KiB, >160 KiB), SHA-256 deterministic seed 'neg_sample_v1:', sample 20 unchanged leaf strings per (window, field) = 120 negative control leaves for future human double-review.",
-    "status": "planned_not_reviewed",
+    "proposed_strategy": "Stratified by field (content, message, extras) and length bucket (<1 KiB, 1..16 KiB, 16..160 KiB, >160 KiB), SHA-256 deterministic seed 'neg_sample_v1:', proportional largest-remainder allocation with capacity redistribution = 60 unchanged leaf strings per window (120 total) for future human double-review.",
+    "negative_sample_sheet": "docs/openhands-negative-sample-120.csv",
+    "negative_manifest": "docs/openhands-negative-manifest.json",
+    "status": "sampled_unreviewed",
     "reviewed_n": 0
   },
   "windows": {

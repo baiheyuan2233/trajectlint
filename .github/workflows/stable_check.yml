@@ -105,6 +105,7 @@ jobs:
           node scripts/verify_eval_pipeline.mjs
           node scripts/verify_stream_equivalence.mjs
           node scripts/verify_stream_diff.mjs
+          node scripts/verify_b2_diff.mjs
           node scripts/verify_cli_contracts.mjs
           node scripts/eval_pipeline.mjs
 
@@ -125,7 +126,10 @@ jobs:
           node scripts/verify_openhands_review.mjs
           node scripts/build_cli_bundle.mjs
           node scripts/verify_cli_bundle.mjs
+          node examples/consumer_ci/run_ci_check.mjs
+          node scripts/verify_standalone_mbt_consumer.mjs
           node scripts/demo_60s_real_world.mjs
+          node scripts/demo_controlled_comparison.mjs
 
   native-ubuntu:
     name: native (ubuntu-latest)

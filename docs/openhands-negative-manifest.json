@@ -1,0 +1,169 @@
+{
+  "schema_version": "1.0",
+  "kind": "unchanged_field_negative_sample",
+  "dataset": "OpenHands/openhands-feedback",
+  "license": "MIT",
+  "revision": "facf45600d625510b98222ec584a8c9ac59272a2",
+  "seed": "neg_sample_v1:",
+  "allocation_method": "proportional_largest_remainder_with_capacity_redistribution",
+  "total_negative_sample_items": 120,
+  "raw_data_stored": false,
+  "content_hashes_stored": false,
+  "human_confirmed_n": 0,
+  "recall": null,
+  "windows": {
+    "0..31": {
+      "canonical_sha256": "aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a",
+      "public_rows": 32,
+      "total_nonempty_leaves": 3763,
+      "unchanged_population": 3627,
+      "sample_count": 60,
+      "redistribution_notes": [],
+      "strata": [
+        {
+          "field": "content",
+          "length_bucket": "<1KiB",
+          "stratum_n": 593,
+          "sample_n": 10,
+          "inclusion_prob": 0.016863
+        },
+        {
+          "field": "content",
+          "length_bucket": "1..16KiB",
+          "stratum_n": 114,
+          "sample_n": 2,
+          "inclusion_prob": 0.017544
+        },
+        {
+          "field": "content",
+          "length_bucket": "16..160KiB",
+          "stratum_n": 12,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "extras",
+          "length_bucket": "<1KiB",
+          "stratum_n": 1604,
+          "sample_n": 27,
+          "inclusion_prob": 0.016833
+        },
+        {
+          "field": "extras",
+          "length_bucket": ">160KiB",
+          "stratum_n": 17,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "extras",
+          "length_bucket": "1..16KiB",
+          "stratum_n": 134,
+          "sample_n": 2,
+          "inclusion_prob": 0.014925
+        },
+        {
+          "field": "extras",
+          "length_bucket": "16..160KiB",
+          "stratum_n": 2,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "message",
+          "length_bucket": "<1KiB",
+          "stratum_n": 1085,
+          "sample_n": 18,
+          "inclusion_prob": 0.01659
+        },
+        {
+          "field": "message",
+          "length_bucket": "1..16KiB",
+          "stratum_n": 66,
+          "sample_n": 1,
+          "inclusion_prob": 0.015152
+        }
+      ]
+    },
+    "32..63": {
+      "canonical_sha256": "0e8b7e2a8bd29e9c4f4134a7a31052a0f0d85ba7a310c3ab0179cfe5a3aad5d6",
+      "public_rows": 32,
+      "total_nonempty_leaves": 4736,
+      "unchanged_population": 4574,
+      "sample_count": 60,
+      "redistribution_notes": [],
+      "strata": [
+        {
+          "field": "content",
+          "length_bucket": "<1KiB",
+          "stratum_n": 658,
+          "sample_n": 9,
+          "inclusion_prob": 0.013678
+        },
+        {
+          "field": "content",
+          "length_bucket": ">160KiB",
+          "stratum_n": 2,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "content",
+          "length_bucket": "1..16KiB",
+          "stratum_n": 194,
+          "sample_n": 3,
+          "inclusion_prob": 0.015464
+        },
+        {
+          "field": "content",
+          "length_bucket": "16..160KiB",
+          "stratum_n": 24,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "extras",
+          "length_bucket": "<1KiB",
+          "stratum_n": 1801,
+          "sample_n": 24,
+          "inclusion_prob": 0.013326
+        },
+        {
+          "field": "extras",
+          "length_bucket": ">160KiB",
+          "stratum_n": 26,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "extras",
+          "length_bucket": "1..16KiB",
+          "stratum_n": 252,
+          "sample_n": 3,
+          "inclusion_prob": 0.011905
+        },
+        {
+          "field": "extras",
+          "length_bucket": "16..160KiB",
+          "stratum_n": 30,
+          "sample_n": 0,
+          "inclusion_prob": 0
+        },
+        {
+          "field": "message",
+          "length_bucket": "<1KiB",
+          "stratum_n": 1513,
+          "sample_n": 20,
+          "inclusion_prob": 0.013219
+        },
+        {
+          "field": "message",
+          "length_bucket": "1..16KiB",
+          "stratum_n": 74,
+          "sample_n": 1,
+          "inclusion_prob": 0.013514
+        }
+      ]
+    }
+  }
+}

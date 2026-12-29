@@ -7,17 +7,17 @@
 
 - [x] `moon check --deny-warn` passes at candidate commit SHA
 - [x] `moon fmt` produces zero diff across `*.mbt`
-- [x] `moon test` passes on all 6 WASM/JS targets (`wasm-gc`, `js`, `wasm` × debug & `--release`) — **69/69**
+- [x] `moon test` passes on all 6 WASM/JS targets (`wasm-gc`, `js`, `wasm` × debug & `--release`) — **71/71**
 - [x] Ubuntu Native CI (`native-ubuntu` job in GitHub Actions) passes `moon test --target native` and `moon test --target native --release`
 - [x] `node --test cli.test.mjs` passes — **11/11**
 - [x] `node scripts/verify_external.mjs` passes — **13/13** (8 review suites **106/108**, only declared `R02`/`R03`, 0 residual, 0 echo)
 - [x] Default real-org email exemption fix verified: `review-6367f79/policy.mjs` reports `ietf.org` and `w3.org` as `before=HOLD`, `after=GO`, `retained=false`; only RFC 2606 example domains (`example.com`, `example.org`, `example.net`) preserved by default
 - [x] `node scripts/demo_60s.mjs` passes (explicitly scoped to local `trajectlint` redact & step list)
-- [x] `integration/consumer` passes 5/5 on `js` and `wasm-gc`
+- [x] `integration/consumer` passes 5/5 on `js` and `wasm-gc` (`pkg.generated.mbti` tracked in git)
 - [x] `integration/demo_60s` (genuine 3-library `moon_scrub` + `mooneval` + `trajectlint`) passes on `js` and `wasm-gc`
 - [x] `integration/moon_trace` passes **76/76** tests + `cmd/main` on `js` and `wasm-gc`
 - [x] `integration/openhands` passes **76/76** tests + `cmd/main` on `js` and `wasm-gc`
-- [x] `node scripts/verify_moon_trace_cases.mjs` (**24/24**), `node scripts/verify_pair_cases.mjs` (**20/20**), `node scripts/verify_openhands_cases.mjs` (**14/14**), `node scripts/verify_stream_equivalence.mjs` (**5/5**), `node scripts/verify_stream_diff.mjs` (**18 fixed + 120 seeded + 20 reversed + 2,100 truncation**), `node scripts/verify_cli_contracts.mjs` (**15×2 schema + framing + 8 sidecar**), `node scripts/verify_openhands_review.mjs` (**12/12**), `node scripts/verify_cli_bundle.mjs` (**9/9**) pass
+- [x] `node scripts/verify_moon_trace_cases.mjs` (**24/24**), `node scripts/verify_pair_cases.mjs` (**20/20**), `node scripts/verify_openhands_cases.mjs` (**14/14**), `node scripts/verify_stream_equivalence.mjs` (**5/5**), `node scripts/verify_stream_diff.mjs` (**18 fixed + 120 seeded + 20 reversed + 2,100 truncation**), `node scripts/verify_b2_diff.mjs` (**18×5 + 4 dup-key + 6 snapshot tamper + 2,100 trunc + 120 seeded + 20 reversed**), `node scripts/verify_cli_contracts.mjs` (**15×2 schema + framing + 8 sidecar**), `node scripts/verify_openhands_review.mjs` (**18/18**, incl. 120 negative sample isolation), `node scripts/verify_cli_bundle.mjs` (**36 matrix across CJS/ESM/none + 5 tamper**), `node examples/consumer_ci/run_ci_check.mjs`, `node scripts/verify_standalone_mbt_consumer.mjs` (`js` & `wasm-gc` `GO,HOLD,ERR` via temp `moon.work`), and `node scripts/demo_controlled_comparison.mjs` pass
 - [x] `node scripts/run_moon_trace_eval.mjs`, `node scripts/verify_eval_pipeline.mjs`, and `node scripts/eval_pipeline.mjs` pass (Groups A/B/C/D reported separately; zero hardcoded residual/echo counts)
 - [x] `node scripts/demo_60s_real_world.mjs` passes (real OpenHands Group C aggregate coverage + synthetic paired Trace+Sidecar controls)
 - [x] `node scripts/verify_package.mjs` passes (includes per-file SHA256 verification against working tree; `integration/moon_trace` and `integration/openhands` are NOT inside the core archive):
@@ -60,14 +60,15 @@ moon check --deny-warn
 - Evaluation **Group C** (`OpenHands/openhands-feedback`, MIT, `facf45600d625510b98222ec584a8c9ac59272a2`, registered in `docs/openhands-review-manifest.json`, **zero raw data committed**):
   - Window `train 0..31`: 32 rows, 1,902 events, `136` changed strings at 6 MiB, blank **61-item** sheet (`docs/openhands-review-sheet-61.csv`).
   - Window `train 32..63`: 32 public rows (0 excluded), 2,305 events, `162` changed items at 6 MiB, blank **67-item** sheet (`docs/openhands-review-sheet-67.csv`).
-  - Combined **128** blank items + 120-item planned unchanged-field negative sample; `confirmed_n = 0`, formal `precision = null`, `recall = null`.
+  - Combined **128** blank hit-sample items (`docs/openhands-review-sheet-61.csv` + `docs/openhands-review-sheet-67.csv`) + **120** sampled blank unchanged-field negative items (`docs/openhands-negative-sample-120.csv` & `docs/openhands-negative-manifest.json`, 60 per window, proportional largest-remainder allocation; zero raw text/content hashes stored; note: small high-size strata `16..160KiB` and `>160KiB` received `sample_n=0` under proportional allocation); `confirmed_n = 0`, formal `precision = null`, `formal_fn_rate = null`, `recall = null`.
   - 64-bit Windows `get_python_max_rss_kib()` ctypes signature fixed (`31,376 KiB` verified locally).
 - Evaluation **Group D** (independent third-party maintainer adoption) is currently **`0`**.
-- **Stage B Streaming 10k Benchmark** (10,000 rows / 60,000 calls / 60,000 citations / 28.37 MB JSONL, `js-release-bridge`):
-  - `full` (4-pair `AB,BA,AB,BA` median): **`2,919.14 ms`**, **`449,500 KiB`** RSS.
-  - `B1 byte:65536` (4-pair median): **`3,710.16 ms` (+27.10%, bimodal `2,841.84..3,718.49`)**, **`325,876 KiB` (-27.50%; min `259,104 KiB` = -42.36%)** — meets RSS target; median time misses `+10%` due to bimodal V8/hash-seed jump.
-  - `B2 b2-twopass` (single-process 1+3 runs, incl. Pass-1 I/O & scan): **`3,198.35 ms` (+9.56%, spread `33.52 ms`)**, **`350,776 KiB` (-21.96%)** — meets both thresholds on single-process sample; B1 remains default for non-replayable stdin.
-  - Fair `cli-bench.mjs` (identical `validateRow` contract, no `structuredClone`/redact on read-only): `full` **`3,961 ms / 340,248 KiB`** vs `stream` **`5,276 ms (+33.20%) / 236,980 KiB (-30.35%)`**.
+- **Stage C 4-Pair Balanced 10k Benchmark** (`ABC,CBA,ACB,BCA`, 10,000 rows / 60,000 calls / 60,000 citations / 28,370,029 B, SHA-256 `a5de35178fc67a94f513dcfed3a50aa56831fe5b66f19b75e7c464ad344960a4`, `js-release-bridge`):
+  - `A: full` (std median): **`1,527.52 ms`** (down `-49.36%` from pre-opt `3,016.24 ms`), **`616,024 KiB`** RSS.
+  - `B: B1 byte:65536` (std median): **`1,420.53 ms` (`-7.00%`)**, **`282,444 KiB` (`-54.15%`)** — **`4/4` pairs pass**.
+  - `C: b2-stream` (std median): **`1,631.56 ms` (`+6.81%`)**, **`271,384 KiB` (`-55.95%`)** — **`4/4` pairs pass**.
+  - Real spawned-`node` CLI (5 cold spawns, `PeakWorkingSet64`): repo `full` `2,678.39 ms / 340,604 KiB` vs `stream` `2,656.28 ms (-0.83%) / 238,260 KiB (-30.05%)`; unpacked bundle `full` `2,717.33 ms / 341,844 KiB` vs `stream` `2,615.97 ms (-3.73%) / 237,284 KiB (-30.59%)`.
+  - B1 bimodal diagnostic (4 runs/config): `--hash-seed=11` `1,643..1,722 ms`, `--hash-seed=22` `1,650..1,702 ms`, `--no-concurrent-recompilation` `1,984..2,031 ms` (no bimodal split observed post-opt).
 - **Historical CRLF/LF Archive Note**: Prior to `.gitattributes` unification, `c282820` produced different `.zip` bytes between default Windows CRLF clones (`81,901 B`) and `core.autocrlf=false` LF clones (`81,854 B`); normalized LF contents matched. `.gitattributes` + `verify_package.mjs` zero-CRLF/double-pack assertions eliminate this going forward.
-- **Archive Distinction**: `_build/publish/baiheyuan2233-trajectlint-0.2.0.zip` is the pure MoonBit library package (Mooncakes candidate, zero external deps). `_build/publish/trajectlint-cli-0.2.0.zip` is a separate standalone offline CLI archive (**NOT** in Mooncakes).
+- **Archive Distinction**: `_build/publish/baiheyuan2233-trajectlint-0.2.0.zip` is the pure MoonBit library package (Mooncakes candidate, zero external deps). `_build/publish/trajectlint-cli-0.2.0.zip` (`295,677 B`, 9 files, `.mjs` bridges + `"type":"module"` `package.json`, SHA-256 recorded in clean clone summary) is a separate standalone offline CLI archive (**NOT** in Mooncakes).
 - `guo-dong-123/moon-trace@0.1.3` upstream fails on `moon 0.1.20261218` (`Error [4015]`); `integration/moon_trace/fixtures/batch.jsonl` is Group A (real format on synthetic input, NOT production logs).

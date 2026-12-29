@@ -69,12 +69,18 @@ def main() -> int:
     sheet_path = Path(args.sheet) if args.sheet else Path(__file__).resolve().parent.parent / win["review_sheet"]
 
     with sheet_path.open("r", encoding="utf-8-sig") as fh:
-        rows = list(csv.DictReader(fh))
+        all_rows = list(csv.DictReader(fh))
+    rows = [r for r in all_rows if r["window"] == args.window] if (all_rows and "window" in all_rows[0]) else all_rows
 
     if not args.interactive:
         by_cat: dict[str, int] = {}
         for r in rows:
-            k = f"{r['field']}:{r['category']}"
+            if "category" in r:
+                k = f"{r['field']}:{r['category']}"
+            elif "length_bucket" in r:
+                k = f"{r['field']}:{r['length_bucket']}"
+            else:
+                k = r.get("field", "unknown")
             by_cat[k] = by_cat.get(k, 0) + 1
         print(json.dumps({
             "window": args.window,
