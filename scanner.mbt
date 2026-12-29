@@ -915,6 +915,74 @@ fn decode_json_key_string(
 }
 
 ///|
+fn is_eq_clause_stop(c : Char) -> Bool {
+  c == '\n' ||
+  c == '\r' ||
+  c == '&' ||
+  c == ';' ||
+  c == ',' ||
+  c == ')' ||
+  c == '}' ||
+  c == '#'
+}
+
+///|
+/// Return true when an unquoted candidate value has structural traits of a secret/token
+/// (length >= 8, digit, uppercase ASCII, non-ASCII, or token punctuation) rather than a
+/// short lowercase prose word.
+fn looks_like_secret_token(val : String) -> Bool {
+  if val.length() >= 8 {
+    return true
+  }
+  let chars = val.to_array()
+  for i = 0; i < chars.length(); i = i + 1 {
+    let c = chars[i]
+    if (c >= '0' && c <= '9') ||
+      (c >= 'A' && c <= 'Z') ||
+      c.to_int() > 0x7F ||
+      c == '_' ||
+      c == '-' ||
+      c == '.' ||
+      c == '/' ||
+      c == '+' ||
+      c == ':' ||
+      c == '@' ||
+      c == '!' ||
+      c == '$' ||
+      c == '%' ||
+      c == '^' ||
+      c == '*' ||
+      c == '~' {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_preceding_word_on_line(chars : Array[Char], k_start : Int32) -> Bool {
+  let mut p = k_start
+  let mut saw_ws = false
+  while p > 0 && (chars[p - 1] == ' ' || chars[p - 1] == '\t') {
+    saw_ws = true
+    p = p - 1
+  }
+  saw_ws && p > 0 && is_ascii_alpha(chars[p - 1])
+}
+
+///|
+fn has_following_word_on_line(chars : Array[Char], pos : Int32) -> Bool {
+  let n = chars.length()
+  let mut p = pos
+  let mut saw_ws = false
+  while p < n && (chars[p] == ' ' || chars[p] == '\t') {
+    saw_ws = true
+    p = p + 1
+  }
+  saw_ws && p < n && is_ascii_alpha(chars[p])
+}
+
+///|
 /// Unified structured secret scanner for JSON (recursive values), HTTP headers, and query params.
 /// Shares a single parse pass for span detection, redaction, and uncertain-boundary signaling.
 fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
@@ -1001,8 +1069,8 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
           }
           let ws_after_sep = p > after_sep_pos
           let quoted = p < n && (chars[p] == '"' || chars[p] == '\'')
-          // Preserve empty prose assignments like "Set api_key= in this example." (R04b)
-          if sep == '=' && !ws_before_sep && ws_after_sep && !quoted {
+          // Truly empty value at EOL or clause delimiter (e.g. "password=", "password=   ", "api_key=\t")
+          if sep == '=' && !quoted && (p >= n || is_eq_clause_stop(chars[p])) {
             i = p
             continue
           }
@@ -1020,6 +1088,7 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
             } else if sep == '=' {
               if c == '&' ||
                 c == ' ' ||
+                c == '\t' ||
                 c == '\n' ||
                 c == '\r' ||
                 c == '"' ||
@@ -1048,13 +1117,48 @@ fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
               (chars[k_start - 1] == '?' || chars[k_start - 1] == '&')
             let rep_s = if is_url_query { v_start } else { k_start }
             let rep_e = if quoted && p < n { p + 1 } else { p }
-            found.push({
-              start: rep_s,
-              end: rep_e,
-              key,
-              value: val,
-              replacement: "[REDACTED_SECRET]",
-            })
+            if sep == '=' && !ws_before_sep && ws_after_sep && !quoted {
+              let mut after_q = p
+              while after_q < n &&
+                    (chars[after_q] == ' ' || chars[after_q] == '\t') {
+                after_q = after_q + 1
+              }
+              let is_sole_value = after_q >= n ||
+                is_eq_clause_stop(chars[after_q])
+              if is_sole_value ||
+                looks_like_secret_token(val) ||
+                !has_preceding_word_on_line(chars, k_start) {
+                found.push({
+                  start: rep_s,
+                  end: rep_e,
+                  key,
+                  value: val,
+                  replacement: "[REDACTED_SECRET]",
+                })
+              } else if has_following_word_on_line(chars, p) &&
+                val.length() <= 3 {
+                // Embedded empty prose assignment (e.g. "Set api_key= in this example."): preserve
+                ()
+              } else {
+                // Ambiguous mid-sentence lowercase candidate: conservatively HOLD and refuse write
+                uncertain = true
+                found.push({
+                  start: rep_s,
+                  end: rep_e,
+                  key,
+                  value: val,
+                  replacement: "[REDACTED_SECRET]",
+                })
+              }
+            } else {
+              found.push({
+                start: rep_s,
+                end: rep_e,
+                key,
+                value: val,
+                replacement: "[REDACTED_SECRET]",
+              })
+            }
           }
           i = if p > i { p } else { i + 1 }
           continue

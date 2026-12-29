@@ -89,7 +89,7 @@ node cli.mjs --otlp examples/otlp.json
 ## 完整验证与复现命令
 
 ```sh
-# 1. 静态检查与多后端核心测试 (50 项)
+# 1. 静态检查与多后端核心测试 (51 项)
 moon check --deny-warn
 moon test --target wasm-gc
 moon test --target wasm-gc --release
@@ -98,7 +98,7 @@ moon test --target js --release
 moon test --target wasm
 moon test --target wasm --release
 
-# 2. 构建 JS bridge、内置演示与 Node CLI 集成测试 (8 项)
+# 2. 构建 JS bridge、内置演示与 Node CLI 集成测试 (9 项)
 moon build --target js
 moon run cmd/main --target js
 node --test cli.test.mjs
@@ -118,18 +118,19 @@ moon run . --target wasm-gc
 
 ### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-- **MoonBit 核心测试**：**50/50** 通过（`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
-- **Node CLI 集成测试** (`cli.test.mjs`)：**8/8** 通过（含 `quarter14` 三项回归落盘零残留与转义键未闭合容器阻断）。
+- **MoonBit 核心测试**：**51/51** 通过（`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **Node CLI 集成测试** (`cli.test.mjs`)：**9/9** 通过（含 `quarter14` 与 `spacing84` 回归落盘零残留、空值保留及歧义/未闭合容器阻断）。
 - **内置合成基准** (`evaluate.mjs`)：
   - 开发集 `--dev`（17 阳性 / 17 阴性）：`miss=0, residual=0, damage=0`
   - 保留集（16 阳性 / 16 阴性）：`miss=0, residual=0, damage=0`（注：均由项目内编写，不代表独立外部准确率。）
-- **外部回归套件** (`node scripts/verify_external.mjs`)：**85/87** 符合预期（0 敏感残留、0 报告回显，2 项已声明保守误伤）：
+- **外部回归套件** (`node scripts/verify_external.mjs`)：**91/93** 符合预期（0 敏感残留、0 报告回显，2 项已声明保守误伤）：
   - `review/boundary-23.mjs`：**21/23**（仅 `R02`、`R03` 两项保守政策误伤，`R04b` 保持通过）
   - `review/check-0c2d594.mjs`：**14/14**
   - `review/extra-47496d3.mjs`：**10/10**
   - `review/new-13.mjs`：**13/13**
   - `review/followup-13.mjs`：**13/13**
-  - `review/quarter14.mjs`：**14/14**（修复前 `d1bd81c` 为 11/14；本版已关闭 `partial-mask`、`escaped-key`、`short-pin`）
+  - `review/quarter14.mjs`：**14/14**（修复前 `d1bd81c` 为 11/14；已关闭 `partial-mask`、`escaped-key`、`short-pin`）
+  - `review/spacing84.mjs`：**6/6**（修复前 `84dd55b` 为 4/6；已关闭 `password= 527` 与 `api_key= DemoValue8432`，保留行尾空值与空示例）
 - **Native 后端**：未验证（本机 MinGW 环境在编译 MoonBit Windows 运行时时要求 MSVC）。
 - **三库联合消费** (`integration/consumer`)：`valid` 放行，`late`、`missing`、`wrong_step`、`both` 均按预期拦截（`js` 与 `wasm-gc` 双后端通过）。
 
@@ -173,10 +174,10 @@ moon run . --target wasm-gc
 - `types.mbt` / `timestamp.mbt` / `scanner.mbt` / `parser.mbt` / `auditor.mbt` / `stats.mbt` / `reporter.mbt` — 纯 MoonBit 核心库
 - `cmd/main/main.mbt` — 4 场景演示程序 (`TrajectLint v0.2.0`)
 - `cmd/bridge/bridge.mbt` — JS ESM 桥接导出 (`audit`, `redact`)
-- `cli.mjs` / `cli.test.mjs` — Node.js 24 CLI 与 8 项端到端测试
+- `cli.mjs` / `cli.test.mjs` — Node.js 24 CLI 与 9 项端到端测试
 - `evaluate.mjs` — 开发集与保留集基准脚本
 - `scripts/verify_external.mjs` — CI 外部回归、基准与落盘残留门禁脚本
-- `review/` — 6 组独立外部回归脚本（全部合成数据）
+- `review/` — 7 组独立外部回归脚本（全部合成数据）
 - `integration/` — 三库联合消费工作区示例（`moon_scrub` + `mooneval` + 本地 `trajectlint`）
 - `docs/answer-level-evidence-provenance.md` — Phase 2 回答级证据追溯技术设计（**规划中，尚未实现**）
 - `HACKATHON.md` — 黑客松申报、验收与复核记录

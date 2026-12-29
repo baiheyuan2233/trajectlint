@@ -181,3 +181,58 @@ test('quarter14 regressions: partial masks, escaped JSON keys, and short pins le
   assert.equal(openReport.written, false)
   assert.equal(existsSync(openDest), false)
 })
+
+test('spacing84 regressions: spaces/tabs after = redact cleanly, EOL empties preserve, ambiguous prose blocks', t => {
+  const dir = mkdtempSync(join(tmpdir(),'trajectlint-sp84-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+
+  // 1. Space, Tab, and consecutive spaces after '=' must redact with zero disk residual
+  for (const [tag, snippet, marker] of [
+    ['space', 'password= 527', '527'],
+    ['key-space', 'api_key= DemoValue8432', 'DemoValue8432'],
+    ['tab', 'password=\t527', '527'],
+    ['multi-space', 'api_key=   DemoValue8432', 'DemoValue8432'],
+  ]) {
+    const dest = join(dir, tag + '.jsonl')
+    const row = JSON.parse(sample)
+    row.turns[1].tool_calls[1].error_snippet = snippet
+    const p = spawnSync(process.execPath, ['cli.mjs', '-', '--redact', dest], {input: JSON.stringify(row), encoding: 'utf8'})
+    assert.equal(p.status, 0, p.stdout + p.stderr)
+    assert.ok(!(p.stdout + p.stderr).includes(marker))
+    const report = JSON.parse(p.stdout)
+    assert.equal(report.before.verdict, 'HOLD')
+    assert.equal(report.after.verdict, 'GO')
+    assert.equal(report.written, true)
+    const rawOut = readFileSync(dest, 'utf8')
+    assert.ok(!rawOut.includes(marker))
+    assert.equal(JSON.parse(rawOut).turns[1].tool_calls[1].error_snippet, '[REDACTED_SECRET]')
+  }
+
+  // 2. Trailing empty and empty prose assignment preserve verbatim
+  for (const [tag, snippet] of [
+    ['eol-spaces', 'password=   '],
+    ['prose', 'Set api_key= in this example.'],
+  ]) {
+    const dest = join(dir, tag + '.jsonl')
+    const row = JSON.parse(sample)
+    row.turns[1].tool_calls[1].error_snippet = snippet
+    const p = spawnSync(process.execPath, ['cli.mjs', '-', '--redact', dest], {input: JSON.stringify(row), encoding: 'utf8'})
+    assert.equal(p.status, 0, p.stdout + p.stderr)
+    const report = JSON.parse(p.stdout)
+    assert.equal(report.before.verdict, 'GO')
+    assert.equal(report.written, true)
+    assert.equal(JSON.parse(readFileSync(dest, 'utf8')).turns[1].tool_calls[1].error_snippet, snippet)
+  }
+
+  // 3. Ambiguous mid-sentence lowercase candidate must HOLD and refuse to write
+  const ambDest = join(dir, 'ambiguous.jsonl')
+  const ambRow = JSON.parse(sample)
+  ambRow.turns[1].tool_calls[1].error_snippet = 'Set password= mypass in this example.'
+  const ambP = spawnSync(process.execPath, ['cli.mjs', '-', '--redact', ambDest], {input: JSON.stringify(ambRow), encoding: 'utf8'})
+  assert.equal(ambP.status, 1, ambP.stdout + ambP.stderr)
+  assert.ok(!(ambP.stdout + ambP.stderr).includes('mypass'))
+  const ambReport = JSON.parse(ambP.stdout)
+  assert.equal(ambReport.verdict, 'HOLD')
+  assert.equal(ambReport.written, false)
+  assert.equal(existsSync(ambDest), false)
+})

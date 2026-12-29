@@ -742,3 +742,40 @@ test "P0 regression: short values under explicit sensitive keys are protected wi
     assert_eq(@trajectlint.redact_sensitive(safe), safe)
   }
 }
+
+///|
+test "P0 regression: spacing after '=' distinguishes empty EOL, candidate values, and ambiguous prose" {
+  // Single candidate values with space, Tab, or consecutive spaces must be caught & redacted
+  for
+    pair in [
+      ("password= 527", "527"),
+      ("api_key= DemoValue8432", "DemoValue8432"),
+      ("password=\t527", "527"),
+      ("api_key=\tDemoValue8432", "DemoValue8432"),
+      ("password=   527", "527"),
+      ("api_key=   DemoValue8432", "DemoValue8432"),
+      ("api_key= \"DemoValue8432\"", "DemoValue8432"),
+    ] {
+    assert_true(@trajectlint.find_secret_leaks(pair.0).length() >= 1)
+    let clean = @trajectlint.redact_sensitive(pair.0)
+    assert_true(!clean.contains(pair.1))
+    assert_eq(@trajectlint.find_secret_leaks(clean).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(clean), clean)
+  }
+
+  // Empty values at end of line / before newline / prose empty assignment remain preserved
+  for
+    safe in [
+      "password=", "password=   ", "api_key=\t", "password=\nnext_line", "Set api_key= in this example.",
+    ] {
+    assert_eq(@trajectlint.find_secret_leaks(safe).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(safe), safe)
+  }
+
+  // Ambiguous mid-sentence lowercase candidate triggers uncertain boundary HOLD
+  assert_true(
+    @trajectlint.has_uncertain_redaction(
+      "Set password= mypass in this example.",
+    ),
+  )
+}
