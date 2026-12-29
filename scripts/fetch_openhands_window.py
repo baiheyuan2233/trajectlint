@@ -21,6 +21,7 @@ DATA_CARD = "https://huggingface.co/datasets/OpenHands/openhands-feedback/blob/m
 EXPECTED_REVISION = "facf45600d625510b98222ec584a8c9ac59272a2"
 KNOWN_WINDOW_SHA256 = {
     (0, 32): "aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a",
+    (32, 32): "0e8b7e2a8bd29e9c4f4134a7a31052a0f0d85ba7a310c3ab0179cfe5a3aad5d6",
 }
 LIMITS = [
     ("16KiB", 16384),
@@ -55,9 +56,17 @@ def get_python_max_rss_kib() -> int | None:
         pmc = PROCESS_MEMORY_COUNTERS()
         pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
         GetCurrentProcess = ctypes.windll.kernel32.GetCurrentProcess
+        GetCurrentProcess.restype = wintypes.HANDLE
         GetProcessMemoryInfo = ctypes.windll.psapi.GetProcessMemoryInfo
+        GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+        GetProcessMemoryInfo.restype = wintypes.BOOL
         if GetProcessMemoryInfo(GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-            return int(pmc.PeakWorkingSetSize // 1024)
+            val = int(pmc.PeakWorkingSetSize // 1024)
+            return val if val > 0 else None
     except Exception:
         return None
     return None

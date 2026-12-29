@@ -1,10 +1,21 @@
-import {readFileSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
+import {dirname, resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
 
-// Imports a local OpenHands stratified review CSV (leaf,field,category,stratum_n,sample_n,reviewer_a,reviewer_b,final_label,reason_code)
-// Validates unique leaf IDs, complete rows, allowed enums, flags reviewer disagreements pending adjudication,
-// and computes stratified (N_h / n_h) weighted precision strictly WITHOUT naive averaging or hit-only recall!
+// Imports a local OpenHands stratified review CSV:
+//   leaf,field,category,stratum_n,sample_n,reviewer_a,reviewer_b,final_label,reason_code
+// Formal mode enforces exact manifest/catalog verification against `docs/openhands-review-manifest.json`
+// (window, revision, digest, exact leaf/field/category/stratum_n/sample_n tuples, no dropped strata,
+// no duplicates, no forged weights, no cross-window imports).
+// Confirmation rule: ONLY dual-reviewer exact agreement OR explicit adjudicated `final_label`
+// counts toward `confirmed_n`. Single-reviewer, unreviewed, and disagreement rows are reported separately.
+// Formal `stratified_weighted_precision` is `null` unless ALL strata are 100% confirmed.
+// `recall` is ALWAYS `null` for hit-only stratified samples.
 
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(__dirname, '..')
 const ALLOWED = new Set(['', 'TP', 'FP', 'MIXED', 'UNCLEAR', 'OUT_OF_SCOPE'])
+const REQ_HEADER = ['leaf', 'field', 'category', 'stratum_n', 'sample_n', 'reviewer_a', 'reviewer_b', 'final_label', 'reason_code']
 
 function parseCsvLine(line) {
   const out = []
@@ -25,51 +36,172 @@ function parseCsvLine(line) {
   return out
 }
 
-export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
-  if (expectedDigest && meta.digest && expectedDigest !== meta.digest) {
-    throw new Error('revision/digest mismatch')
+function rowSig(leaf, field, category, strN, sampN) {
+  return `${leaf}|${field}|${category}|${strN}|${sampN}`
+}
+
+function loadManifestCatalog(manifestObj, windowKey) {
+  const win = manifestObj.windows?.[windowKey]
+  if (!win) throw new Error(`unknown window '${windowKey}' in manifest`)
+  const labelsPath = resolve(REPO_ROOT, win.labels_file)
+  if (!existsSync(labelsPath)) throw new Error(`missing labels file: ${win.labels_file}`)
+  const labels = JSON.parse(readFileSync(labelsPath, 'utf8'))
+  if (labels.revision !== win.revision && labels.revision !== manifestObj.revision) {
+    throw new Error(`labels revision mismatch for window ${windowKey}`)
   }
+  if (labels.digest !== win.canonical_sha256) {
+    throw new Error(`labels digest mismatch for window ${windowKey}`)
+  }
+  const sigs = new Set()
+  for (const s of labels.sample ?? []) {
+    sigs.add(rowSig(String(s.leaf), s.field, s.category, String(s.stratum_n), String(s.sample_n)))
+  }
+  return {
+    window: windowKey,
+    revision: manifestObj.revision,
+    digest: win.canonical_sha256,
+    sampleRows: sigs.size,
+    expectedSigs: sigs,
+  }
+}
+
+function loadDefaultCatalogs() {
+  const mp = resolve(REPO_ROOT, 'docs/openhands-review-manifest.json')
+  if (!existsSync(mp)) return null
+  const manifest = JSON.parse(readFileSync(mp, 'utf8'))
+  const out = {}
+  for (const wk of Object.keys(manifest.windows ?? {})) {
+    out[wk] = loadManifestCatalog(manifest, wk)
+  }
+  return out
+}
+
+function matchCatalog(parsedRows, expectedDigest, meta) {
+  if (meta.allowSyntheticCatalog === true) {
+    if (Array.isArray(meta.expectedSample)) {
+      const sigs = new Set(meta.expectedSample.map(s => rowSig(String(s.leaf), s.field, s.category, String(s.stratum_n), String(s.sample_n))))
+      return {window: meta.window ?? 'synthetic', revision: meta.revision ?? 'synthetic', digest: meta.digest ?? null, sampleRows: sigs.size, expectedSigs: sigs, synthetic: true}
+    }
+    return {window: meta.window ?? 'synthetic', revision: meta.revision ?? 'synthetic', digest: meta.digest ?? null, sampleRows: parsedRows.length, expectedSigs: null, synthetic: true}
+  }
+  const manifest = meta.manifest ?? null
+  let catalogs
+  if (manifest) {
+    catalogs = {}
+    for (const wk of Object.keys(manifest.windows ?? {})) {
+      catalogs[wk] = loadManifestCatalog(manifest, wk)
+    }
+  } else {
+    catalogs = loadDefaultCatalogs()
+  }
+  if (!catalogs) throw new Error('formal mode requires docs/openhands-review-manifest.json')
+
+  const csvSigs = new Set(parsedRows.map(r => rowSig(r.leaf, r.field, r.category, String(r.strN), String(r.sampN))))
+  let chosen = null
+  if (meta.window) {
+    chosen = catalogs[meta.window]
+    if (!chosen) throw new Error(`unknown window '${meta.window}'`)
+  } else {
+    for (const cat of Object.values(catalogs)) {
+      if (cat.sampleRows === csvSigs.size && [...cat.expectedSigs].every(s => csvSigs.has(s))) {
+        chosen = cat
+        break
+      }
+    }
+  }
+  if (!chosen) {
+    throw new Error('review CSV does not match any frozen window catalog (missing rows, fake leaf, wrong weights, or cross-window mix)')
+  }
+  if (meta.revision && meta.revision !== chosen.revision) throw new Error('revision mismatch')
+  if (meta.digest && meta.digest !== chosen.digest) throw new Error('digest mismatch')
+  if (expectedDigest && /^[0-9a-f]{64}$/i.test(expectedDigest) && expectedDigest.toLowerCase() !== chosen.digest.toLowerCase()) {
+    throw new Error('expected digest mismatch')
+  }
+  if (csvSigs.size !== chosen.sampleRows) {
+    throw new Error(`row count mismatch: expected ${chosen.sampleRows}, got ${csvSigs.size}`)
+  }
+  for (const s of csvSigs) {
+    if (!chosen.expectedSigs.has(s)) {
+      throw new Error(`row signature not in frozen catalog for window ${chosen.window}: ${s}`)
+    }
+  }
+  for (const s of chosen.expectedSigs) {
+    if (!csvSigs.has(s)) {
+      throw new Error(`missing required sample row from frozen catalog for window ${chosen.window}: ${s}`)
+    }
+  }
+  return {...chosen, synthetic: false}
+}
+
+export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
   const lines = csvText.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim().length > 0)
   if (lines.length < 2) throw new Error('review CSV missing data rows')
   const header = parseCsvLine(lines[0])
-  const req = ['leaf', 'field', 'category', 'stratum_n', 'sample_n', 'reviewer_a', 'reviewer_b', 'final_label', 'reason_code']
-  if (req.some((k, i) => header[i] !== k)) throw new Error('unexpected CSV header')
+  if (header.length !== REQ_HEADER.length || REQ_HEADER.some((k, i) => header[i] !== k)) {
+    throw new Error('unexpected CSV header')
+  }
 
   const seenLeaf = new Set()
-  const byStratum = new Map()
-  let totalRows = 0, reviewedN = 0, pendingAdjudication = 0
-  const counts = {TP: 0, FP: 0, MIXED: 0, UNCLEAR: 0, OUT_OF_SCOPE: 0}
-
+  const parsedRows = []
   for (let i = 1; i < lines.length; i++) {
     const cols = parseCsvLine(lines[i])
-    if (cols.length !== req.length) throw new Error(`row ${i + 1} column count mismatch`)
+    if (cols.length !== REQ_HEADER.length) throw new Error(`row ${i + 1} column count mismatch`)
     const [leaf, field, category, strNStr, sampNStr, revA, revB, fin, reason] = cols
-    if (!leaf || seenLeaf.has(leaf)) throw new Error(`duplicate or empty leaf at row ${i + 1}`)
+    if (!leaf || !/^\d+$/.test(leaf) || seenLeaf.has(leaf)) {
+      throw new Error(`duplicate, empty, or non-integer leaf at row ${i + 1}`)
+    }
     seenLeaf.add(leaf)
     const strN = Number(strNStr), sampN = Number(sampNStr)
-    if (!Number.isInteger(strN) || strN <= 0 || !Number.isInteger(sampN) || sampN <= 0) {
+    if (!Number.isInteger(strN) || strN <= 0 || !Number.isInteger(sampN) || sampN <= 0 || sampN > strN) {
       throw new Error(`invalid stratum_n/sample_n at row ${i + 1}`)
     }
     for (const lbl of [revA, revB, fin]) {
       if (!ALLOWED.has(lbl)) throw new Error(`invalid label enum '${lbl}' at row ${i + 1}`)
     }
-    totalRows++
-    const sk = `${field}:${category}`
-    if (!byStratum.has(sk)) byStratum.set(sk, {stratum_n: strN, sample_n: sampN, tp: 0, fp: 0, mixed: 0, unclear: 0, out_of_scope: 0, judged: 0, pending: 0})
-    const st = byStratum.get(sk)
+    parsedRows.push({leaf, field, category, strN, sampN, revA, revB, fin, reason})
+  }
 
-    let effective = fin
-    if (!effective) {
-      if (revA && revB && revA !== revB) {
+  const catalog = matchCatalog(parsedRows, expectedDigest, meta)
+
+  const byStratum = new Map()
+  let confirmedN = 0, dualAgreedN = 0, adjudicatedN = 0, singleReviewerN = 0
+  let unreviewedN = 0, pendingAdjudication = 0
+  const counts = {TP: 0, FP: 0, MIXED: 0, UNCLEAR: 0, OUT_OF_SCOPE: 0}
+
+  for (const r of parsedRows) {
+    const sk = `${r.field}:${r.category}`
+    if (!byStratum.has(sk)) {
+      byStratum.set(sk, {stratum_n: r.strN, sample_n: r.sampN, rows_seen: 0, confirmed: 0, tp: 0, fp: 0, mixed: 0, unclear: 0, out_of_scope: 0, judged: 0, pending: 0})
+    }
+    const st = byStratum.get(sk)
+    if (st.stratum_n !== r.strN || st.sample_n !== r.sampN) {
+      throw new Error(`inconsistent stratum_n/sample_n within stratum ${sk}`)
+    }
+    st.rows_seen++
+
+    let effective = ''
+    if (r.fin) {
+      effective = r.fin
+      adjudicatedN++
+    } else if (r.revA && r.revB) {
+      if (r.revA === r.revB) {
+        effective = r.revA
+        dualAgreedN++
+      } else {
         pendingAdjudication++
         st.pending++
         continue
       }
-      if (revA && (!revB || revA === revB)) effective = revA
-      else if (revB && !revA) effective = revB
+    } else if (r.revA || r.revB) {
+      singleReviewerN++
+      continue
+    } else {
+      unreviewedN++
+      continue
     }
-    if (!effective) continue
-    reviewedN++
+
+    confirmedN++
+    st.confirmed++
     counts[effective]++
     if (effective === 'TP') { st.tp++; st.judged++ }
     else if (effective === 'FP') { st.fp++; st.judged++ }
@@ -78,40 +210,74 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
     else if (effective === 'OUT_OF_SCOPE') st.out_of_scope++
   }
 
-  // Stratified (N_h / n_h) weighted precision over adjudicated TP / (TP + FP) only.
-  // Recall is NEVER computed from hit-only samples.
+  for (const [sk, st] of byStratum.entries()) {
+    if (st.rows_seen !== st.sample_n) {
+      throw new Error(`stratum ${sk} row count ${st.rows_seen} != declared sample_n ${st.sample_n}`)
+    }
+  }
+
+  // Formal stratified (N_h / n_h) weighted precision requires 100% confirmed across ALL strata.
   let weightedTp = 0
   let weightedDenom = 0
-  let completeForWeighted = true
+  let coveredStrata = 0
+  let allStrataComplete = true
   for (const st of byStratum.values()) {
-    if (st.judged === 0) { completeForWeighted = false; continue }
-    const w = st.stratum_n / st.judged
-    weightedTp += st.tp * w
-    weightedDenom += (st.tp + st.fp) * w
+    if (st.confirmed < st.sample_n) allStrataComplete = false
+    if (st.judged > 0) {
+      coveredStrata++
+      const w = st.stratum_n / st.judged
+      weightedTp += st.tp * w
+      weightedDenom += (st.tp + st.fp) * w
+    }
   }
-  const stratifiedPrecision = (reviewedN > 0 && weightedDenom > 0 && completeForWeighted)
-    ? Number((weightedTp / weightedDenom).toFixed(4))
-    : null
+  const formalComplete = allStrataComplete && unreviewedN === 0 && singleReviewerN === 0 && pendingAdjudication === 0 && weightedDenom > 0
+  const formalPrecision = formalComplete ? Number((weightedTp / weightedDenom).toFixed(4)) : null
+  const exploratoryValue = (!formalComplete && confirmedN > 0 && weightedDenom > 0) ? Number((weightedTp / weightedDenom).toFixed(4)) : null
 
   return {
-    total_rows: totalRows,
-    reviewed_n: reviewedN,
-    unreviewed_n: totalRows - reviewedN - pendingAdjudication,
+    window: catalog.window,
+    revision: catalog.revision,
+    digest: catalog.digest,
+    is_synthetic_catalog: catalog.synthetic,
+    total_rows: parsedRows.length,
+    reviewed_n: confirmedN,
+    confirmed_n: confirmedN,
+    dual_agreed_n: dualAgreedN,
+    adjudicated_n: adjudicatedN,
+    single_reviewer_n: singleReviewerN,
+    unreviewed_n: unreviewedN,
     pending_adjudication: pendingAdjudication,
     counts,
-    stratified_weighted_precision: stratifiedPrecision,
+    stratified_weighted_precision: formalPrecision,
+    exploratory_partial_precision: exploratoryValue === null ? null : {
+      is_formal: false,
+      covered_strata: coveredStrata,
+      total_strata: byStratum.size,
+      confirmed_n: confirmedN,
+      total_rows: parsedRows.length,
+      value: exploratoryValue,
+    },
     recall: null,
-    recall_note: 'Hit-only stratified sample cannot compute recall; requires separate unchanged-field + injected controls.',
+    recall_note: 'Hit-only stratified sample cannot compute recall; requires separate unchanged-field negative sample + injected controls.',
     strata_count: byStratum.size,
   }
 }
 
-if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/')}`) {
-  const csvPath = process.argv[2]
+if (process.argv[1] && import.meta.url === fileURLToPath(new URL(`file:///${process.argv[1].replace(/\\/g, '/')}`)).replace(/\\/g, '/')) {
+  // noop guard below handles cross-platform CLI execution cleanly
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2)
+  let windowKey = null
+  let csvPath = null
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--window') windowKey = args[++i]
+    else if (!csvPath) csvPath = args[i]
+  }
   if (!csvPath) {
-    console.error('usage: node scripts/openhands_metrics.mjs <review-sheet.csv>')
+    console.error('usage: node scripts/openhands_metrics.mjs [--window 0..31|32..63] <review-sheet.csv>')
     process.exit(2)
   }
   const text = readFileSync(csvPath, 'utf8')
-  console.log(JSON.stringify(evaluateReviewCsv(text), null, 2))
+  console.log(JSON.stringify(evaluateReviewCsv(text, null, windowKey ? {window: windowKey} : {}), null, 2))
 }

@@ -1,0 +1,105 @@
+{
+  "schema_version": "1.0",
+  "dataset": "OpenHands/openhands-feedback",
+  "author": "All Hands AI / OpenHands",
+  "license": "MIT",
+  "data_card_url": "https://huggingface.co/datasets/OpenHands/openhands-feedback/blob/main/README.md",
+  "revision": "facf45600d625510b98222ec584a8c9ac59272a2",
+  "split": "train",
+  "total_review_items": 128,
+  "sampling_strategy": {
+    "method": "stratified_deterministic_sha256",
+    "stratum_key": "field:category",
+    "hash_prefix": "review0:",
+    "per_stratum_cap": 6,
+    "note": "Deterministic SHA-256 sort within each (field, category) stratum selecting min(6, stratum_n) items. Public windows are regression datasets, NOT independent blind tests."
+  },
+  "confirmation_policy": {
+    "formal_confirmed_rule": "Dual-reviewer exact agreement (reviewer_a == reviewer_b, both non-empty, and final_label empty or equal) OR explicit adjudicated final_label.",
+    "excluded_from_formal_precision": ["single_reviewer_only", "pending_adjudication", "unreviewed", "MIXED", "UNCLEAR", "OUT_OF_SCOPE"],
+    "formal_precision_requires_all_strata_complete": true,
+    "recall_from_hit_only_samples": "forbidden (always null)"
+  },
+  "unchanged_field_negative_sampling_plan": {
+    "purpose": "Estimate false-negative / missed-leak rate separately from hit-only precision samples (cannot be merged into hit-only precision denominator).",
+    "population_0_31": 3627,
+    "population_32_63": 4574,
+    "proposed_strategy": "Stratified by field (content, message, extras) and length bucket (<1 KiB, 1..16 KiB, 16..160 KiB, >160 KiB), SHA-256 deterministic seed 'neg_sample_v1:', sample 20 unchanged leaf strings per (window, field) = 120 negative control leaves for future human double-review.",
+    "status": "planned_not_reviewed",
+    "reviewed_n": 0
+  },
+  "windows": {
+    "0..31": {
+      "offset": 0,
+      "length": 32,
+      "row_window": "0..31",
+      "public_only": true,
+      "public_rows_included": 32,
+      "non_public_excluded": 0,
+      "truncated_excluded": 0,
+      "canonical_sha256": "aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a",
+      "summary_file": "docs/openhands-group-c-summary.json",
+      "labels_file": "docs/openhands-labels-0-31.json",
+      "review_sheet": "docs/openhands-review-sheet-61.csv",
+      "sample_rows": 61,
+      "events": 1902,
+      "scanned_leaf_strings": 3763,
+      "utf8_bytes_scanned": 87402892,
+      "changed_items_6mib": 136,
+      "rows_changed_6mib": 16,
+      "non_idempotent": 0,
+      "groups": {
+        "PATH+IP": 5,
+        "IP": 24,
+        "SECRET": 27,
+        "EMAIL": 59,
+        "PATH": 3,
+        "PATH+EMAIL+IP": 18
+      },
+      "fields": {
+        "content": 53,
+        "message": 13,
+        "extras": 70
+      },
+      "human_reviewed_n": 0,
+      "human_precision": null,
+      "independent_maintainer_adoption": 0
+    },
+    "32..63": {
+      "offset": 32,
+      "length": 32,
+      "row_window": "32..63",
+      "public_only": true,
+      "public_rows_included": 32,
+      "non_public_excluded": 0,
+      "truncated_excluded": 0,
+      "canonical_sha256": "0e8b7e2a8bd29e9c4f4134a7a31052a0f0d85ba7a310c3ab0179cfe5a3aad5d6",
+      "summary_file": "docs/openhands-window-32-63-summary.json",
+      "labels_file": "docs/openhands-labels-32-63.json",
+      "review_sheet": "docs/openhands-review-sheet-67.csv",
+      "sample_rows": 67,
+      "events": 2305,
+      "scanned_leaf_strings": 4736,
+      "utf8_bytes_scanned": 14693230,
+      "changed_items_6mib": 162,
+      "rows_changed_6mib": 13,
+      "non_idempotent": 0,
+      "groups": {
+        "EMAIL": 107,
+        "PATH": 13,
+        "SECRET": 21,
+        "EMAIL+SECRET": 9,
+        "PATH+EMAIL": 5,
+        "IP": 7
+      },
+      "fields": {
+        "message": 26,
+        "extras": 56,
+        "content": 80
+      },
+      "human_reviewed_n": 0,
+      "human_precision": null,
+      "independent_maintainer_adoption": 0
+    }
+  }
+}

@@ -1,0 +1,134 @@
+import {spawnSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join, resolve} from 'node:path'
+
+// Builds a standalone LOCAL offline CLI distribution archive (`_build/publish/trajectlint-cli-<ver>.zip`).
+// Explicitly distinct from the pure MoonBit library package (`baiheyuan2233-trajectlint-<ver>.zip`)
+// — NEVER claims these JS/CLI artifacts are inside Mooncakes.
+
+const modText = readFileSync('moon.mod', 'utf8')
+const ver = modText.match(/version\s*=\s*"([^"]+)"/)?.[1] ?? '0.2.0'
+const gitSha = spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim() || 'unknown'
+const nodeVer = process.version
+const moonVer = spawnSync('moon', ['version'], {encoding: 'utf8'}).stdout.trim() || 'unknown'
+
+const SOURCES = [
+  ['cli.mjs', 'cli.mjs'],
+  ['scripts/audit_unified.mjs', 'audit_unified.mjs'],
+  ['_build/js/release/build/cmd/bridge/bridge.js', 'bridges/trajectlint.js'],
+  ['integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js', 'bridges/moon_trace.js'],
+  ['integration/_build/js/release/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js', 'bridges/openhands.js'],
+  ['LICENSE', 'LICENSE'],
+]
+
+for (const [src] of SOURCES) {
+  if (!existsSync(src)) {
+    throw new Error(`Missing required build artifact for CLI bundle: ${src}`)
+  }
+}
+
+const outDir = resolve('_build/publish')
+mkdirSync(outDir, {recursive: true})
+const zipPath = join(outDir, `trajectlint-cli-${ver}.zip`)
+if (existsSync(zipPath)) rmSync(zipPath, {force: true})
+
+const stage = mkdtempSync(join(tmpdir(), 'tl-cli-bundle-'))
+try {
+  mkdirSync(join(stage, 'bridges'), {recursive: true})
+  const fileHashes = {}
+  for (const [src, dst] of SOURCES) {
+    const data = readFileSync(src)
+    writeFileSync(join(stage, dst), data)
+    fileHashes[dst] = createHash('sha256').update(data).digest('hex')
+  }
+
+  const cliReadme = `# TrajectLint Standalone Offline CLI (${ver})
+
+> Local offline CLI distribution archive — **separate** from the pure MoonBit library package on Mooncakes (\`baiheyuan2233/trajectlint@${ver}\`). These JS bundles are **NOT** included in the Mooncakes library archive.
+
+## Runtime Requirement
+- Node.js >= 20 (tested on ${nodeVer})
+- Zero npm dependencies, zero network access required, read-only by default.
+
+## Usage (works from ANY working directory)
+- \`node cli.mjs [--stream] [--provenance|--provenance-strict] FILE|-\`
+- \`node cli.mjs [--otlp] [--provenance|--provenance-strict] FILE --redact NEW_FILE\`
+- \`node audit_unified.mjs [--format auto|trajectlint|moon_trace|openhands] [--sidecar FILE] FILE|-\`
+
+## Exit Codes
+- \`0\`: \`GO\` (and \`publishable=true\` when source privacy/coverage applies)
+- \`1\`: \`HOLD\` / \`INCOMPLETE\` / \`UNAUDITABLE\`
+- \`2\`: Invalid arguments, incompatible flag combo, schema/identifier privacy rejection, missing bridge, or parse/I/O error
+
+## Known Limitations
+- Answer-level provenance verifies call existence, availability timestamps, execution mode, and retry recovery chains — NOT semantic entailment.
+- OpenHands natural rule hits are NOT human-confirmed leaks (\`human_reviewed_n=0, human_precision=null\`).
+- \`--stream\` does not combine with \`--redact\` or \`--otlp\`.
+`
+  writeFileSync(join(stage, 'CLI-README.md'), cliReadme, 'utf8')
+  fileHashes['CLI-README.md'] = createHash('sha256').update(readFileSync(join(stage, 'CLI-README.md'))).digest('hex')
+
+  const manifest = {
+    bundle: `trajectlint-cli-${ver}`,
+    kind: 'standalone_offline_cli_archive',
+    included_in_mooncakes: false,
+    version: ver,
+    license: 'Apache-2.0',
+    runtime: 'Node.js >= 20 (ESM)',
+    build_source: {
+      repository: 'https://github.com/baiheyuan2233/trajectlint',
+      git_sha: gitSha,
+      node_version: nodeVer,
+      moon_version: moonVer,
+      profile: 'js-release',
+    },
+    read_only_default: true,
+    supported_formats: ['trajectlint', 'moon_trace', 'moon_trace_paired (--sidecar)', 'openhands'],
+    exit_codes: {'0': 'GO / publishable', '1': 'HOLD / INCOMPLETE / UNAUDITABLE', '2': 'invalid args / schema / parse / I/O error'},
+    uncovered_scope: [
+      'Semantic claim entailment is not verified',
+      'No third-party maintainer adoption yet (Group D = 0)',
+      'No human-reviewed OpenHands labels yet (reviewed_n = 0, precision = null)',
+      'Windows Native runtime requires MSVC (verified on Linux Native CI)',
+    ],
+    files_sha256: Object.fromEntries(Object.entries(fileHashes).sort()),
+  }
+  writeFileSync(join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+
+  const filesToZip = [...Object.keys(fileHashes).sort(), 'manifest.json']
+  const py = spawnSync('python3', ['-c', `import zipfile, pathlib, sys
+z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)
+base = pathlib.Path(sys.argv[2])
+for rel in sys.argv[3:]:
+    p = base / rel
+    zi = zipfile.ZipInfo(rel, (2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    z.writestr(zi, p.read_bytes())
+z.close()`, zipPath, stage, ...filesToZip], {encoding: 'utf8'})
+  if (py.error || py.status !== 0) {
+    const py2 = spawnSync('python', ['-c', `import zipfile, pathlib, sys
+z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)
+base = pathlib.Path(sys.argv[2])
+for rel in sys.argv[3:]:
+    p = base / rel
+    zi = zipfile.ZipInfo(rel, (2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    z.writestr(zi, p.read_bytes())
+z.close()`, zipPath, stage, ...filesToZip], {encoding: 'utf8'})
+    if (py2.error || py2.status !== 0) throw new Error(`zip creation failed: ${py2.stderr || py.stderr}`)
+  }
+
+  const zipBytes = readFileSync(zipPath)
+  console.log(JSON.stringify({
+    ok: true,
+    archive: `_build/publish/trajectlint-cli-${ver}.zip`,
+    size_bytes: zipBytes.length,
+    sha256: createHash('sha256').update(zipBytes).digest('hex'),
+    file_count: filesToZip.length,
+    included_in_mooncakes: false,
+  }, null, 2))
+} finally {
+  rmSync(stage, {recursive: true, force: true})
+}
