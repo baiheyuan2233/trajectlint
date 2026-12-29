@@ -573,9 +573,9 @@ test "P1: /root/ paths, 0.x IPv4 policy, generic Product/version, and Bearer pro
 }
 
 ///|
-test "P1: UTF-8 BOM is stripped consistently and recovered failed call allows overall_status=success" {
+test "P1: UTF-8 BOM is stripped consistently and same-target retry allows overall_status=success" {
   let with_bom = "\u{FEFF}" +
-    "{\"id\":\"retry_01\",\"overall_status\":\"success\",\"unresolved_items\":[],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-28T10:00:00Z\",\"content\":\"Fetch\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-28T10:00:10Z\",\"content\":\"Recovered via mirror.\",\"tool_calls\":[{\"call_id\":\"r_c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://a.test/404\",\"status\":\"failed\",\"started_at\":\"2026-12-28T10:00:01Z\",\"finished_at\":\"2026-12-28T10:00:02Z\",\"http_status\":404,\"content\":\"\",\"error_snippet\":\"404 Not Found\"},{\"call_id\":\"r_c2\",\"tool_name\":\"http_fetch\",\"url\":\"https://mirror.test/ok\",\"status\":\"success\",\"started_at\":\"2026-12-28T10:00:03Z\",\"finished_at\":\"2026-12-28T10:00:05Z\",\"http_status\":200,\"content\":\"Complete documentation body recovered from mirror exceeding sixty-four UTF-8 bytes cleanly.\"}]}]}"
+    "{\"id\":\"retry_01\",\"overall_status\":\"success\",\"unresolved_items\":[],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-28T10:00:00Z\",\"content\":\"Fetch\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-28T10:00:10Z\",\"content\":\"Recovered via retry.\",\"tool_calls\":[{\"call_id\":\"r_c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://a.test/doc\",\"status\":\"failed\",\"started_at\":\"2026-12-28T10:00:01Z\",\"finished_at\":\"2026-12-28T10:00:02Z\",\"http_status\":503,\"content\":\"\",\"error_snippet\":\"503 Temporary\"},{\"call_id\":\"r_c2\",\"tool_name\":\"http_fetch\",\"url\":\"https://a.test/doc\",\"status\":\"success\",\"started_at\":\"2026-12-28T10:00:03Z\",\"finished_at\":\"2026-12-28T10:00:05Z\",\"http_status\":200,\"content\":\"Complete documentation body recovered on same-URL retry exceeding sixty-four UTF-8 bytes cleanly.\"}]}]}"
   match @trajectlint.audit_jsonl(with_bom) {
     Ok(rep) => {
       assert_eq(rep.verdict, @trajectlint.Verdict::Go)

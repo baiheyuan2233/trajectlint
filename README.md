@@ -56,8 +56,8 @@ node evaluate.mjs
 | `R04-TRUNCATED` | **P0** | Hard content truncation markers (`[...truncated...]`) |
 | `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and per-trajectory body equality |
 | `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | Rejects out-of-range HTTP status codes or `status: "success"` paired with 4xx/5xx HTTP status |
-| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment (allows `success` when a failed call was recovered by a later valid `success` call and `unresolved_items` is empty) |
-| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items` (any Windows drive `[A-Za-z]:\Users\`, POSIX `/Users/`/`/home/`/`/root/`, single- & multi-line nested JSON/Header/Query/Bearer/PEM secrets, `0.0.0.0` allowed while bare `0.x.y.z` flagged, generic `Product/x.y.z.w` version preservation, conservative `HOLD` on truncated PEM or unterminated JSON secret) without echoing raw identifiers |
+| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment (allows `success` only when every failed call is recovered by a later valid `success` call to the exact same URL with `started_at >= failed.finished_at` and `unresolved_items` is empty) |
+| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items` (any Windows drive `[A-Za-z]:\Users\`, POSIX `/Users/`/`/home/`/`/root/` preserving trailing sentence punctuation, single- & multi-line nested JSON string/array/object secrets, Header/Query/Bearer/PEM secrets, URL-path IPv4s never exempted by version heuristics, `0.0.0.0` allowed while bare `0.x.y.z` flagged, non-URL `Product/x.y.z.w` & `RFC <num> x.y.z.w` preservation, conservative `HOLD` on truncated PEM or unterminated JSON secret) without echoing raw identifiers |
 | `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
 | `R07-LOW-DIVERSITY` | **P1** | Configurable minimum unique source domain diversity check (`AuditConfig.min_unique_domains`) |
 
@@ -113,6 +113,12 @@ let safe = @trajectlint.redact_sensitive(raw_log)
 - `trajectlint_test.mbt` & `privacy_test.mbt` — 45-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`)
 - `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 6 end-to-end integration tests (including UTF-8 BOM stripping and conservative uncertain-boundary gating)
 - `evaluate.mjs` — Development (17 pos / 17 neg) and holdout (16 pos / 16 neg) redaction benchmark script
+- `review/` — Integrated external regression suites (`boundary-23.mjs`, `check-0c2d594.mjs`, `extra-47496d3.mjs`, `new-13.mjs`)
+
+### Product Policy on Ambiguous Technical Text (Conservative Safety)
+- **Space-separated `<Word> <a.b.c.d>` (e.g., `OpenSSL 3.0.2.1`)**: Without an explicit version/section marker (`v`, `version`, `release`, `build`, `Section`, `RFC <num>`, or non-URL `Product/a.b.c.d`), space-separated four-octet numbers are lexically indistinguishable from `host 10.33.0.42` or `from 192.0.2.122`. Rather than maintaining a brittle software-name allowlist, `trajectlint` conservatively flags bare `<Word> <a.b.c.d>`.
+- **Dotted package attributes (`sk-learn.<attr>`)**: Standalone `sk-learn` and path-delimited `sk-learn/docs/intro` are preserved, whereas dotted suffixes like `sk-learn.foo` / `sk-learn.models` are conservatively flagged as potential prefixed credentials (aligned with `privacy_test.mbt`).
+- **Passing tests is not a formal anonymization proof**: Automated checks cover known structural and lexical classes only; IPv6, encoded/split secrets, and unquoted multi-word paths without separators or extensions remain outside current guarantees and require human review before public release.
 
 ## License
 

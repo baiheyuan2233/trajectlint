@@ -110,8 +110,9 @@ pub fn audit_trajectories(
     let mut last_user_ms : Int64? = None
     let mut prev_turn_ms : Int64? = None
     let mut prev_turn_index = 0
-    let mut has_failed_or_partial = false
-    let mut has_success_call = false
+    let mut has_partial_call = false
+    let failed_calls : Array[(String, Int64?)] = []
+    let success_calls : Array[(String, Int64?)] = []
     let mut valid_user_turns = 0
     let mut all_event_turns = traj.turns.length() > 0
     let mut any_tool_calls = false
@@ -426,7 +427,11 @@ pub fn audit_trajectories(
               })
             }
             if is_valid_doc {
-              has_success_call = true
+              let succ_start : Int64? = match start_res {
+                Ok(ms) => Some(ms)
+                Err(_) => None
+              }
+              success_calls.push((tc.url, succ_start))
               let fp = content_fingerprint(tc.content)
               match seen_content_hashes.get(fp) {
                 Some(_) =>
@@ -451,9 +456,13 @@ pub fn audit_trajectories(
               }
             }
           }
-          Partial => has_failed_or_partial = true
+          Partial => has_partial_call = true
           Failed => {
-            has_failed_or_partial = true
+            let fail_end : Int64? = match end_res {
+              Ok(ms) => Some(ms)
+              Err(_) => None
+            }
+            failed_calls.push((tc.url, fail_end))
             if tc.error_snippet.trim().to_owned() == "" {
               findings.push({
                 rule_id: "R05-EMPTY-ERR-SNIPPET",
@@ -532,14 +541,36 @@ pub fn audit_trajectories(
     }
 
     // R05: Task-level overall_status consistency
-    // Allows overall_status="success" when a failed call was recovered by a later valid
-    // success call and unresolved_items is empty; flags conflict when unresolved_items
-    // remain OR when failures occurred with zero successful recovery.
+    // A failed call is considered recovered ONLY if a later valid success call targets
+    // the exact same non-empty URL with started_at >= failed.finished_at.
+    let mut has_unrecovered_failure = has_partial_call
+    for fi = 0; fi < failed_calls.length(); fi = fi + 1 {
+      let (f_url, f_end_opt) = failed_calls[fi]
+      let mut recovered = false
+      if f_url != "" {
+        match f_end_opt {
+          Some(f_end) =>
+            for si = 0; si < success_calls.length(); si = si + 1 {
+              let (s_url, s_start_opt) = success_calls[si]
+              match s_start_opt {
+                Some(s_start) =>
+                  if s_url == f_url && s_start >= f_end {
+                    recovered = true
+                    break
+                  }
+                None => ()
+              }
+            }
+          None => ()
+        }
+      }
+      if !recovered {
+        has_unrecovered_failure = true
+        break
+      }
+    }
     if to_ascii_lower(traj.overall_status) == "success" &&
-      (
-        traj.unresolved_items.length() > 0 ||
-        (has_failed_or_partial && !has_success_call)
-      ) {
+      (traj.unresolved_items.length() > 0 || has_unrecovered_failure) {
       findings.push({
         rule_id: "R05-STATUS-CONFLICT",
         severity: P1Warning,

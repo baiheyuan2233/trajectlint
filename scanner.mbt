@@ -175,8 +175,48 @@ fn is_pure_lower_word(s : String) -> Bool {
 }
 
 ///|
+/// Check if the token containing `pos` is inside a URL (starts with http://, https://, etc.).
+fn is_inside_url(chars : Array[Char], pos : Int32) -> Bool {
+  let mut s = pos
+  while s > 0 &&
+        !is_json_ws(chars[s - 1]) &&
+        chars[s - 1] != '"' &&
+        chars[s - 1] != '\'' &&
+        chars[s - 1] != '(' &&
+        chars[s - 1] != '[' &&
+        chars[s - 1] != '<' {
+    s = s - 1
+  }
+  let tok = to_ascii_lower(chars_slice(chars, s, pos))
+  tok.has_prefix("http://") ||
+  tok.has_prefix("https://") ||
+  tok.has_prefix("ftp://") ||
+  tok.has_prefix("ws://") ||
+  tok.has_prefix("wss://")
+}
+
+///|
+/// Check if the immediately preceding text matches `RFC <digits> ` (e.g. "RFC 9110 ").
+fn has_rfc_number_prefix(chars : Array[Char], start : Int32) -> Bool {
+  let mut p = start - 1
+  if p < 4 || chars[p] != ' ' {
+    return false
+  }
+  p = p - 1
+  let mut digits = 0
+  while p >= 0 && is_ascii_digit(chars[p]) {
+    digits = digits + 1
+    p = p - 1
+  }
+  if digits < 3 || digits > 5 || p < 3 || chars[p] != ' ' {
+    return false
+  }
+  starts_with_ci_at(chars, p - 3, "rfc".to_array())
+}
+
+///|
 /// Check immediate preceding context before an `a.b.c.d` token.
-/// Uses general lexical patterns (product/version slash, section/version markers)
+/// Uses general lexical patterns (non-URL product/version slash, RFC <num>, section/version markers)
 /// without maintaining a product-name allowlist.
 fn is_benign_dotted_quad(
   chars : Array[Char],
@@ -187,9 +227,16 @@ fn is_benign_dotted_quad(
   if octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0 {
     return true
   }
-  // General "<Product>/<a.b.c.d>" version syntax (e.g. Chrome/132.0.6793.0, OpenSSL/3.0.12.1)
+  // Never exempt IPv4s inside URLs (fixes https://example.invalid/lookup/192.0.2.71)
+  if is_inside_url(chars, start) {
+    return false
+  }
+  // General "<Product>/<a.b.c.d>" version syntax outside URLs (e.g. SDK/4.3.2.1, OpenSSL/3.0.12.1)
   if start >= 2 && chars[start - 1] == '/' && is_ascii_alnum(chars[start - 2]) {
-    // Exclude URLs like "http://198.51.100.14" where chars[start - 2] is '/'
+    return true
+  }
+  // General "RFC <number> <section>" reference (e.g. "RFC 9110 5.3.2.1")
+  if has_rfc_number_prefix(chars, start) {
     return true
   }
   let prefix_start = if start >= 12 { start - 12 } else { 0 }
@@ -343,6 +390,15 @@ fn scan_full_path_end(
       last_non_space = pos + 1
     }
     pos = pos + 1
+  }
+  // Strip trailing sentence-ending punctuation (e.g. "Saved C:\Users\Alice\a.csv.")
+  while last_non_space > start + prefix_len {
+    let tail = chars[last_non_space - 1]
+    if tail == '.' || tail == '!' || tail == '?' || tail == ':' {
+      last_non_space = last_non_space - 1
+    } else {
+      break
+    }
   }
   last_non_space
 }
@@ -504,6 +560,75 @@ fn find_structured_secret_spans(
               } else {
                 // Unterminated sensitive JSON string: conservatively cover through end of text
                 found.push((v_start, n, key, chars_slice(chars, v_start, n)))
+                i = n
+                continue
+              }
+            } else if p < n && (chars[p] == '[' || chars[p] == '{') {
+              // Sensitive JSON key holding an array or nested object (e.g. {"api_key":["ToyMarker343"]})
+              let c_start = p
+              let mut depth = 0
+              let mut q = p
+              let mut in_str = false
+              while q < n {
+                let ch = chars[q]
+                if in_str {
+                  if ch == '\\' && q + 1 < n {
+                    q = q + 2
+                    continue
+                  } else if ch == '"' {
+                    in_str = false
+                  }
+                } else if ch == '"' {
+                  in_str = true
+                } else if ch == '[' || ch == '{' {
+                  depth = depth + 1
+                } else if ch == ']' || ch == '}' {
+                  depth = depth - 1
+                  if depth == 0 {
+                    q = q + 1
+                    break
+                  }
+                }
+                q = q + 1
+              }
+              if depth == 0 {
+                let mut inner_hits = 0
+                let mut r = c_start + 1
+                while r < q - 1 {
+                  if chars[r] == '"' {
+                    let s_start = r + 1
+                    let mut s_end = s_start
+                    while s_end < q - 1 && chars[s_end] != '"' {
+                      if chars[s_end] == '\\' && s_end + 1 < q - 1 {
+                        s_end = s_end + 2
+                      } else {
+                        s_end = s_end + 1
+                      }
+                    }
+                    if s_end < q - 1 && chars[s_end] == '"' {
+                      let elem = chars_slice(chars, s_start, s_end)
+                      if !is_placeholder_secret(elem) {
+                        found.push((s_start, s_end, key, elem))
+                        inner_hits = inner_hits + 1
+                      }
+                      r = s_end + 1
+                      continue
+                    }
+                  }
+                  r = r + 1
+                }
+                if inner_hits == 0 {
+                  let raw_container = chars_slice(chars, c_start, q)
+                  if raw_container != "[]" &&
+                    raw_container != "{}" &&
+                    !raw_container.contains("[REDACTED_SECRET]") {
+                    found.push((c_start, q, key, raw_container))
+                  }
+                }
+                i = q
+                continue
+              } else {
+                found.push((c_start, n, key, chars_slice(chars, c_start, n)))
                 i = n
                 continue
               }
@@ -704,12 +829,16 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         p = p + 1
       }
       let tok = chars_slice(chars, t_start, p)
-      // Avoid false positives on English prose like "Bearer authentication" or "Bearer token"
-      // (pure lowercase ASCII word without digits/uppercase/symbols), while always catching
-      // real credentials (mixed case, digits, hyphens/dots/underscores, or Authorization header).
-      if tok.length() >= 4 &&
-        !is_placeholder_secret(tok) &&
-        !is_pure_lower_word(tok) {
+      // Only treat as English prose when token is a short lowercase word (<= 14 chars)
+      // AND is followed by continuing English prose (e.g. "The Bearer authentication scheme...").
+      // Long opaque lowercase tokens or standalone "Bearer <word>" are always flagged as secrets.
+      let has_following_prose = p + 1 < n &&
+        chars[p] == ' ' &&
+        is_ascii_alpha(chars[p + 1])
+      let is_prose_desc = is_pure_lower_word(tok) &&
+        tok.length() <= 14 &&
+        has_following_prose
+      if tok.length() >= 4 && !is_placeholder_secret(tok) && !is_prose_desc {
         let mut covered = false
         for si = 0; si < spans.length(); si = si + 1 {
           if i >= spans[si].0 && p <= spans[si].1 {
