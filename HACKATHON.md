@@ -136,3 +136,12 @@ node review/followup-13.mjs
 - **兼容性与打包**：独立复现 `compat.mbt` 的 `Error [0011]` 与 `Error [4044]`，已删除 README 中“100% 源码兼容”表述并补充迁移说明；新增 `.moonignore` 排除嵌套 `integration/` 及开发脚本，发布归档解压至独立目录可自包含通过检查与测试。
 - **60 秒演示与生态调研**：新增 `scripts/demo_60s.mjs`（5 拍全部自检通过）与 `docs/ecosystem-adoption-plan.md`（公开仓调研与 `moon-trace` 离线适配协议；当前无外部采用记录）。
 - **Mooncakes 状态**：`moon view baiheyuan2233/trajectlint` 返回 404（版本空闲），本机 `moon whoami` 为 `Not logged in`，未执行 `moon publish`。
+
+### 夜间自主冲刺与发布彩排 · 2026-12-30 · 响应 `review-6367f79`（基线 `6367f79`）
+
+以下为相对 `6367f79` 的真实增量与复核记录（未执行 `moon login` / `moon publish`，未联系外部项目，未虚构外部采用）：
+
+- **P0 默认邮箱域名豁免修复**：`scanner.mbt` 中 `find_email_leaks` 与 `redact_sensitive` 默认仅豁免 RFC 2606 示例域名（`example.com`、`example.org`、`example.net`），关闭真实组织域名（`ietf.org`、`w3.org`）的默认豁免与原样落盘。`review-6367f79/policy.mjs` 验证 `ietf.org`/`w3.org` 由修复前 `GO / retained=true` 转为 `HOLD -> GO / retained=false`；新增 `review/policy-email.mjs`（**15/15**），`evaluate.mjs` 4 条组织邮箱迁为阳性并增组织 URL 阴性对照。MoonBit 核心单测升至 **65/65**，`verify_external.mjs` 升至 **13/13**（8 组外部回归 **106/108**，仅 `R02`/`R03` 声明保守误伤）。
+- **P1 归档断言、README 对齐与真实三库 60s 演示**：新增 `scripts/verify_package.mjs`（校验 9 项必需文件与 0 项禁止文件，并在无 `moon.work` 独立解压目录跑通 `moon check --deny-warn` 与双后端 `moon test`）；`README.md` 如实修正 `cmd/bridge`/`cmd/main` 位于归档内而 `cli.mjs` 不在归档内。修正 `scripts/demo_60s.mjs` 口径并新增纯 MoonBit `integration/demo_60s/`（真实调用 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0`，双后端通过）。
+- **Moon Trace 离线适配器与冻结评测管线**：基于 `review-6367f79/batch.jsonl`（SHA256 `e64dc4031a9198f650f635f36cba52f304d4fb3935c3b7298c964dcc518cb153`）构建零外部依赖的纯 MoonBit `integration/moon_trace/`（**69/69** 单测，双后端 `js`/`wasm-gc` 通过），新增 `scripts/run_moon_trace_eval.mjs`（Group A 32 轨迹基线 + 8 项 Group B 变体 + 4 项 sidecar 对照）与 `docs/eval-manifest.json` + `scripts/eval_pipeline.mjs`（严格分离 **A/B/C/D**，如实披露 `C=0`、`D=0`）。
+- **隔离基准、Native CI 与发布清单**：`scripts/bench_provenance.mjs` 升级为每规模独立新子进程并覆盖 Debug/Release（100–10,000 条 + 单条 2,000 调用 + CLI 端到端 100/1,000 条），`js-release-bridge` 10,000 条（60,000 调用/引用）中位耗时 `3,112.61 ms`（`8.69 MiB/s`，`592,540 KiB` RSS）。`.github/workflows/stable_check.yml` 新增独立 `native-ubuntu` 任务（保留 `macos-latest` 矩阵）。发布停止门禁见 `docs/release-checklist.md`。

@@ -16,12 +16,12 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 | 状态 | 能力范围 | 说明 |
 | :--- | :--- | :--- |
 | **已实现并已验证 (`v0.2.0`)** | `R00`–`R07` 轨迹级因果、引用、结构、状态恢复审计 | RFC 3339 时间戳解析、`user <= started_at <= finished_at <= assistant`、全局唯一 `call_id`、轨迹级 `referenced_call_ids` 存在性校验、同 URL 有序重试恢复 |
-| **已实现并已验证 (`v0.2.0`)** | 统一结构化隐私扫描、脱敏与不确定边界阻断 | 递归 RFC 8259 JSON 值解析（含 `\uXXXX` 键名解码、数字/混合数组/嵌套对象）、完整占位符精确匹配、敏感键短值保护、Header/Query/PEM/Bearer、全盘符及 POSIX 路径、IPv4/Email、截断/未闭合容器保守 `HOLD` |
-| **已实现并已验证 (`v0.2.0`)** | JS Bridge、Node CLI、OTLP 单 span 投影与外部回归 CI | 仅在最终 `GO` 时以 `wx`/`0o600` 写出新文件；CI 显式构建 JS 桥并运行 `node scripts/verify_external.mjs` 检查 `pass`/`residual`/`echo` 与落盘文件 |
-| **已实现并已验证 (`v0.2.0`)** | 三库联合消费集成示例 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 联合运行 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0`（5 条合成对照场景） |
+| **已实现并已验证 (`v0.2.0`)** | 统一结构化隐私扫描、脱敏与不确定边界阻断 | 递归 RFC 8259 JSON 值解析（含 `\uXXXX` 键名解码、数字/混合数组/嵌套对象）、完整占位符精确匹配、敏感键短值保护、Header/Query/PEM/Bearer、全盘符及 POSIX 路径、IPv4/Email（**默认仅豁免 RFC 2606 示例域名 `example.com`/`example.org`/`example.net`；真实组织域名如 `ietf.org`/`w3.org` 默认拦截并脱敏，仅显式传参豁免**）、截断/未闭合容器保守 `HOLD` |
+| **已实现并已验证 (`v0.2.0`)** | JS Bridge、Node CLI、OTLP 单 span 投影与外部回归 CI | 仅在最终 `GO` 时以 `wx`/`0o600` 写出新文件；CI 显式构建 JS 桥并运行 `node scripts/verify_external.mjs`（**13/13**）、`node scripts/verify_package.mjs`（归档内容断言 + 独立解压测试）与 `native-ubuntu` 任务 |
+| **已实现并已验证 (`v0.2.0`)** | 三库联合消费与真实三库 60 秒对照演示 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 运行 `integration/consumer`（5 条对照场景）及 `integration/demo_60s`（真实调用 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0` 完整 5 拍对照） |
 | **已实现并已验证 (`Phase 2`)** | **Answer-level Evidence Provenance（回答级证据追溯）** | 纯 MoonBit [`provenance.mbt`](provenance.mbt) + `cli.mjs --provenance` / `--provenance-strict`：拦截跨轮未来证据引用（`R08-FUTURE-EVIDENCE`）、统一交付时间校验（违规引用不计入 `verified_citations`）、合法并行（`parallel_group`）、显式 `retry_of` 恢复/错序/跨目标/环检测、时钟偏差容忍及严格模式 `P0` 三态阻断；旧 `v0.2.0` 核心 API 保持不变（`integration/consumer/main.mbt` 零改动通过），Phase 2 增量 API 迁移说明见下文 |
-| **规划/调研完成（未获外部采用）** | **60 秒对照演示与生态调研** | [`scripts/demo_60s.mjs`](scripts/demo_60s.mjs) 与 [`docs/ecosystem-adoption-plan.md`](docs/ecosystem-adoption-plan.md)（调研公开仓库与接入协议；**尚无可核实的第三方独立采用记录**） |
-| **待完成（外部发布动作）** | **Mooncakes.io 正式发布** | 本地 `moon package --list` 已通过；因本机尚未执行 `moon login`，`baiheyuan2233/trajectlint@0.2.0` **尚未发布到 mooncakes.io** |
+| **已实现并已验证 (`离线适配器`)** | **Moon Trace 离线适配器与冻结评测管线** ([`integration/moon_trace/`](integration/moon_trace/README.md)) | 面向 `guo-dong-123/moon-trace@0.1.3`（MIT）导出格式（Group A：32 条合成输入轨迹 / 64 个 Span，SHA256 已锁定）的纯 MoonBit 只读解析、作用域 ID 投影、结构/时序/隐私审计及显式 sidecar 对照；`scripts/eval_pipeline.mjs` 严格分离 **A/B/C/D** 四组（`C=0`、`D=0` 如实披露） |
+| **待完成（外部发布动作）** | **Mooncakes.io 正式发布** | `node scripts/verify_package.mjs` 已通过（含独立解压测试）；因本机尚未执行 `moon login`，`baiheyuan2233/trajectlint@0.2.0` **尚未发布到 mooncakes.io**（见 [`docs/release-checklist.md`](docs/release-checklist.md)） |
 
 ---
 
@@ -30,7 +30,11 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 当前仓库 `baiheyuan2233/trajectlint@0.2.0` **尚未发布到 Mooncakes 注册表**（需维护者完成 `moon login && moon publish`）。
 
 - **MoonBit 核心库（发布前本地 workspace 方式）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)。发布归档通过 [`.moonignore`](.moonignore) 排除了 `integration/`、`review/`、`scripts/`、`docs/` 等开发目录，确保安装包自身不携带嵌套模块或本地工作区依赖。
-- **Node CLI（从仓库检出目录运行）**：`cli.mjs` 与 `cmd/bridge` 位于仓库中（不在 Mooncakes 纯库归档内），在仓库根目录运行 `moon build --target js` 后通过 `node cli.mjs ...` 使用。
+- **Node CLI（从仓库检出目录运行）**：`cli.mjs` 不在 Mooncakes 归档内；发布归档 **包含** `cmd/bridge` 与 `cmd/main` 源码文件，排除了 `cli.mjs`、`cli.test.mjs`、`evaluate.mjs`、`integration/`、`review/`、`scripts/`、`docs/`、`AGENTS.md`、`HACKATHON.md` 等开发文件（由 `node scripts/verify_package.mjs` 自动断言并在独立解压目录验证）。在仓库根目录运行 `moon build --target js` 后通过 `node cli.mjs ...` 使用。
+- **邮件默认豁免策略迁移（P0 修复）**：
+  - `find_email_leaks` 与 `redact_sensitive` 默认**仅豁免 RFC 2606 保留示例域名**（`example.com`、`example.org`、`example.net`）。真实组织域名（如 `ietf.org`、`w3.org`）及其子域名在默认模式下均被拦截并脱敏，不再默认原样落盘。
+  - 若业务确需放行特定组织域名，请显式传入 `allowed_domains~`（如 `redact_sensitive(txt, allowed_domains=["example.org", "ietf.org"])`）；非邮箱的组织 URL（如 `https://ietf.org/rfc/rfc9110.txt`）不受影响。
+  - 内置 `evaluate.mjs` 中原先作为阴性的 4 条真实组织域名邮箱已迁移为阳性断言，并新增组织 URL 作为阴性对照。
 - **兼容性与迁移说明**：
   - `v0.2.0` 核心 API（`ToolCall`、`Turn`、`Trajectory`、`AuditConfig`、`AuditReport`、`audit_jsonl`、`audit_trajectories`、`redact_sensitive`）保持不变，`integration/consumer/main.mbt` 无需改动即可编译运行。
   - Phase 2 直接调用方（`e77b927 -> 28dfc2e+`）存在三处新增枚举/字段变更，旧代码对 `CallExecutionMode` 做穷尽匹配或构造 `AnswerProvenanceSummary` 字面量时会触发编译错误（已独立复现 `Error [0011]` 与 `Error [4044]`）：
@@ -105,26 +109,48 @@ node --test cli.test.mjs
 # 3. 外部回归脚本 + 基准 + 落盘残留检查 (读取 JSON pass/residual/echo)
 node scripts/verify_external.mjs
 
-# 4. Mooncakes 打包检查 (仅构建本地归档，不执行发布)
-moon package --list
+# 4. Mooncakes 打包断言 + 独立解压自检 (仅构建本地归档，不执行发布)
+node scripts/verify_package.mjs
 
-# 5. 三库联合消费集成验证
+# 5. 三库联合消费 & 真实三库 60 秒对照演示
 cd integration/consumer
 moon check --target js --deny-warn
 moon run . --target js
 moon run . --target wasm-gc
+
+cd ../demo_60s
+moon check --target js --deny-warn
+moon run . --target js
+moon run . --target wasm-gc
+
+# 6. Moon Trace 离线适配器 & 冻结评测管线
+cd ../moon_trace
+moon check --deny-warn
+moon test --target js
+moon test --target wasm-gc
+moon build --target js
+moon run cmd/main --target js
+moon run cmd/main --target wasm-gc
+cd ../..
+node scripts/run_moon_trace_eval.mjs
+node scripts/eval_pipeline.mjs
 ```
 
 ### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-- **MoonBit 核心测试**：**63/63** 通过（含 9 组 `provenance_test.mbt` 回归与新接口最小消费测试；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **MoonBit 核心测试**：**65/65** 通过（含默认组织域名邮箱拦截与显式豁免单测；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
 - **Node CLI 集成测试** (`cli.test.mjs`)：**11/11** 通过（含 `review-28dfc2e` 新增 12 例时间边界/时区/生命周期/批次/空 ID 断言及 `--provenance-strict` 跨轮未来证据阻断）。
-- **60 秒对照演示** (`node scripts/demo_60s.mjs`)：5 个节点全部断言通过（隐私干净 + 步骤一致 + 默认 `GO` + 严格 `HOLD` 捕获 `R08-FUTURE-EVIDENCE` + 修正对照 `GO`）。
-- **规模化基准** (`node scripts/bench_provenance.mjs`, `js-debug-bridge`, `strict_provenance: true`)：100 条 `69.93 ms`（3.80 MiB/s）、1,000 条 `505.64 ms`（5.30 MiB/s）、5,000 条 `2,122.55 ms`（6.37 MiB/s，含 30,000 调用与 30,000 引用）。
+- **60 秒对照演示**：
+  - 独立 JS CLI (`node scripts/demo_60s.mjs`)：5 拍全部断言通过（明确标注仅使用本地 `trajectlint redact` 指定字段检查与步骤名对照，不冒充外部库调用）。
+  - 真实三库纯 MoonBit (`integration/demo_60s`)：调用真实 `moon_scrub@0.5.2`、`mooneval@0.2.2` 与 `trajectlint@0.2.0`（默认 `GO` 100 → 严格 `HOLD` 75 捕获 `R08-FUTURE-EVIDENCE` → 修正对照 `GO` 100），双后端 `js` / `wasm-gc` 通过。
+- **隔离进程规模化与内存基准** (`node scripts/bench_provenance.mjs --profile both --runs 5`，`strict_provenance: true`，AMD Ryzen 9 8945HX，Node v24.22.2，`moon 0.1.20261218`)：
+  - `js-release-bridge`：100 条 `38.31 ms`（`6.93 MiB/s`, `85,636 KiB` RSS）、1,000 条 `319.15 ms`（`8.40 MiB/s`, `239,132 KiB` RSS）、5,000 条 `1,572.51 ms`（`8.59 MiB/s`, `309,440 KiB` RSS）、10,000 条 `3,112.61 ms`（`8.69 MiB/s`, `592,540 KiB` RSS）；单条长轨迹（2,000 调用/引用）`153.45 ms`（`8.27 MiB/s`, `230,268 KiB` RSS）。
+  - `js-debug-bridge`：100 / 1,000 / 5,000 / 10,000 条分别 `42.74 / 391.61 / 1,827.11 / 3,620.42 ms`；单条长轨迹 `166.76 ms`。
+  - `debug-cli-e2e`：100 条 `208.56 ms`（`1.27 MiB/s`）、1,000 条 `832.91 ms`（`3.22 MiB/s`）。完整原始运行数组见 [`docs/answer-level-evidence-provenance.md`](docs/answer-level-evidence-provenance.md)。
 - **内置合成基准** (`evaluate.mjs`)：
-  - 开发集 `--dev`（17 阳性 / 17 阴性）：`miss=0, residual=0, damage=0`
-  - 保留集（16 阳性 / 16 阴性）：`miss=0, residual=0, damage=0`（注：均由项目内编写，不代表独立外部准确率。）
-- **外部回归套件** (`node scripts/verify_external.mjs`)：**91/93** 符合预期（0 敏感残留、0 报告回显，2 项已声明保守误伤）：
+  - 开发集 `--dev`（19 阳性 / 17 阴性）：`miss=0, residual=0, damage=0`
+  - 保留集（18 阳性 / 16 阴性）：`miss=0, residual=0, damage=0`（注：均由项目内编写，组织域名邮箱已迁为阳性，不代表独立外部准确率。）
+- **外部回归套件** (`node scripts/verify_external.mjs`)：**13/13** 门禁通过；8 组 `review/*.mjs` 合计 **106/108** 符合预期（0 敏感残留、0 报告回显，2 项已声明保守误伤）：
   - `review/boundary-23.mjs`：**21/23**（仅 `R02`、`R03` 两项保守政策误伤，`R04b` 保持通过）
   - `review/check-0c2d594.mjs`：**14/14**
   - `review/extra-47496d3.mjs`：**10/10**
@@ -132,7 +158,13 @@ moon run . --target wasm-gc
   - `review/followup-13.mjs`：**13/13**
   - `review/quarter14.mjs`：**14/14**（修复前 `d1bd81c` 为 11/14；已关闭 `partial-mask`、`escaped-key`、`short-pin`）
   - `review/spacing84.mjs`：**6/6**（修复前 `84dd55b` 为 4/6；已关闭 `password= 527` 与 `api_key= DemoValue8432`，保留行尾空值与空示例）
-- **Native 后端**：未验证（本机 MinGW 环境在编译 MoonBit Windows 运行时时要求 MSVC）。
+  - `review/policy-email.mjs`：**15/15**（关闭 `ietf.org`/`w3.org` 默认豁免与原样落盘；覆盖大写、子域名、仿冒域名、全字段与组织 URL 保留）
+- **Moon Trace 离线适配器与冻结评测管线** (`node scripts/eval_pipeline.mjs`)：
+  - **Group A（真实库格式 / 合成输入，32 条轨迹 / 64 Span）**：`structure=GO`, `privacy=HOLD`（检出 32 处输入 IPv4；32 处 `review@example.org` 透明单列计数），`false_cross_trace_dups=0`，`root_end_delta_ms={0:4, 1:28}`，`answer_provenance=unavailable (not_applicable=true)`。
+  - **Group B（确定性注入变体与对照）**：`verify_external` **13/13**、Moon Trace 变体 **8/8**、显式 sidecar 对照 **4/4**，`go_written_residual=0, report_echo=0`。
+  - **Group C（许可明确的公开真实日志）**：`0` 条随仓打包（支持 `--external-jsonl <path>` 离线只读评测）。
+  - **Group D（独立第三方采用）**：`0`。
+- **Native 后端**：本机 Windows 无 MSVC（MinGW 编译 MoonBit Windows 运行时报错 `#error "Currently only MSVC is supported on Windows"`），WSL `Ubuntu-22.04` 未安装 `moon`；Linux Native 验证已加入独立 GitHub Actions 任务 `native-ubuntu`。
 - **三库联合消费** (`integration/consumer`)：`valid` 放行，`late`、`missing`、`wrong_step`、`both` 均按预期拦截（`js` 与 `wasm-gc` 双后端通过）。
 
 ---

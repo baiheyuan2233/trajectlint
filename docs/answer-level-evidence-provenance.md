@@ -171,17 +171,26 @@ pub(all) struct ProvenanceConfig {
 
 `provenance.mbt` 中对 `delivered_at` 违规的调用同时置 `lifecycle_invalid = true`：Pass 2 仍照常检查未来证据冲突，但不再将该违规引用计入 `verified_citations`，而是计入 `failed_citations`（`Failed("R08-INVALID-ASYNC-LIFECYCLE")`），保证 `verified_citations + unverifiable_citations + failed_citations == total_citations`。
 
-### 5.1 真实规模化基准（`node scripts/bench_provenance.mjs`）
+### 5.1 真实规模化与内存基准（`node scripts/bench_provenance.mjs --profile both --runs 5`）
 
-测试环境：Windows、Node.js v24.22.2、`moon 0.1.20261218`、`js-debug-bridge`、`strict_provenance: true`。每条轨迹包含 4 轮、6 次工具调用（含并行组、异步投递、显式 `retry_of` 恢复）与 6 条严格引用；预热 1 次，取 3 次中位数：
+测试环境：Windows x64、AMD Ryzen 9 8945HX（32 逻辑核）、Node.js v24.22.2、`moon 0.1.20261218 (6ec65ea 2026-12-18)`、`strict_provenance: true`。**每个规模均在独立新 Node 子进程内执行**（预热 1 次、计时 5 次取中位数，每次校验 `verdict === 'GO'` 与精确 `verified_citations`），避免小规模污染大规模峰值 RSS。
 
-| 轨迹数 | 工具调用数 | 引用数 | 输入字节 | 中位耗时 | 吞吐 (MiB/s) | 速率 (traj/s) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 600 | 600 | 278,329 | 69.93 ms | 3.80 | 1,430 |
-| 1,000 | 6,000 | 6,000 | 2,810,029 | 505.64 ms | 5.30 | 1,978 |
-| 5,000 | 30,000 | 30,000 | 14,170,029 | 2,122.55 ms | 6.37 | 2,356 |
+| 模式 | 形态 | 轨迹数 | 工具调用/引用数 | 输入字节 | 中位耗时 | 吞吐 (MiB/s) | 速率 (traj/s) | 进程峰值 RSS (KiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `js-release-bridge` | batch | 100 | 600 | 278,329 | 38.31 ms | 6.93 | 2,610 | 85,636 |
+| `js-release-bridge` | batch | 1,000 | 6,000 | 2,810,029 | 319.15 ms | 8.40 | 3,133 | 239,132 |
+| `js-release-bridge` | batch | 5,000 | 30,000 | 14,170,029 | 1,572.51 ms | 8.59 | 3,180 | 309,440 |
+| `js-release-bridge` | batch | 10,000 | 60,000 | 28,370,029 | 3,112.61 ms | 8.69 | 3,213 | 592,540 |
+| `js-release-bridge` | single-long | 1 | 2,000 | 1,331,232 | 153.45 ms | 8.27 | 7 | 230,268 |
+| `js-debug-bridge` | batch | 100 | 600 | 278,329 | 42.74 ms | 6.21 | 2,340 | 86,652 |
+| `js-debug-bridge` | batch | 1,000 | 6,000 | 2,810,029 | 391.61 ms | 6.84 | 2,554 | 230,212 |
+| `js-debug-bridge` | batch | 5,000 | 30,000 | 14,170,029 | 1,827.11 ms | 7.40 | 2,737 | 317,520 |
+| `js-debug-bridge` | batch | 10,000 | 60,000 | 28,370,029 | 3,620.42 ms | 7.47 | 2,762 | 595,200 |
+| `js-debug-bridge` | single-long | 1 | 2,000 | 1,331,232 | 166.76 ms | 7.61 | 6 | 232,324 |
+| `debug-cli-e2e` | batch-cli | 100 | 600 | 278,329 | 208.56 ms | 1.27 | 479 | —（子进程未单测） |
+| `debug-cli-e2e` | batch-cli | 1,000 | 6,000 | 2,810,029 | 832.91 ms | 3.22 | 1,201 | —（子进程未单测） |
 
-*(注：该结果仅反映上述机器、JS 调试桥与合成多轮分布，未测量峰值内存、`--release` 桥构建或生产真实日志分布；1,000 → 5,000 条 5× 规模增长对应 4.20× 耗时增长。)*
+*(注：1,000 → 10,000 条 10× 规模增长在 release 下耗时增长 9.75×，debug 下增长 9.24×，呈近线性扩展。该结果仅反映上述机器、JS 桥接与合成多轮/单长轨迹分布，不代表生产真实日志性能。)*
 
 ### 5.2 剩余已知限制
 
