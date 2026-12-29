@@ -5,20 +5,24 @@ import {fileURLToPath, pathToFileURL} from 'node:url'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 function resolveBridgeUrl() {
+  // Standalone offline bundle layout (sibling manifest.json): load ONLY bundled .mjs bridge,
+  // never fall back to repository `_build/` artifacts.
+  if (existsSync(resolve(__dirname, 'manifest.json'))) {
+    const bundled = resolve(__dirname, 'bridges/trajectlint.mjs')
+    if (!existsSync(bundled)) throw new Error('bundled bridge missing')
+    return pathToFileURL(bundled).href
+  }
   const candidates = [
-    resolve(__dirname, 'bridges/trajectlint.js'),
     resolve(__dirname, '_build/js/release/build/cmd/bridge/bridge.js'),
     resolve(__dirname, '_build/js/debug/build/cmd/bridge/bridge.js'),
   ]
   for (const p of candidates) {
     if (existsSync(p)) return pathToFileURL(p).href
   }
-  throw new Error('trajectlint JS bridge not found relative to cli.mjs')
+  throw new Error('trajectlint JS bridge not found')
 }
 
-const bridge = await import(resolveBridgeUrl())
-const {audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish} = bridge
-const stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
+let bridge, audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish, stream_begin_base
 
 const MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
 const ALLOWED_ROW_KEYS = new Set(['id', 'trajectory_id', 'overall_status', 'unresolved_items', 'referenced_call_ids', 'turns'])
@@ -307,12 +311,15 @@ async function run(args) {
 }
 
 try {
+  bridge = await import(resolveBridgeUrl())
+  ;({audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish} = bridge)
+  stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
   const result = await run(process.argv.slice(2))
   console.log(JSON.stringify(result))
   process.exitCode = result.verdict === 'GO' ? 0 : 1
 } catch {
   console.error(JSON.stringify({
-    error: 'Invalid arguments, input, unsupported fields, or file I/O failure',
+    error: 'Invalid arguments, missing bridge, input, unsupported fields, or file I/O failure',
     usage: 'node cli.mjs [--otlp] [--stream] [--provenance|--provenance-strict] FILE|- [--redact NEW_FILE]',
   }))
   process.exitCode = 2

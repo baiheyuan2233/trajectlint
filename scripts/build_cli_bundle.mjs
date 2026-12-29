@@ -1,25 +1,31 @@
 import {spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 
 // Builds a standalone LOCAL offline CLI distribution archive (`_build/publish/trajectlint-cli-<ver>.zip`).
 // Explicitly distinct from the pure MoonBit library package (`baiheyuan2233-trajectlint-<ver>.zip`)
 // — NEVER claims these JS/CLI artifacts are inside Mooncakes.
+// All ESM bridges are emitted with `.mjs` extension plus an explicit `"type": "module"` package.json
+// so the unpacked bundle runs identically inside CommonJS, ESM, or unconfigured parent projects.
 
 const modText = readFileSync('moon.mod', 'utf8')
 const ver = modText.match(/version\s*=\s*"([^"]+)"/)?.[1] ?? '0.2.0'
-const gitSha = spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim() || 'unknown'
+const gitSha = (spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout ?? '').trim() || 'unknown'
 const nodeVer = process.version
-const moonVer = spawnSync('moon', ['version'], {encoding: 'utf8'}).stdout.trim() || 'unknown'
+let moonVer = (spawnSync('moon', ['version'], {encoding: 'utf8'}).stdout ?? '').trim()
+if (!moonVer && process.platform === 'win32') {
+  moonVer = (spawnSync(`${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`, ['version'], {encoding: 'utf8'}).stdout ?? '').trim()
+}
+moonVer = moonVer || 'unknown'
 
 const SOURCES = [
   ['cli.mjs', 'cli.mjs'],
   ['scripts/audit_unified.mjs', 'audit_unified.mjs'],
-  ['_build/js/release/build/cmd/bridge/bridge.js', 'bridges/trajectlint.js'],
-  ['integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js', 'bridges/moon_trace.js'],
-  ['integration/_build/js/release/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js', 'bridges/openhands.js'],
+  ['_build/js/release/build/cmd/bridge/bridge.js', 'bridges/trajectlint.mjs'],
+  ['integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js', 'bridges/moon_trace.mjs'],
+  ['integration/_build/js/release/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js', 'bridges/openhands.mjs'],
   ['LICENSE', 'LICENSE'],
 ]
 
@@ -44,13 +50,26 @@ try {
     fileHashes[dst] = createHash('sha256').update(data).digest('hex')
   }
 
+  const pkgJson = JSON.stringify({
+    name: 'trajectlint-cli',
+    version: ver,
+    private: true,
+    type: 'module',
+    license: 'Apache-2.0',
+    engines: {node: '>=20'},
+  }, null, 2) + '\n'
+  writeFileSync(join(stage, 'package.json'), pkgJson, 'utf8')
+  fileHashes['package.json'] = createHash('sha256').update(readFileSync(join(stage, 'package.json'))).digest('hex')
+
   const cliReadme = `# TrajectLint Standalone Offline CLI (${ver})
 
-> Local offline CLI distribution archive — **separate** from the pure MoonBit library package on Mooncakes (\`baiheyuan2233/trajectlint@${ver}\`). These JS bundles are **NOT** included in the Mooncakes library archive.
+> Local offline CLI distribution archive — **separate** from the pure MoonBit library package on Mooncakes (\`baiheyuan2233/trajectlint@${ver}\`). These JS/MJS bundles are **NOT** included in the Mooncakes library archive.
 
 ## Runtime Requirement
-- Node.js >= 20 (tested on ${nodeVer})
+- Node.js >= 20 (tested on ${nodeVer}; Node 20 runtime not verified locally when absent)
 - Zero npm dependencies, zero network access required, read-only by default.
+- Works identically under parent \`"type": "commonjs"\`, \`"type": "module"\`, or no \`package.json\`:
+  all three MoonBit JS release bridges are shipped as \`.mjs\` alongside an explicit \`package.json\` (\`"type": "module"\`).
 
 ## Usage (works from ANY working directory)
 - \`node cli.mjs [--stream] [--provenance|--provenance-strict] FILE|-\`
@@ -59,8 +78,8 @@ try {
 
 ## Exit Codes
 - \`0\`: \`GO\` (and \`publishable=true\` when source privacy/coverage applies)
-- \`1\`: \`HOLD\` / \`INCOMPLETE\` / \`UNAUDITABLE\`
-- \`2\`: Invalid arguments, incompatible flag combo, schema/identifier privacy rejection, missing bridge, or parse/I/O error
+- \`1\`: \`HOLD\` / \`INCOMPLETE\` / \`UNAUDITABLE\` (always emits valid JSON on stdout)
+- \`2\`: Invalid arguments, incompatible flag combo, schema/identifier privacy rejection, missing bridge, or parse/I/O error (structured JSON on stderr; zero raw paths or sentinels)
 
 ## Known Limitations
 - Answer-level provenance verifies call existence, availability timestamps, execution mode, and retry recovery chains — NOT semantic entailment.
@@ -77,6 +96,8 @@ try {
     version: ver,
     license: 'Apache-2.0',
     runtime: 'Node.js >= 20 (ESM)',
+    bridge_format: 'mjs',
+    fallback_to_repo_bridges: false,
     build_source: {
       repository: 'https://github.com/baiheyuan2233/trajectlint',
       git_sha: gitSha,
@@ -86,19 +107,20 @@ try {
     },
     read_only_default: true,
     supported_formats: ['trajectlint', 'moon_trace', 'moon_trace_paired (--sidecar)', 'openhands'],
-    exit_codes: {'0': 'GO / publishable', '1': 'HOLD / INCOMPLETE / UNAUDITABLE', '2': 'invalid args / schema / parse / I/O error'},
+    exit_codes: {'0': 'GO / publishable', '1': 'HOLD / INCOMPLETE / UNAUDITABLE', '2': 'invalid args / schema / missing bridge / parse / I/O error'},
     uncovered_scope: [
       'Semantic claim entailment is not verified',
       'No third-party maintainer adoption yet (Group D = 0)',
-      'No human-reviewed OpenHands labels yet (reviewed_n = 0, precision = null)',
+      'No human-reviewed OpenHands labels yet (confirmed_n = 0, formal_precision = null)',
       'Windows Native runtime requires MSVC (verified on Linux Native CI)',
+      'Node 20 runtime not locally verified when only Node 24 is installed',
     ],
     files_sha256: Object.fromEntries(Object.entries(fileHashes).sort()),
   }
   writeFileSync(join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
 
   const filesToZip = [...Object.keys(fileHashes).sort(), 'manifest.json']
-  const py = spawnSync('python3', ['-c', `import zipfile, pathlib, sys
+  const pyCode = `import zipfile, pathlib, sys
 z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)
 base = pathlib.Path(sys.argv[2])
 for rel in sys.argv[3:]:
@@ -106,18 +128,11 @@ for rel in sys.argv[3:]:
     zi = zipfile.ZipInfo(rel, (2026, 1, 1, 0, 0, 0))
     zi.compress_type = zipfile.ZIP_DEFLATED
     z.writestr(zi, p.read_bytes())
-z.close()`, zipPath, stage, ...filesToZip], {encoding: 'utf8'})
+z.close()`
+  let py = spawnSync('python3', ['-c', pyCode, zipPath, stage, ...filesToZip], {encoding: 'utf8'})
   if (py.error || py.status !== 0) {
-    const py2 = spawnSync('python', ['-c', `import zipfile, pathlib, sys
-z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)
-base = pathlib.Path(sys.argv[2])
-for rel in sys.argv[3:]:
-    p = base / rel
-    zi = zipfile.ZipInfo(rel, (2026, 1, 1, 0, 0, 0))
-    zi.compress_type = zipfile.ZIP_DEFLATED
-    z.writestr(zi, p.read_bytes())
-z.close()`, zipPath, stage, ...filesToZip], {encoding: 'utf8'})
-    if (py2.error || py2.status !== 0) throw new Error(`zip creation failed: ${py2.stderr || py.stderr}`)
+    py = spawnSync('python', ['-c', pyCode, zipPath, stage, ...filesToZip], {encoding: 'utf8'})
+    if (py.error || py.status !== 0) throw new Error(`zip creation failed: ${py.stderr}`)
   }
 
   const zipBytes = readFileSync(zipPath)

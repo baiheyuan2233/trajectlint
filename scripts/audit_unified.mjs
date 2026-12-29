@@ -10,8 +10,15 @@ import {fileURLToPath, pathToFileURL} from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
-function loadBridgeCandidates(rels) {
-  for (const rel of rels) {
+const IS_STANDALONE_BUNDLE = existsSync(resolve(__dirname, 'manifest.json'))
+
+function loadBridgeCandidates(bundleRel, repoRels) {
+  if (IS_STANDALONE_BUNDLE) {
+    const bp = resolve(__dirname, bundleRel)
+    if (!existsSync(bp)) throw new Error('bundled bridge missing')
+    return import(pathToFileURL(bp).href)
+  }
+  for (const rel of repoRels) {
     const p = resolve(__dirname, rel)
     if (existsSync(p)) return import(pathToFileURL(p).href)
   }
@@ -69,8 +76,7 @@ try {
 
   let report, exitCode
   if (format === 'trajectlint') {
-    const {audit_provenance} = await loadBridgeCandidates([
-      'bridges/trajectlint.js',
+    const {audit_provenance} = await loadBridgeCandidates('bridges/trajectlint.mjs', [
       '../_build/js/release/build/cmd/bridge/bridge.js',
       '../_build/js/debug/build/cmd/bridge/bridge.js',
     ])
@@ -79,8 +85,7 @@ try {
     report = {format, action: 'read_only_audit', ...JSON.parse(out)}
     exitCode = report.verdict === 'GO' ? 0 : 1
   } else if (format === 'moon_trace') {
-    const {audit_moon_trace, audit_moon_trace_paired} = await loadBridgeCandidates([
-      'bridges/moon_trace.js',
+    const {audit_moon_trace, audit_moon_trace_paired} = await loadBridgeCandidates('bridges/moon_trace.mjs', [
       '../integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js',
       '../integration/_build/js/debug/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js',
     ])
@@ -135,8 +140,7 @@ try {
       exitCode = report.publishable ? 0 : 1
     }
   } else if (format === 'openhands') {
-    const {audit_openhands_jsonl} = await loadBridgeCandidates([
-      'bridges/openhands.js',
+    const {audit_openhands_jsonl} = await loadBridgeCandidates('bridges/openhands.mjs', [
       '../integration/_build/js/release/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js',
       '../integration/_build/js/debug/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js',
     ])
