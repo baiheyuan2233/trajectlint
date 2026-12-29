@@ -1,0 +1,130 @@
+// Generated file, DON'T EDIT IT
+package "baiheyuan2233/trajectlint"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn audit_jsonl(String, config? : AuditConfig) -> Result[AuditReport, String]
+
+pub fn audit_trajectories(Array[Trajectory], config? : AuditConfig) -> AuditReport
+
+pub fn content_fingerprint(String) -> String
+
+pub fn find_coaching_phrases(String) -> Array[String]
+
+pub fn find_ipv4_leaks(String) -> Array[String]
+
+pub fn find_local_path_leaks(String) -> Array[String]
+
+pub fn find_secret_leaks(String) -> Array[String]
+
+pub fn has_nav_chrome_pollution(String) -> Bool
+
+pub fn has_truncation_marker(String) -> Bool
+
+pub fn is_spa_or_challenge_shell(String) -> Bool
+
+pub fn parse_iso8601_ms(String) -> Result[Int64, String]
+
+pub fn parse_jsonl(String) -> Result[Array[Trajectory], String]
+
+pub fn parse_trajectory_json(String) -> Result[Trajectory, String]
+
+pub fn redact_sensitive(String) -> String
+
+pub fn render_markdown(AuditReport) -> String
+
+pub fn utf8_byte_len(String) -> Int32
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct AuditConfig {
+  min_go_score : Int32
+  min_valid_content_bytes : Int32
+  check_coaching_phrases : Bool
+  check_mechanical_intervals : Bool
+}
+pub fn AuditConfig::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AuditReport {
+  score : Int32
+  verdict : Verdict
+  p0_count : Int32
+  p1_count : Int32
+  p2_count : Int32
+  total_trajectories : Int32
+  total_calls : Int32
+  unique_valid_docs : Int32
+  valid_content_bytes : Int32
+  findings : Array[Finding]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum CallStatus {
+  Success
+  Partial
+  Failed
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Finding {
+  rule_id : String
+  severity : Severity
+  trajectory_id : String
+  location : String
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Severity {
+  P0Critical
+  P1Warning
+  P2Info
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ToolCall {
+  call_id : String
+  tool_name : String
+  url : String
+  status : CallStatus
+  started_at : String
+  finished_at : String
+  http_status : Int32
+  content : String
+  error_snippet : String
+  reported_bytes : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Trajectory {
+  id : String
+  overall_status : String
+  turns : Array[Turn]
+  unresolved_items : Array[String]
+  referenced_call_ids : Array[String]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Turn {
+  turn_index : Int32
+  role : String
+  timestamp : String
+  content : String
+  tool_calls : Array[ToolCall]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Verdict {
+  Go
+  Hold
+}
+
+// Type aliases
+
+// Traits
