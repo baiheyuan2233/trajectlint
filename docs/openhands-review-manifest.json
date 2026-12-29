@@ -27,6 +27,9 @@
     "proposed_strategy": "Stratified by field (content, message, extras) and length bucket (<1 KiB, 1..16 KiB, 16..160 KiB, >160 KiB), SHA-256 deterministic seed 'neg_sample_v1:', proportional largest-remainder allocation with capacity redistribution = 60 unchanged leaf strings per window (120 total) for future human double-review.",
     "negative_sample_sheet": "docs/openhands-negative-sample-120.csv",
     "negative_manifest": "docs/openhands-negative-manifest.json",
+    "negative_sample_v2_sheet": "docs/openhands-negative-sample-v2-120.csv",
+    "negative_sample_v2_manifest": "docs/openhands-negative-manifest-v2.json",
+    "merge_policy": "v1 and v2 are distinct sampling designs; NEVER sum v1 and v2 samples together",
     "status": "sampled_unreviewed",
     "reviewed_n": 0
   },
