@@ -8,31 +8,52 @@
 
 ---
 
-## Why TrajectLint? / 为什么做这个项目？
+## 本地检查与复查
 
-AI labs and agent developers increasingly train and evaluate models on multi-turn **Agent Tool-Use / Fetching Trajectories (JSONL)**. In real production QA, datasets frequently get rejected due to subtle, hard-to-spot structural defects:
+核心库使用 MoonBit，文件入口使用 Node.js 24。安装 MoonBit 后，在仓库根目录运行以下命令。示例数据均为合成数据。
 
-1. **Causal Timestamp Inversions (`R01`)**: Batch-fetched data stitched after the fact causes `tool.finished_at > assistant.timestamp` or `tool.started_at < user.timestamp`.
-2. **Duplicate `call_id` & Orphan Citations (`R02`)**: Reused call IDs across turns/trajectories or provenance citations pointing to missing calls.
-3. **Synthetic Mechanical Intervals (`R03`)**: Scripted datasets exhibiting zero-variance fixed latencies (e.g., every turn taking exactly `4000 ms`).
-4. **Silent Truncation, Nav Chrome & Duplicate Bodies (`R04`)**: Hard `[...truncated...]` markers, `Skip to main content` sidebar noise, JS/SPA challenge shells mislabeled as `success`, or identical redirect pages double-counted as unique documents.
-5. **Failure Evidence & Task Status Drift (`R05`)**: HTTP `404`/`403` failures lacking sanitized `error_snippet`, or `overall_status: "success"` contradicting listed `unresolved_items`.
-6. **PII Leaks vs. Over-Redaction (`R06`)**: Naive IPv4 regexes either leak real client IPs in error logs (`203.0.113.42`) or corrupt technical docs by masking RFC section numbers (`RFC 9110 Section 5.3.2.1`) and browser versions (`Chrome/132.0.6793.0`) as `[REDACTED_IP]`.
+```sh
+moon build --target js
+node cli.mjs examples/demo.jsonl --redact clean.jsonl
+node cli.mjs clean.jsonl
+node cli.mjs --otlp examples/otlp.json
+```
 
-**TrajectLint** solves all six problems in **zero-dependency pure MoonBit**, compiling cleanly to `wasm-gc`, `js`, and `native` with deterministic 0–100 QA scoring and `GO / HOLD` release gating.
+第二行应返回首次 HOLD、复查 GO 和 written=true。它同时保留 Section 5.3.2.1 并替换后面的同值 IP。目标文件必须不存在。第四行包含模拟 IP，预期退出码为 1。用 - 代替输入文件名可从标准输入读取。文件整体载入内存，输入为 UTF-8。退出码 0 表示最终 GO，1 表示 HOLD，2 表示参数、文件或输入错误。以顶层 verdict 为准。原始报告中的非隐私 P0 会保留在 blockers 中，即使脱敏覆盖了截断标记，也不会写出文件。仅在最终 GO 时写出新文件。报告按从 0 开始的轨迹、轮次和调用序号定位，不回显原始 ID。
 
----
+默认每行一条轨迹，要求 id 或 trajectory_id 以及 turns 数组。字段示例见 [demo.jsonl](examples/demo.jsonl)。CLI 拒绝未知字段及包含已识别敏感信息的标识符。MoonBit 直接调用只审计模型已解析的字段。检查消息、工具正文、错误片段、URL 与 unresolved_items。默认 GO 要求没有 P0 且得分至少 85。空输入和空轮次均阻断。分数只反映规则命中情况。
+
+[OTLP JSON](https://opentelemetry.io/docs/specs/otlp/) 入口仅投影 resourceSpans → scopeSpans → spans 中的字符串和起止时间，每个 span 单独形成一条轨迹，时间精度为毫秒。输出为本项目 JSONL。不会保留原 OTLP 结构，不检查资源或作用域元数据、父子关系。示例为自行构造，未在生产导出文件上验证。
+
+### 评测与边界
+
+```sh
+moon test --target wasm-gc
+moon test --target js
+node --test cli.test.mjs
+node evaluate.mjs --dev
+node evaluate.mjs
+```
+
+先构建 JS。开发集 34 条，首次测试有 2 条残留、2 条误伤，修订后开发集 17 个敏感标记均消失、17 条良性文本保持不变。对独立出现的 sk-learn 包名做了边界判断，带密钥后缀或作为 Bearer 值时仍拦截。第二批 32 条合成样本在修订后编写，未用于调参。每类 4 个敏感值、4 个良性片段。对照组为 evaluate.mjs 中的简单正则。miss 表示敏感输入完全未改，residual 表示指定测试串仍存在，damage 表示良性输入被改动。第二批结果如下。
+
+|方法|漏检|测试串残留|良性误伤|
+|---|---:|---:|---:|
+|简单正则|4/16|4/16|9/16|
+|trajectlint|0/16|0/16|0/16|
+
+样本由项目内编写，不代表外部评测。未知密钥、编码或拆分的内容、未加引号的含空格路径、IPv6 等可能漏检。复查沿用同一套规则，GO 不能作为匿名化证明。分享数据前仍需人工复核。find_ipv4_leaks 和 find_email_leaks 会返回原值，避免直接记录其结果。路径、密钥查询函数返回占位符，Finding.trajectory_id 改为序号标签。重复正文在每条轨迹内按字符串相等判断，跨轨迹分别计数。
 
 ## Rule Matrix / 核心规则矩阵
 
 | Rule ID | Severity | What It Verifies |
 | :--- | :---: | :--- |
-| `R01-TS-FORMAT` / `R01-TURN-ORDER` / `R01-BEFORE-USER` / `R01-AFTER-ASSISTANT` | **P0** | Strict RFC 3339 / ISO-8601 parsing (UTC + offsets + leap years) and causal order `user <= started_at <= finished_at <= assistant` |
+| `R01-TS-FORMAT` / `R01-TURN-ORDER` / `R01-BEFORE-USER` / `R01-AFTER-ASSISTANT` | **P0** | Timestamp checks (UTC + offsets + leap years) and causal order `user <= started_at <= finished_at <= assistant` |
 | `R01-CALL-OVERLAP` | **P1** | Overlapping sequential tool call intervals within a turn |
-| `R02-DUP-CALL-ID` / `R02-ORPHAN-REF` | **P0** | Cross-dataset global uniqueness of `call_id` and provenance reference integrity |
+| `R02-DUP-CALL-ID` / `R02-ORPHAN-REF` | **P0** | Batch-wide uniqueness of `call_id` and provenance reference integrity |
 | `R03-MECHANICAL-INTERVAL` | **P1** | Zero-variance constant assistant response latency across ≥ 3 turns |
 | `R04-TRUNCATED` | **P0** | Hard content truncation markers (`[...truncated...]`) |
-| `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and 64-bit FNV-1a body deduplication |
+| `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and per-trajectory body equality |
 | `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment |
 | `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` | **P0** | Context-aware IPv4 & private email leak detection (preserves RFC sections, versions & allowlisted doc domains), local path, Bearer & PEM key detection |
 | `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
@@ -57,7 +78,7 @@ moon run cmd/main
 ```
 
 Expected output demonstrates:
-1. **Demo 1**: Clean trajectory with `RFC 9110 Section 5.3.2.1` + real `404` failure evidence → **`GO (PASS) 100/100`**
+1. **Demo 1**: Clean trajectory with `RFC 9110 Section 5.3.2.1` + synthetic `404` failure evidence → **`GO (PASS) 100/100`**
 2. **Demo 2**: Faulty trajectory with inverted timestamps, duplicate `call_id`, PII IP/path leaks, truncation, and coaching phrases → **`HOLD (BLOCKED) 0/100`** with line-item diagnostics
 3. **Demo 3**: Context-aware redaction turning `203.0.113.42` and `C:\Users\dev\logs` into `[REDACTED_IP]` / `[REDACTED_PATH]` while keeping `RFC 9110 Section 5.3.2.1` and `Chrome/132.0.6793.0` intact.
 
@@ -82,12 +103,12 @@ let safe = @trajectlint.redact_sensitive(raw_log)
 - `types.mbt` — Core types (`Trajectory`, `Turn`, `ToolCall`, `Finding`, `AuditReport`, `AuditConfig`)
 - `timestamp.mbt` — Pure MoonBit RFC 3339 / ISO-8601 timestamp parser with proleptic Gregorian calendar math
 - `scanner.mbt` — Context-aware IPv4/path/secret scanner, smart redactor, UTF-8 byte counter, FNV-1a 64-bit fingerprint, and noise detectors
-- `parser.mbt` — Strict JSON & multi-line JSONL trajectory parser
+- `parser.mbt` — JSON & multi-line JSONL trajectory parser
 - `auditor.mbt` — Rule engine (`R01`–`R07`), rule suppression (`ignored_rules`), 0–100 scoring, and `GO / HOLD` gating
 - `stats.mbt` — Dataset telemetry & latency aggregator (`DatasetStats`, `compute_stats`)
 - `reporter.mbt` — Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
 - `cmd/main/main.mbt` — Executable 4-scenario verification demo
-- `trajectlint_test.mbt` — 22-case multi-target unit & integration test suite (`wasm-gc` + `js`)
+- `trajectlint_test.mbt` — Original multi-target unit & integration test suite (`wasm-gc` + `js`)
 
 ## License
 

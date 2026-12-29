@@ -1,0 +1,27 @@
+{
+  "resourceSpans": [
+    {
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "2222222222222222",
+              "name": "invoke_agent demo",
+              "startTimeUnixNano": "1770000000000000000",
+              "endTimeUnixNano": "1770000001000000000",
+              "attributes": [
+                {
+                  "key": "demo.error",
+                  "value": {
+                    "stringValue": "IP 192.168.1.25"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
