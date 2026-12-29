@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto'
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {evaluateNegativeSampleCsv, evaluateReviewCsv} from './openhands_metrics.mjs'
+import {evaluateNegativeSampleCsv, evaluateReviewCsv, exactHypergeomBounds} from './openhands_metrics.mjs'
 
 // Unit & contract tests for OpenHands dual-window (61 + 67 = 128 items) stratified review importer
 // and local preview helper (synthetic inputs only — zero third-party text).
@@ -137,12 +137,87 @@ const synNegCsv = [
   '0..31,4,extras,>160KiB,10,2,2,10,0.2,CLEAN,CLEAN,,',
 ].join('\n')
 const rSynNeg = evaluateNegativeSampleCsv(synNegCsv, {allowSyntheticCatalog: true, expectedSample: synNegMeta})
-// Expected HT FN rate: (100 * 0 + 10 * 0.5) / 110 = 5/110 = 0.045455
-assert(rSynNeg.confirmed_n === 4 && Math.abs(rSynNeg.formal_fn_rate - 0.045455) < 1e-5 && rSynNeg.formal_fn_se > 0 && Array.isArray(rSynNeg.formal_fn_ci95) && rSynNeg.recall === null,
-  `synthetic v2 HT estimate wrong: ${JSON.stringify(rSynNeg)}`)
+// Expected leak rate: (100 * 0 + 10 * 0.5) / 110 = 5/110 = 0.045455
+assert(rSynNeg.confirmed_n === 4 && Math.abs(rSynNeg.unchanged_leak_rate - 0.045455) < 1e-5 && rSynNeg.ci_method === 'bonferroni_exact_hypergeometric_95' && Array.isArray(rSynNeg.formal_fn_ci95) && rSynNeg.formal_fn_ci95[0] <= rSynNeg.unchanged_leak_rate && rSynNeg.formal_fn_ci95[1] >= rSynNeg.unchanged_leak_rate && rSynNeg.recall === null,
+  `synthetic v2 exact hypergeom estimate wrong: ${JSON.stringify(rSynNeg)}`)
+
+// 8. Stage B edge-case guards: non-binary labels (oneBinary / oneUnclear), v1 refusal,
+//    all-clean non-degenerate upper bound, all-leak non-degenerate lower bound,
+//    singleton stratum, full census exact CI, and exhaustive small stratified coverage proof.
+const buildAll = (csvText, fn) => {
+  const [hdr, ...rows] = csvText.replace(/^\uFEFF/, '').trim().split(/\r?\n/)
+  return [hdr, ...rows.map((s, i) => {
+    const c = s.split(',')
+    const lbl = fn(i)
+    c.splice(-4, 4, lbl, lbl, '', '')
+    return c.join(',')
+  })].join('\n')
+}
+// Hit sheet: 1 TP + 60 UNCLEAR -> MUST be null (never precision=1!)
+const hitOneBin = evaluateReviewCsv(buildAll(sheet61, i => i === 0 ? 'TP' : 'UNCLEAR'))
+assert(hitOneBin.stratified_weighted_precision === null && hitOneBin.formal_null_reason === 'non_binary_labels_present' && hitOneBin.non_binary_n === 60 && hitOneBin.binary_judged_n === 1, 'hit oneBinary must be null')
+// v1 negative: even all-CLEAN -> MUST refuse full-population estimate!
+const v1AllClean = evaluateNegativeSampleCsv(buildAll(negSheet, () => 'CLEAN'))
+assert(v1AllClean.unchanged_leak_rate === null && v1AllClean.formal_fn_ci95 === null && v1AllClean.formal_null_reason === 'v1_has_zero_sampled_strata_cannot_estimate_full_population', 'v1 must refuse full-population estimate')
+// v2 negative: oneBinary / oneUnclear -> null; all-CLEAN -> rate 0 with ci[1] > 0 (NEVER [0,0]!); all-FN_LEAK -> ci[0] < 1
+const v2OneBin = evaluateNegativeSampleCsv(buildAll(negV2Sheet, i => i === 0 ? 'CLEAN' : 'UNCLEAR'))
+assert(v2OneBin.unchanged_leak_rate === null && v2OneBin.formal_fn_ci95 === null && v2OneBin.formal_null_reason === 'non_binary_labels_present', 'v2 oneBinary must be null')
+const v2AllClean = evaluateNegativeSampleCsv(buildAll(negV2Sheet, () => 'CLEAN'))
+assert(v2AllClean.unchanged_leak_rate === 0 && v2AllClean.formal_fn_ci95[0] === 0 && v2AllClean.formal_fn_ci95[1] > 0 && v2AllClean.deterministic_bounds[1] > 0, `v2 all-clean must have non-degenerate upper bound: ${JSON.stringify(v2AllClean.formal_fn_ci95)}`)
+const v2AllLeak = evaluateNegativeSampleCsv(buildAll(negV2Sheet, () => 'FN_LEAK'))
+assert(v2AllLeak.unchanged_leak_rate === 1 && v2AllLeak.formal_fn_ci95[0] < 1 && v2AllLeak.formal_fn_ci95[1] === 1, 'v2 all-leak must have non-degenerate lower bound')
+
+// Singleton stratum & full census
+const synCensusMeta = [
+  {window: '0..31', leaf: 1, field: 'content', length_bucket: '<1KiB', stratum_n: 1, sample_n: 1, inclusion_prob_num: 1, inclusion_prob_den: 1, inclusion_prob: 1},
+  {window: '0..31', leaf: 2, field: 'extras', length_bucket: '>160KiB', stratum_n: 1, sample_n: 1, inclusion_prob_num: 1, inclusion_prob_den: 1, inclusion_prob: 1},
+]
+const synCensusCsv = [
+  synNegHdr,
+  '0..31,1,content,<1KiB,1,1,1,1,1,FN_LEAK,FN_LEAK,,',
+  '0..31,2,extras,>160KiB,1,1,1,1,1,CLEAN,CLEAN,,',
+].join('\n')
+const rCensus = evaluateNegativeSampleCsv(synCensusCsv, {allowSyntheticCatalog: true, expectedSample: synCensusMeta})
+assert(rCensus.ci_method === 'exact_census' && rCensus.unchanged_leak_rate === 0.5 && rCensus.formal_fn_ci95[0] === 0.5 && rCensus.formal_fn_ci95[1] === 0.5, 'census exact CI failed')
+
+// Exhaustive small stratified population coverage verification (2 strata: N1=6,n1=3; N2=5,n2=3)
+// Across EVERY possible true leak count (K1, K2), exact Bonferroni hypergeometric 95% CI MUST cover >= 95%!
+function choose(n, k) { if (k < 0 || k > n) return 0; let r = 1; for (let i = 1; i <= k; i++) r = r * (n - k + i) / i; return r }
+const N1 = 6, n1 = 3, N2 = 5, n2 = 3, alphaH = 0.05 / 2
+let minCov = 1
+for (let K1 = 0; K1 <= N1; K1++) {
+  for (let K2 = 0; K2 <= N2; K2++) {
+    let cov = 0
+    for (let x1 = Math.max(0, n1 - (N1 - K1)); x1 <= Math.min(n1, K1); x1++) {
+      const p1 = (choose(K1, x1) * choose(N1 - K1, n1 - x1)) / choose(N1, n1)
+      const [L1, U1] = exactHypergeomBounds(N1, n1, x1, alphaH)
+      for (let x2 = Math.max(0, n2 - (N2 - K2)); x2 <= Math.min(n2, K2); x2++) {
+        const p2 = (choose(K2, x2) * choose(N2 - K2, n2 - x2)) / choose(N2, n2)
+        const [L2, U2] = exactHypergeomBounds(N2, n2, x2, alphaH)
+        if (L1 + L2 <= K1 + K2 && K1 + K2 <= U1 + U2) cov += p1 * p2
+      }
+    }
+    if (cov < minCov) minCov = cov
+  }
+}
+assert(minCov >= 0.95 - 1e-12, `Bonferroni hypergeometric coverage below 95%: ${minCov}`)
 
 // v2 aggregate viewer check (0..31 = 60 items, zero raw text)
 const negV2Prev = spawnSync('python', ['scripts/openhands_local_review.py', '--window', '0..31', '--sheet', 'docs/openhands-negative-sample-v2-120.csv'], {encoding: 'utf8'})
 assert(negV2Prev.status === 0 && JSON.parse(negV2Prev.stdout).total_items === 60, `v2 aggregate viewer failed: ${negV2Prev.stdout}`)
 
-console.log(JSON.stringify({ok: true, checks_passed: 24, blank_0_31: 61, blank_32_63: 67, total_review_items: 128, negative_v1_items: 120, negative_v2_items: 120, negative_v2_strata: 19, weighted_precision_demo: 0.625, synthetic_fn_rate_demo: rSynNeg.formal_fn_rate}))
+console.log(JSON.stringify({
+  ok: true,
+  synthetic: true,
+  checks_passed: 31,
+  blank_0_31: 61,
+  blank_32_63: 67,
+  total_review_items: 128,
+  negative_v1_items: 120,
+  negative_v2_items: 120,
+  negative_v2_strata: 19,
+  v2_all_clean_ci95: v2AllClean.formal_fn_ci95,
+  exhaustive_min_ci_coverage: Number(minCov.toFixed(6)),
+  weighted_precision_demo: 0.625,
+  synthetic_leak_rate_demo: rSynNeg.unchanged_leak_rate,
+}))

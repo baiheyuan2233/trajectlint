@@ -216,13 +216,29 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
     }
   }
 
-  // Formal stratified (N_h / n_h) weighted precision requires 100% confirmed across ALL strata.
+  // Formal stratified (N_h / n_h) weighted precision requires 100% BINARY-JUDGED across ALL strata.
+  // Non-binary labels (MIXED, UNCLEAR, OUT_OF_SCOPE) NEVER vanish silently from formal estimates.
   let weightedTp = 0
   let weightedDenom = 0
   let coveredStrata = 0
-  let allStrataComplete = true
-  for (const st of byStratum.values()) {
-    if (st.confirmed < st.sample_n) allStrataComplete = false
+  let binaryJudgedN = 0
+  let nonBinaryN = 0
+  let allBinaryComplete = true
+  const strataCoverage = []
+  for (const [sk, st] of byStratum.entries()) {
+    const nb = st.mixed + st.unclear + st.out_of_scope
+    binaryJudgedN += st.judged
+    nonBinaryN += nb
+    if (st.judged < st.sample_n) allBinaryComplete = false
+    strataCoverage.push({
+      stratum: sk,
+      stratum_n: st.stratum_n,
+      sample_n: st.sample_n,
+      confirmed: st.confirmed,
+      binary_judged: st.judged,
+      non_binary: nb,
+      missing_binary: st.sample_n - st.judged,
+    })
     if (st.judged > 0) {
       coveredStrata++
       const w = st.stratum_n / st.judged
@@ -230,9 +246,13 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
       weightedDenom += (st.tp + st.fp) * w
     }
   }
-  const formalComplete = allStrataComplete && unreviewedN === 0 && singleReviewerN === 0 && pendingAdjudication === 0 && weightedDenom > 0
+  const formalComplete = allBinaryComplete && nonBinaryN === 0 && unreviewedN === 0 && singleReviewerN === 0 && pendingAdjudication === 0 && weightedDenom > 0
   const formalPrecision = formalComplete ? Number((weightedTp / weightedDenom).toFixed(4)) : null
-  const exploratoryValue = (!formalComplete && confirmedN > 0 && weightedDenom > 0) ? Number((weightedTp / weightedDenom).toFixed(4)) : null
+  const formalNullReason = formalComplete ? null
+    : (unreviewedN > 0 || singleReviewerN > 0 || pendingAdjudication > 0) ? 'incomplete_review'
+    : nonBinaryN > 0 ? 'non_binary_labels_present'
+    : 'no_binary_judgments'
+  const exploratoryValue = (!formalComplete && binaryJudgedN > 0 && weightedDenom > 0) ? Number((weightedTp / weightedDenom).toFixed(4)) : null
 
   return {
     window: catalog.window,
@@ -242,18 +262,25 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
     total_rows: parsedRows.length,
     reviewed_n: confirmedN,
     confirmed_n: confirmedN,
+    binary_judged_n: binaryJudgedN,
+    non_binary_n: nonBinaryN,
     dual_agreed_n: dualAgreedN,
     adjudicated_n: adjudicatedN,
     single_reviewer_n: singleReviewerN,
     unreviewed_n: unreviewedN,
     pending_adjudication: pendingAdjudication,
     counts,
+    strata_coverage: strataCoverage,
     stratified_weighted_precision: formalPrecision,
+    formal_null_reason: formalNullReason,
     exploratory_partial_precision: exploratoryValue === null ? null : {
       is_formal: false,
+      condition: 'binary_judged_only',
       covered_strata: coveredStrata,
       total_strata: byStratum.size,
       confirmed_n: confirmedN,
+      binary_judged_n: binaryJudgedN,
+      non_binary_n: nonBinaryN,
       total_rows: parsedRows.length,
       value: exploratoryValue,
     },
@@ -261,6 +288,70 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
     recall_note: 'Hit-only stratified sample cannot compute recall; requires separate unchanged-field negative sample + injected controls.',
     strata_count: byStratum.size,
   }
+}
+
+// Log-factorial cache for exact hypergeometric finite-population bounds (zero normal approx).
+const logFactCache = [0]
+function logFact(n) {
+  while (logFactCache.length <= n) {
+    const k = logFactCache.length
+    logFactCache.push(logFactCache[k - 1] + Math.log(k))
+  }
+  return logFactCache[n]
+}
+function logChoose(n, k) {
+  if (k < 0 || k > n) return -Infinity
+  return logFact(n) - logFact(k) - logFact(n - k)
+}
+function hypergeomTailUpper(N, K, n, xObs) {
+  // P(X >= xObs | N, K, n)
+  const denom = logChoose(N, n)
+  const hi = Math.min(n, K)
+  let sum = 0
+  for (let x = Math.max(xObs, 0, n - (N - K)); x <= hi; x++) {
+    sum += Math.exp(logChoose(K, x) + logChoose(N - K, n - x) - denom)
+  }
+  return sum
+}
+function hypergeomTailLower(N, K, n, xObs) {
+  // P(X <= xObs | N, K, n)
+  const denom = logChoose(N, n)
+  const lo = Math.max(0, n - (N - K))
+  let sum = 0
+  for (let x = lo; x <= Math.min(xObs, n, K); x++) {
+    sum += Math.exp(logChoose(K, x) + logChoose(N - K, n - x) - denom)
+  }
+  return sum
+}
+
+export function exactHypergeomBounds(N, n, xObs, alphaTwoSided) {
+  // Exact two-sided Clopper-Pearson-style inversion of hypergeometric distribution for K in [xObs, xObs + N - n].
+  if (n >= N) return [xObs, xObs]
+  const kMin = xObs
+  const kMax = xObs + (N - n)
+  const tail = alphaTwoSided / 2
+
+  let L = kMin
+  if (xObs > 0) {
+    let lo = kMin, hi = kMax
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (hypergeomTailUpper(N, mid, n, xObs) > tail) hi = mid
+      else lo = mid + 1
+    }
+    L = lo
+  }
+  let U = kMax
+  if (xObs < n) {
+    let lo = kMin, hi = kMax
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (hypergeomTailLower(N, mid, n, xObs) > tail) lo = mid
+      else hi = mid - 1
+    }
+    U = lo
+  }
+  return [L, U]
 }
 
 const NEG_ALLOWED = new Set(['', 'CLEAN', 'FN_LEAK', 'MIXED', 'UNCLEAR', 'OUT_OF_SCOPE'])
@@ -392,29 +483,82 @@ export function evaluateNegativeSampleCsv(csvText, meta = {}) {
     }
   }
 
-  // Stratified Horvitz-Thompson FN-rate estimate & finite-population variance/95% CI
-  let totalN = 0, estFnTotal = 0, totalVar = 0, allComplete = true
-  for (const st of byStratum.values()) {
-    if (st.confirmed < st.sample_n) allComplete = false
+  // Formal gate:
+  // 1. Frozen v1 has zero-sampled strata covering 113 items -> NEVER output full-population estimates.
+  // 2. Non-binary labels (MIXED, UNCLEAR, OUT_OF_SCOPE) NEVER vanish silently.
+  // 3. Finite-population uncertainty uses exact Bonferroni hypergeometric simultaneous bounds
+  //    (NEVER degenerate Wald [0,0] on zero observed events!).
+  const v1ZeroStrataRefused = (version === 'v1' && meta.allowSyntheticCatalog !== true)
+  let totalN = 0, estLeakTotal = 0, binaryJudgedN = 0, nonBinaryN = 0
+  let detLowSum = 0, detHighSum = 0, ciLowSum = 0, ciHighSum = 0
+  let allBinaryComplete = true
+  let allCensus = true
+  const strataCoverage = []
+  const H = byStratum.size
+
+  for (const [sk, st] of byStratum.entries()) {
     const judged = st.clean + st.fn_leak
+    const nb = st.confirmed - judged
+    binaryJudgedN += judged
+    nonBinaryN += nb
+    if (judged < st.sample_n) allBinaryComplete = false
+    if (judged < st.stratum_n) allCensus = false
+    strataCoverage.push({
+      stratum: sk,
+      stratum_n: st.stratum_n,
+      sample_n: st.sample_n,
+      confirmed: st.confirmed,
+      binary_judged: judged,
+      non_binary: nb,
+      missing_binary: st.sample_n - judged,
+    })
     if (judged > 0) {
       const Nh = st.stratum_n
-      const nh = judged
-      const ph = st.fn_leak / nh
       totalN += Nh
-      estFnTotal += Nh * ph
-      if (nh > 1 && Nh > nh) {
-        totalVar += (Nh * Nh) * (1 - nh / Nh) * (ph * (1 - ph) / (nh - 1))
-      }
+      estLeakTotal += Nh * (st.fn_leak / judged)
+      detLowSum += st.fn_leak
+      detHighSum += st.fn_leak + (Nh - judged)
     }
   }
-  const formalComplete = allComplete && unreviewedN === 0 && singleReviewerN === 0 && pendingAdjudication === 0 && totalN > 0
-  const formalFnRate = formalComplete ? Number((estFnTotal / totalN).toFixed(6)) : null
-  const fnSe = formalComplete ? Number((Math.sqrt(totalVar) / totalN).toFixed(6)) : null
-  const fnCi95 = formalComplete ? [
-    Number(Math.max(0, formalFnRate - 1.96 * fnSe).toFixed(6)),
-    Number(Math.min(1, formalFnRate + 1.96 * fnSe).toFixed(6)),
-  ] : null
+
+  const formalComplete = !v1ZeroStrataRefused && allBinaryComplete && nonBinaryN === 0 &&
+    unreviewedN === 0 && singleReviewerN === 0 && pendingAdjudication === 0 && totalN > 0
+  const formalNullReason = v1ZeroStrataRefused ? 'v1_has_zero_sampled_strata_cannot_estimate_full_population'
+    : (unreviewedN > 0 || singleReviewerN > 0 || pendingAdjudication > 0) ? 'incomplete_review'
+    : nonBinaryN > 0 ? 'non_binary_labels_present'
+    : !formalComplete ? 'no_binary_judgments'
+    : null
+
+  let unchangedLeakRate = null
+  let detBounds = null
+  let ci95 = null
+  let ciMethod = null
+  if (formalComplete) {
+    unchangedLeakRate = Number((estLeakTotal / totalN).toFixed(6))
+    detBounds = [
+      Number((detLowSum / totalN).toFixed(6)),
+      Number((detHighSum / totalN).toFixed(6)),
+    ]
+    if (allCensus) {
+      ci95 = [unchangedLeakRate, unchangedLeakRate]
+      ciMethod = 'exact_census'
+    } else {
+      const alphaH = 0.05 / H
+      for (const st of byStratum.values()) {
+        const [lh, uh] = exactHypergeomBounds(st.stratum_n, st.clean + st.fn_leak, st.fn_leak, alphaH)
+        ciLowSum += lh
+        ciHighSum += uh
+      }
+      ci95 = [
+        Number((ciLowSum / totalN).toFixed(6)),
+        Number((ciHighSum / totalN).toFixed(6)),
+      ]
+      ciMethod = 'bonferroni_exact_hypergeometric_95'
+    }
+  }
+  const exploratoryRate = (!formalComplete && !v1ZeroStrataRefused && binaryJudgedN > 0 && totalN > 0)
+    ? Number((estLeakTotal / totalN).toFixed(6))
+    : null
 
   return {
     kind: isV2 ? 'unchanged_field_negative_sample_v2' : 'unchanged_field_negative_sample',
@@ -423,18 +567,31 @@ export function evaluateNegativeSampleCsv(csvText, meta = {}) {
     is_synthetic_catalog: meta.allowSyntheticCatalog === true,
     total_rows: seenKey.size,
     confirmed_n: confirmedN,
+    binary_judged_n: binaryJudgedN,
+    non_binary_n: nonBinaryN,
     dual_agreed_n: dualAgreedN,
     adjudicated_n: adjudicatedN,
     single_reviewer_n: singleReviewerN,
     unreviewed_n: unreviewedN,
     pending_adjudication: pendingAdjudication,
     counts,
-    formal_fn_rate: formalFnRate,
-    formal_fn_se: fnSe,
-    formal_fn_ci95: fnCi95,
+    strata_coverage: strataCoverage,
+    unchanged_leak_rate: unchangedLeakRate,
+    formal_fn_rate: unchangedLeakRate,
+    formal_null_reason: formalNullReason,
+    deterministic_bounds: detBounds,
+    formal_fn_ci95: ci95,
+    ci_method: ciMethod,
+    exploratory_conditional_rate: exploratoryRate === null ? null : {
+      is_formal: false,
+      condition: 'binary_judged_only',
+      binary_judged_n: binaryJudgedN,
+      non_binary_n: nonBinaryN,
+      value: exploratoryRate,
+    },
     recall: null,
-    recall_note: 'Separate negative-sample review; never merged into hit-only precision denominator or across v1/v2.',
-    strata_count: byStratum.size,
+    recall_note: 'Leak proportion among unchanged fields ONLY — NOT classical FNR and CANNOT infer recall; never merge hit-only or v1/v2.',
+    strata_count: H,
   }
 }
 

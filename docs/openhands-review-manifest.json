@@ -29,7 +29,14 @@
     "negative_manifest": "docs/openhands-negative-manifest.json",
     "negative_sample_v2_sheet": "docs/openhands-negative-sample-v2-120.csv",
     "negative_sample_v2_manifest": "docs/openhands-negative-manifest-v2.json",
-    "merge_policy": "v1 and v2 are distinct sampling designs; NEVER sum v1 and v2 samples together",
+    "v1_v2_overlap_leaves": 1,
+    "v1_v2_union_distinct_leaves": 239,
+    "coverage_separation": {
+      "v2_strata_coverage_pct": 100,
+      "v2_sampled_utf8_bytes_pct": {"0..31": 12.466, "32..63": 12.649},
+      "human_reviewed_utf8_bytes_pct": 0
+    },
+    "merge_policy": "v1 and v2 are distinct sampling designs (1 shared leaf, 239 distinct union); NEVER sum or splice estimates across v1 and v2",
     "status": "sampled_unreviewed",
     "reviewed_n": 0
   },
