@@ -1,0 +1,161 @@
+///|
+test "iso8601 parses UTC, fractional ms, and timezone offsets identically" {
+  let utc = @trajectlint.parse_iso8601_ms("2026-12-28T15:44:20.225Z")
+  let cst = @trajectlint.parse_iso8601_ms("2026-12-28T23:44:20.225+08:00")
+  assert_eq(utc, cst)
+  assert_true(utc is Ok(_))
+}
+
+///|
+test "iso8601 handles leap years and rejects invalid dates" {
+  assert_true(@trajectlint.parse_iso8601_ms("2024-02-29T00:00:00Z") is Ok(_))
+  assert_true(@trajectlint.parse_iso8601_ms("2025-02-29T00:00:00Z") is Err(_))
+  assert_true(@trajectlint.parse_iso8601_ms("2026-13-01T00:00:00Z") is Err(_))
+  assert_true(@trajectlint.parse_iso8601_ms("2026-12-28T15:00:00") is Err(_))
+}
+
+///|
+test "utf8_byte_len counts ASCII and CJK accurately" {
+  assert_eq(@trajectlint.utf8_byte_len("hello"), 5)
+  assert_eq(@trajectlint.utf8_byte_len("你好"), 6)
+  assert_eq(@trajectlint.utf8_byte_len("AI轨迹"), 8)
+}
+
+///|
+test "content_fingerprint is deterministic and distinguishes texts" {
+  let h1 = @trajectlint.content_fingerprint("RFC 9110 HTTP Semantics")
+  let h2 = @trajectlint.content_fingerprint("RFC 9110 HTTP Semantics")
+  let h3 = @trajectlint.content_fingerprint("RFC 6902 JSON Patch")
+  assert_eq(h1, h2)
+  assert_eq(h1.length(), 16)
+  assert_true(h1 != h3)
+}
+
+///|
+test "ipv4 scanner catches real IPs while preserving RFC sections and software versions" {
+  let safe_text = "Per RFC 9110 Section 5.3.2.1 and Chrome/132.0.6793.0 (v1.2.3.4), localhost 127.0.0.1 is allowed."
+  assert_eq(@trajectlint.find_ipv4_leaks(safe_text).length(), 0)
+
+  let leak_text = "API rate limit exceeded for 203.0.113.42 and internal host 192.168.1.25"
+  let leaks = @trajectlint.find_ipv4_leaks(leak_text)
+  assert_eq(leaks.length(), 2)
+  assert_eq(leaks[0], "203.0.113.42")
+  assert_eq(leaks[1], "192.168.1.25")
+}
+
+///|
+test "redact_sensitive masks real leaks without corrupting RFC section numbers" {
+  let raw = "RFC 9110 Section 5.3.2.1 (Chrome/132.0.6793.0) error from 203.0.113.42 at C:\\Users\\dev\\a.txt"
+  let redacted = @trajectlint.redact_sensitive(raw)
+  assert_true(redacted.contains("Section 5.3.2.1"))
+  assert_true(redacted.contains("Chrome/132.0.6793.0"))
+  assert_true(redacted.contains("[REDACTED_IP]"))
+  assert_true(redacted.contains("[REDACTED_PATH]"))
+  assert_true(!redacted.contains("203.0.113.42"))
+}
+
+///|
+test "secret and path leak scanners catch common credentials" {
+  assert_eq(
+    @trajectlint.find_secret_leaks("token=ghp_1234567890abcdef").length(),
+    1,
+  )
+  assert_eq(
+    @trajectlint.find_local_path_leaks("saved to /Users/alice/work").length(),
+    1,
+  )
+}
+
+///|
+test "noise detectors identify truncation, nav chrome, SPA shell, and coaching" {
+  assert_true(
+    @trajectlint.has_truncation_marker("hello [...truncated at 7500 chars...]"),
+  )
+  assert_true(
+    @trajectlint.has_nav_chrome_pollution("Skip to main content | Docs"),
+  )
+  assert_true(
+    @trajectlint.is_spa_or_challenge_shell(
+      "Just a moment... Enable JavaScript and cookies to continue",
+    ),
+  )
+  assert_eq(
+    @trajectlint.find_coaching_phrases(
+      "第 2/4 轮已完成，你可以问我一句下一个问题",
+    ).length(),
+    2,
+  )
+}
+
+///|
+test "clean trajectory scores 100 and returns Go verdict" {
+  let clean =
+    #|{"id":"ok_001","overall_status":"partial","unresolved_items":["https://example.org/404"],"referenced_call_ids":["ok_001_c1","ok_001_c2"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Check RFC 9110 Section 5.3.2.1."},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:06Z","content":"Verified RFC 9110 Section 5.3.2.1; secondary URL returned 404.","tool_calls":[{"call_id":"ok_001_c1","tool_name":"http_fetch","url":"https://www.rfc-editor.org/rfc/rfc9110.txt","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:03Z","http_status":200,"content":"RFC 9110 HTTP Semantics Section 5.3.2.1 defines authoritative semantics across all modern HTTP protocol implementations."},{"call_id":"ok_001_c2","tool_name":"http_fetch","url":"https://example.org/404","status":"failed","started_at":"2026-12-28T10:00:04Z","finished_at":"2026-12-28T10:00:05Z","http_status":404,"content":"","error_snippet":"404 Not Found"}]}]}
+  let res = @trajectlint.audit_jsonl(clean)
+  assert_true(res is Ok(_))
+  match res {
+    Ok(rep) => {
+      assert_eq(rep.score, 100)
+      assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+      assert_eq(rep.p0_count, 0)
+      assert_eq(rep.p1_count, 0)
+      assert_eq(rep.unique_valid_docs, 1)
+    }
+    Err(_) => fail("expected Ok")
+  }
+}
+
+///|
+test "detects causal timestamp inversion and duplicate call_id as P0 Hold" {
+  let bad =
+    #|{"id":"bad_causal","overall_status":"success","unresolved_items":[],"referenced_call_ids":["dup_1"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:10Z","content":"Fetch"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:15Z","content":"Done","tool_calls":[{"call_id":"dup_1","tool_name":"http_fetch","url":"https://a.test","status":"success","started_at":"2026-12-28T10:00:05Z","finished_at":"2026-12-28T10:00:18Z","http_status":200,"content":"This is a sufficiently long valid document body to pass the minimum length threshold for testing causal timestamps."},{"call_id":"dup_1","tool_name":"http_fetch","url":"https://b.test","status":"success","started_at":"2026-12-28T10:00:11Z","finished_at":"2026-12-28T10:00:12Z","http_status":200,"content":"This is another sufficiently long valid document body with completely different text for deduplication checks."}]}]}
+  match @trajectlint.audit_jsonl(bad) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 3)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "detects mechanical constant latency intervals across 3 turns" {
+  let synth =
+    #|{"id":"synth_001","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Q1"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:04Z","content":"A1","tool_calls":[]},{"turn_index":3,"role":"user","timestamp":"2026-12-28T10:00:49Z","content":"Q2"},{"turn_index":4,"role":"assistant","timestamp":"2026-12-28T10:00:53Z","content":"A2","tool_calls":[]},{"turn_index":5,"role":"user","timestamp":"2026-12-28T10:01:38Z","content":"Q3"},{"turn_index":6,"role":"assistant","timestamp":"2026-12-28T10:01:42Z","content":"A3","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(synth) {
+    Ok(rep) => {
+      assert_eq(rep.p0_count, 0)
+      assert_eq(rep.p1_count, 1)
+      assert_eq(rep.findings[0].rule_id, "R03-MECHANICAL-INTERVAL")
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "detects duplicate document bodies via FNV-1a fingerprint" {
+  let dup_body =
+    #|{"id":"dup_doc","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Compare"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:10Z","content":"Compared","tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://a.test/headless","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:03Z","http_status":200,"content":"Identical canonical documentation body content that exceeds sixty-four UTF-8 bytes cleanly for deduplication."},{"call_id":"c2","tool_name":"http_fetch","url":"https://a.test/new-headless","status":"success","started_at":"2026-12-28T10:00:04Z","finished_at":"2026-12-28T10:00:06Z","http_status":200,"content":"Identical canonical documentation body content that exceeds sixty-four UTF-8 bytes cleanly for deduplication."}]}]}
+  match @trajectlint.audit_jsonl(dup_body) {
+    Ok(rep) => {
+      assert_eq(rep.unique_valid_docs, 1)
+      assert_eq(rep.p1_count, 1)
+      assert_eq(rep.findings[0].rule_id, "R04-DUP-CONTENT")
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "markdown reporter renders verdict and diagnostics cleanly" {
+  let clean =
+    #|{"id":"rep_001","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Hi"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:02Z","content":"Hello","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(clean) {
+    Ok(rep) => {
+      let md = @trajectlint.render_markdown(rep)
+      assert_true(md.contains("GO (PASS)"))
+      assert_true(md.contains("100/100"))
+    }
+    Err(e) => fail(e)
+  }
+}
