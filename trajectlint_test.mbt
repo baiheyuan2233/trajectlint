@@ -236,3 +236,22 @@ test "R07 domain diversity check and ignored_rules suppression work as configure
     Err(e) => fail(e)
   }
 }
+
+///|
+test "compute_stats aggregates turns, call outcomes, domains, and latency" {
+  let jsonl =
+    #|{"id":"st_001","overall_status":"partial","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Compare"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:10Z","content":"Done","tool_calls":[{"call_id":"st_c1","tool_name":"http_fetch","url":"https://docs.a.dev/1","status":"success","started_at":"2026-12-28T10:00:01.000Z","finished_at":"2026-12-28T10:00:02.500Z","http_status":200,"content":"Full body one with enough bytes to be valid and clean for dataset statistics calculation."},{"call_id":"st_c2","tool_name":"http_fetch","url":"https://docs.b.dev/2","status":"failed","started_at":"2026-12-28T10:00:03.000Z","finished_at":"2026-12-28T10:00:03.500Z","http_status":404,"content":"","error_snippet":"Not Found"}]}]}
+  match @trajectlint.parse_jsonl(jsonl) {
+    Ok(trajs) => {
+      let s = @trajectlint.compute_stats(trajs)
+      assert_eq(s.trajectory_count, 1)
+      assert_eq(s.effective_user_turns, 1)
+      assert_eq(s.success_calls, 1)
+      assert_eq(s.failed_calls, 1)
+      assert_eq(s.unique_domains, 1)
+      assert_eq(s.avg_call_latency_ms, 1000L)
+      assert_eq(s.max_call_latency_ms, 1500L)
+    }
+    Err(e) => fail(e)
+  }
+}
