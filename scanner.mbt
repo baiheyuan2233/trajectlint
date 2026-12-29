@@ -205,6 +205,72 @@ pub fn find_secret_leaks(text : String) -> Array[String] {
       hits.push(p + "***")
     }
   }
+  if text.contains("-----BEGIN PRIVATE KEY-----") ||
+    text.contains("-----BEGIN RSA PRIVATE KEY-----") ||
+    text.contains("-----BEGIN EC PRIVATE KEY-----") {
+    hits.push("PEM_PRIVATE_KEY")
+  }
+  if contains_ci(text, "Authorization: Bearer ") {
+    hits.push("Authorization: Bearer ***")
+  }
+  hits
+}
+
+///|
+/// Helper: check if a char is valid inside an email local-part or domain label.
+fn is_email_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '.' ||
+  c == '_' ||
+  c == '-' ||
+  c == '+'
+}
+
+///|
+/// Scan text for email addresses while allowing explicitly whitelisted public domains
+/// (e.g. "ietf.org", "w3.org", "example.com" for public RFC author contacts).
+pub fn find_email_leaks(
+  text : String,
+  allowed_domains~ : Array[String] = [
+    "example.com", "example.org", "ietf.org", "w3.org",
+  ],
+) -> Array[String] {
+  let chars = text.to_array()
+  let n = chars.length()
+  let hits : Array[String] = []
+  for i = 1; i < n - 3; i = i + 1 {
+    if chars[i] == '@' {
+      let mut left = i - 1
+      while left >= 0 && is_email_char(chars[left]) {
+        left = left - 1
+      }
+      left = left + 1
+      let mut right = i + 1
+      let mut has_dot = false
+      while right < n && is_email_char(chars[right]) {
+        if chars[right] == '.' {
+          has_dot = true
+        }
+        right = right + 1
+      }
+      if left < i && right > i + 3 && has_dot {
+        let domain = to_ascii_lower(chars_slice(chars, i + 1, right))
+        let mut allowed = false
+        for ai = 0; ai < allowed_domains.length(); ai = ai + 1 {
+          let ad = to_ascii_lower(allowed_domains[ai])
+          if domain == ad || domain.has_suffix("." + ad) {
+            allowed = true
+            break
+          }
+        }
+        if !allowed {
+          hits.push(chars_slice(chars, left, right))
+        }
+      }
+    }
+  }
   hits
 }
 
@@ -255,13 +321,17 @@ pub fn find_coaching_phrases(text : String) -> Array[String] {
 }
 
 ///|
-/// Context-aware redactor: masks real IPv4 leaks while preserving RFC section numbers,
-/// software versions (e.g. Chrome/132.0.6793.0), and loopback addresses.
+/// Context-aware redactor: masks real IPv4 leaks, private emails, and local paths
+/// while preserving RFC section numbers, software versions, and public doc emails.
 pub fn redact_sensitive(text : String) -> String {
   let leaks = find_ipv4_leaks(text)
   let mut out = text
   for i = 0; i < leaks.length(); i = i + 1 {
     out = out.replace_all(old=leaks[i], new="[REDACTED_IP]")
+  }
+  let emails = find_email_leaks(out)
+  for i = 0; i < emails.length(); i = i + 1 {
+    out = out.replace_all(old=emails[i], new="[REDACTED_EMAIL]")
   }
   out = out.replace_all(old="C:\\Users\\", new="[REDACTED_PATH]\\")
   out = out.replace_all(old="C:/Users/", new="[REDACTED_PATH]/")

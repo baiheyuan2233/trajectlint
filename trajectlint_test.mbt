@@ -61,9 +61,29 @@ test "secret and path leak scanners catch common credentials" {
     1,
   )
   assert_eq(
+    @trajectlint.find_secret_leaks("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9").length(),
+    1,
+  )
+  assert_eq(
+    @trajectlint.find_secret_leaks("-----BEGIN PRIVATE KEY-----").length(),
+    1,
+  )
+  assert_eq(
     @trajectlint.find_local_path_leaks("saved to /Users/alice/work").length(),
     1,
   )
+}
+
+///|
+test "email leak scanner flags private emails while allowing RFC author domains" {
+  let txt = "Author editor@ietf.org published RFC 9110; private contact alice.dev@gmail.com leaked."
+  let leaks = @trajectlint.find_email_leaks(txt)
+  assert_eq(leaks.length(), 1)
+  assert_eq(leaks[0], "alice.dev@gmail.com")
+  let redacted = @trajectlint.redact_sensitive(txt)
+  assert_true(redacted.contains("editor@ietf.org"))
+  assert_true(redacted.contains("[REDACTED_EMAIL]"))
+  assert_true(!redacted.contains("alice.dev@gmail.com"))
 }
 
 ///|
