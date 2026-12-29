@@ -310,3 +310,98 @@ test "private email inside assistant message triggers R06-PII-EMAIL P0" {
     Err(e) => fail(e)
   }
 }
+
+///|
+test "P0 regression: Windows path with spaces is redacted completely with zero leftover" {
+  let raw = "Saved log to C:\\Users\\Alice Smith\\My Docs\\secret report.txt and continued."
+  let leaks = @trajectlint.find_local_path_leaks(raw)
+  assert_eq(leaks.length(), 1)
+  assert_eq(leaks[0], "C:\\Users\\Alice Smith\\My Docs\\secret report.txt")
+  let redacted = @trajectlint.redact_sensitive(raw)
+  assert_true(!redacted.contains("Alice"))
+  assert_true(!redacted.contains("Smith"))
+  assert_true(!redacted.contains("secret report.txt"))
+  assert_true(redacted.contains("[REDACTED_PATH]"))
+  assert_true(redacted.contains("and continued."))
+}
+
+///|
+test "P0 regression: JSON api_key, x-api-key, HTTP headers, and query params are caught and redacted" {
+  let json_secret = "{\"api_key\":\"synthetic_value_123\",\"x-api-key\":\"synthetic_value_456\"}"
+  let pairs = @trajectlint.find_structured_secrets(json_secret)
+  assert_eq(pairs.length(), 2)
+  let redacted = @trajectlint.redact_sensitive(json_secret)
+  assert_true(!redacted.contains("synthetic_value_123"))
+  assert_true(!redacted.contains("synthetic_value_456"))
+  assert_eq(@trajectlint.find_secret_leaks(redacted).length(), 0)
+
+  let query_url = "https://api.example.org/v1/data?api_key=live_secret_9988&limit=10"
+  assert_true(@trajectlint.find_secret_leaks(query_url).length() >= 1)
+
+  // Benign library name "sk-learn" must NOT trigger false positive, while real high-entropy key MUST
+  assert_eq(
+    @trajectlint.find_secret_leaks("installed sk-learn and sk-image").length(),
+    0,
+  )
+  assert_eq(
+    @trajectlint.find_secret_leaks("key sk-projAbCd1234EfGh5678").length(),
+    1,
+  )
+}
+
+///|
+test "P0 regression: JSON secret inside assistant message forces HOLD" {
+  let leaked =
+    #|{"id":"sec_json","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Show config"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:03Z","content":"Config: {\"api_key\":\"synthetic_value_123\",\"x-api-key\":\"synthetic_value_456\"}","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(leaked) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 2)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "P0 regression: non-canonical role 'User' and missing user turn force HOLD" {
+  let bad_role =
+    #|{"id":"role_01","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"User","timestamp":"2026-12-28T10:00:00Z","content":"Hi"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:03Z","content":"Hello","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(bad_role) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 2)
+    }
+    Err(e) => fail(e)
+  }
+
+  let no_user =
+    #|{"id":"no_user","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"assistant","timestamp":"2026-12-28T10:00:03Z","content":"Orphan reply","tool_calls":[{"call_id":"orphan_c1","tool_name":"http_fetch","url":"https://a.test","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:02Z","http_status":200,"content":"A sufficiently long valid document body that exceeds sixty-four UTF-8 bytes cleanly for anchor testing."}]}]}
+  match @trajectlint.audit_jsonl(no_user) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 2)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "P0 regression: truncated or SPA shell bodies are excluded from unique_valid_docs" {
+  let bad_docs =
+    #|{"id":"inv_docs","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Fetch"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:10Z","content":"Done","tool_calls":[{"call_id":"t_c1","tool_name":"http_fetch","url":"https://a.test","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:02Z","http_status":200,"content":"Long text that was cut off [...truncated at 7500 chars...] and should never count as a valid document."},{"call_id":"t_c2","tool_name":"http_fetch","url":"https://b.test","status":"success","started_at":"2026-12-28T10:00:03Z","finished_at":"2026-12-28T10:00:04Z","http_status":200,"content":"Just a moment... Enable JavaScript and cookies to continue loading this protected documentation portal."}]}]}
+  match @trajectlint.audit_jsonl(bad_docs) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_eq(rep.unique_valid_docs, 0)
+      assert_eq(rep.valid_content_bytes, 0)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "P0 regression: parser rejects wrong field types instead of silent fallback" {
+  let bad_type =
+    #|{"id":"bad_type","overall_status":"success","turns":[{"turn_index":"not_a_number","role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Hi"}]}
+  assert_true(@trajectlint.parse_jsonl(bad_type) is Err(_))
+}
