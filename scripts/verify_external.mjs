@@ -58,6 +58,7 @@ const reviewSpecs = [
   {file: 'review/followup-13.mjs', expectedTotal: 13, allowedFailIds: []},
   {file: 'review/quarter14.mjs', expectedTotal: 14, allowedFailIds: []},
   {file: 'review/spacing84.mjs', expectedTotal: 6, allowedFailIds: []},
+  {file: 'review/policy-email.mjs', expectedTotal: 15, allowedFailIds: []},
 ]
 
 for (const spec of reviewSpecs) {

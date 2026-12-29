@@ -50,7 +50,7 @@ pub fn parse_provenance_trajectory_json(String) -> Result[ProvenanceTrajectory, 
 
 pub fn parse_trajectory_json(String) -> Result[Trajectory, String]
 
-pub fn redact_sensitive(String) -> String
+pub fn redact_sensitive(String, allowed_domains? : Array[String]) -> String
 
 pub fn render_json(AuditReport) -> String
 

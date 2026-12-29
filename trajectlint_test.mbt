@@ -75,15 +75,89 @@ test "secret and path leak scanners catch common credentials" {
 }
 
 ///|
-test "email leak scanner flags private emails while allowing RFC author domains" {
-  let txt = "Author editor@ietf.org published RFC 9110; private contact alice.dev@gmail.com leaked."
-  let leaks = @trajectlint.find_email_leaks(txt)
-  assert_eq(leaks.length(), 1)
-  assert_eq(leaks[0], "alice.dev@gmail.com")
-  let redacted = @trajectlint.redact_sensitive(txt)
+test "email leak scanner supports explicit opt-in org domains and rejects lookalikes" {
+  let txt = "Author editor@ietf.org published RFC 9110; lookalikes a@notietf.org and b@ietf.org.evil.test plus alice.dev@gmail.com must be flagged."
+  let opt_in = [
+    "example.com", "example.org", "example.net", "ietf.org", "w3.org",
+  ]
+  let leaks = @trajectlint.find_email_leaks(txt, allowed_domains=opt_in)
+  assert_eq(leaks.length(), 3)
+  assert_eq(leaks[0], "a@notietf.org")
+  assert_eq(leaks[1], "b@ietf.org.evil.test")
+  assert_eq(leaks[2], "alice.dev@gmail.com")
+  let redacted = @trajectlint.redact_sensitive(txt, allowed_domains=opt_in)
   assert_true(redacted.contains("editor@ietf.org"))
-  assert_true(redacted.contains("[REDACTED_EMAIL]"))
+  assert_true(!redacted.contains("a@notietf.org"))
+  assert_true(!redacted.contains("b@ietf.org.evil.test"))
   assert_true(!redacted.contains("alice.dev@gmail.com"))
+}
+
+///|
+test "email default policy flags real org domains while allowing RFC 2606 example domains and org URLs" {
+  let flagged_cases = [
+    "user@ietf.org", "USER@IETF.ORG", "user@sub.ietf.org", "user@w3.org", "user@team.w3.org",
+    "user@notietf.org", "user@ietf.org.evil.test", "user@notexample.org",
+  ]
+  for i = 0; i < flagged_cases.length(); i = i + 1 {
+    let addr = flagged_cases[i]
+    let leaks = @trajectlint.find_email_leaks("contact " + addr)
+    assert_eq(leaks.length(), 1)
+    let redacted = @trajectlint.redact_sensitive("contact " + addr)
+    assert_true(!redacted.contains(addr))
+    assert_true(redacted.contains("[REDACTED_EMAIL]"))
+  }
+
+  let preserved_cases = [
+    "docs@example.org", "owner@example.com", "demo@example.net", "https://ietf.org/rfc/rfc9110.txt",
+    "https://www.w3.org/TR/",
+  ]
+  for i = 0; i < preserved_cases.length(); i = i + 1 {
+    let sample = preserved_cases[i]
+    assert_eq(@trajectlint.find_email_leaks(sample).length(), 0)
+    assert_eq(@trajectlint.redact_sensitive(sample), sample)
+  }
+}
+
+///|
+test "audit_jsonl and audit_provenance_jsonl flag org-domain emails across all text fields with zero echo" {
+  let jsonl =
+    #|{"id":"org_email_all_fields","overall_status":"partial","unresolved_items":["contact u1@ietf.org"],"referenced_call_ids":["c1"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"Ask u2@w3.org"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"Reply","citations":[{"claim_id":"cl1","call_ids":["c1"],"role":"supporting"}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://ietf.org/rfc/rfc9110.txt?owner=u3@ietf.org","status":"failed","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:02Z","http_status":500,"content":"body u4@team.w3.org","error_snippet":"err u5@IETF.ORG"}]}]}
+  let markers = [
+    "u1@ietf.org", "u2@w3.org", "u3@ietf.org", "u4@team.w3.org", "u5@IETF.ORG",
+  ]
+  match @trajectlint.audit_jsonl(jsonl) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut email_hits = 0
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R06-PII-EMAIL" {
+          email_hits = email_hits + 1
+        }
+      }
+      assert_eq(email_hits, 5)
+      let rendered = @trajectlint.render_json(rep) +
+        @trajectlint.render_markdown(rep)
+      for i = 0; i < markers.length(); i = i + 1 {
+        assert_true(!rendered.contains(markers[i]))
+      }
+    }
+    Err(e) => fail(e)
+  }
+  match
+    @trajectlint.audit_provenance_jsonl(
+      jsonl,
+      config=@trajectlint.ProvenanceConfig::strict(),
+    ) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let rendered = @trajectlint.render_provenance_json(rep) +
+        @trajectlint.render_provenance_markdown(rep)
+      for i = 0; i < markers.length(); i = i + 1 {
+        assert_true(!rendered.contains(markers[i]))
+      }
+    }
+    Err(e) => fail(e)
+  }
 }
 
 ///|

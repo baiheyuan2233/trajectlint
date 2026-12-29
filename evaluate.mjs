@@ -9,7 +9,8 @@ const development = {
   email: [
     ['cc=case+lab@internal.test','case+lab@internal.test'],['<name@research.invalid>','name@research.invalid'],
     ['问 user_12@corp.test。','user_12@corp.test'],['root@a.b.test','root@a.b.test'],
-    ['docs@example.org'],['spec@w3.org'],['owner@ietf.org'],['npm @types/node']
+    ['docs@example.org'],['spec@w3.org','spec@w3.org'],['owner@ietf.org','owner@ietf.org'],
+    ['https://ietf.org/rfc/rfc9110.txt'],['https://www.w3.org/TR/'],['npm @types/node']
   ],
   path: [
     ['/Users/lin/notes.txt','lin/notes.txt'],['D:/Users/liu/temp.zip','liu/temp.zip'],
@@ -32,7 +33,8 @@ const holdout = {
   email: [
     ['reply: nina@unit.invalid','nina@unit.invalid'],['qa+alice@lab.one.test','qa+alice@lab.one.test'],
     ['runner@node.local','runner@node.local'],['邮件 t_x@a.invalid','t_x@a.invalid'],
-    ['person@team.w3.org'],['owner@example.com'],['@code/demo'],['team@IETF.ORG']
+    ['person@team.w3.org','person@team.w3.org'],['owner@example.com'],['@code/demo'],['team@IETF.ORG','team@IETF.ORG'],
+    ['https://ietf.org/rfc/rfc9110.txt'],['https://www.w3.org/TR/']
   ],
   path: [
     ['P:\\Users\\lily\\output.csv','lily\\output.csv'],['"/Users/A B/source.log"','A B/source.log'],

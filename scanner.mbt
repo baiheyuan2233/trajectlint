@@ -1478,12 +1478,19 @@ fn find_email_spans(
 }
 
 ///|
-/// Scan text for email addresses while allowing explicitly whitelisted public domains.
+/// Default safe email allowlist containing only RFC 2606 reserved example domains.
+/// Real organization domains (e.g. `ietf.org`, `w3.org`) are NEVER exempted by default
+/// and require explicit caller opt-in via `allowed_domains~`.
+fn default_allowed_email_domains() -> Array[String] {
+  ["example.com", "example.org", "example.net"]
+}
+
+///|
+/// Scan text for email addresses while allowing explicitly whitelisted domains.
+/// Defaults to RFC 2606 reserved example domains only (`example.com`, `example.org`, `example.net`).
 pub fn find_email_leaks(
   text : String,
-  allowed_domains~ : Array[String] = [
-    "example.com", "example.org", "ietf.org", "w3.org",
-  ],
+  allowed_domains~ : Array[String] = default_allowed_email_domains(),
 ) -> Array[String] {
   let spans = find_email_spans(text.to_array(), allowed_domains)
   let out : Array[String] = []
@@ -1543,8 +1550,11 @@ pub fn find_coaching_phrases(text : String) -> Array[String] {
 /// Span-based, idempotent, context-aware redactor:
 /// masks full local paths (including spaces), secrets (PEM/Bearer/prefixed/JSON/Header/Query),
 /// real IPv4 addresses (preserving identical RFC section numbers in the same string),
-/// and private emails (preserving allowlisted public doc domains).
-pub fn redact_sensitive(text : String) -> String {
+/// and emails (exempting only RFC 2606 example domains by default unless `allowed_domains~` is provided).
+pub fn redact_sensitive(
+  text : String,
+  allowed_domains~ : Array[String] = default_allowed_email_domains(),
+) -> String {
   let chars = text.to_array()
   let all_spans : Array[(Int32, Int32, String)] = []
 
@@ -1567,10 +1577,8 @@ pub fn redact_sensitive(text : String) -> String {
     all_spans.push((ip_spans[i].0, ip_spans[i].1, "[REDACTED_IP]"))
   }
 
-  // 4. Private emails
-  let email_spans = find_email_spans(chars, [
-    "example.com", "example.org", "ietf.org", "w3.org",
-  ])
+  // 4. Emails (only caller-provided or RFC 2606 default example domains are preserved)
+  let email_spans = find_email_spans(chars, allowed_domains)
   for i = 0; i < email_spans.length(); i = i + 1 {
     all_spans.push((email_spans[i].0, email_spans[i].1, "[REDACTED_EMAIL]"))
   }
