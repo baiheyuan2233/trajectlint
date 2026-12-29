@@ -7,8 +7,11 @@ import {join, resolve} from 'node:path'
 // - Unpacks `_build/publish/baiheyuan2233-trajectlint-<ver>.zip` into a fresh temp directory
 // - Creates an isolated temp `moon.work` (`moon 0.1.20261218` requires `moon.work` for local deps;
 //   local `path` deps inside `moon.mod` are no longer supported in this toolchain)
-// - Runs on BOTH `js` and `wasm-gc` asserting GO (clean), HOLD (future evidence), and Err (bad JSON)
-// - Reports onboarding steps & consumer LOC (explicitly self-built, external adoption = 0).
+// - Exercises ALL three public entry modes WITHOUT manually tracking duplicate IDs:
+//     1. `audit_provenance_jsonl` (full batch)
+//     2. `ProvenanceStreamSession` (B1 single-pass streaming)
+//     3. `B2TwoPassSession` (B2 snapshot-verified two-pass streaming)
+// - Runs on BOTH `js` and `wasm-gc` asserting GO (clean), HOLD (future evidence), and Err (bad JSON).
 
 const assert = (c, m) => { if (!c) { console.error('STANDALONE_MBT_CONSUMER FAILED:', m); process.exit(1) } }
 const ver = readFileSync('moon.mod', 'utf8').match(/version\s*=\s*"([^"]+)"/)?.[1] ?? '0.2.0'
@@ -69,42 +72,66 @@ try {
   ].join('\n'), 'utf8')
 
   const mainMbt = `///|
+fn verdict_tag(res : Result[@tl.ProvenanceAuditReport, String]) -> String {
+  match res {
+    Ok(r) => if r.verdict is Go { "GO" } else { "HOLD" }
+    Err(_) => "ERR"
+  }
+}
+
+///|
+fn run_b1(data : String, cfg : @tl.ProvenanceConfig) -> String {
+  let s = @tl.ProvenanceStreamSession::new(config=cfg)
+  match s.feed_jsonl(data) {
+    Ok(_) => verdict_tag(s.finish())
+    Err(_) => "ERR"
+  }
+}
+
+///|
+fn run_b2(data : String, cfg : @tl.ProvenanceConfig) -> String {
+  let s = @tl.B2TwoPassSession::new(config=cfg)
+  if s.feed_pass1(data) is Err(_) { return "ERR" }
+  if s.begin_pass2() is Err(_) { return "ERR" }
+  if s.feed_pass2(data) is Err(_) { return "ERR" }
+  match s.finish() {
+    Ok((r, _)) => if r.verdict is Go { "GO" } else { "HOLD" }
+    Err(_) => "ERR"
+  }
+}
+
+///|
 fn main {
   let clean = ${JSON.stringify(cleanJsonl)}
   let future = ${JSON.stringify(futureJsonl)}
   let bad = "{not-valid-json"
   let cfg = @tl.ProvenanceConfig::strict()
-  let r_clean = match @tl.audit_provenance_jsonl(clean, config=cfg) {
-    Ok(r) => if r.verdict is Go { "GO" } else { "HOLD" }
-    Err(_) => "ERR"
-  }
-  let r_future = match @tl.audit_provenance_jsonl(future, config=cfg) {
-    Ok(r) => if r.verdict is Go { "GO" } else { "HOLD" }
-    Err(_) => "ERR"
-  }
-  let r_bad = match @tl.audit_provenance_jsonl(bad, config=cfg) {
-    Ok(_) => "OK"
-    Err(_) => "ERR"
-  }
-  println(r_clean + "," + r_future + "," + r_bad)
+  let full_res = verdict_tag(@tl.audit_provenance_jsonl(clean, config=cfg)) + "," +
+    verdict_tag(@tl.audit_provenance_jsonl(future, config=cfg)) + "," +
+    verdict_tag(@tl.audit_provenance_jsonl(bad, config=cfg))
+  let b1_res = run_b1(clean, cfg) + "," + run_b1(future, cfg) + "," + run_b1(bad, cfg)
+  let b2_res = run_b2(clean, cfg) + "," + run_b2(future, cfg) + "," + run_b2(bad, cfg)
+  println("FULL=" + full_res + ";B1=" + b1_res + ";B2=" + b2_res)
 }
 `
   writeFileSync(join(appDir, 'main.mbt'), mainMbt, 'utf8')
   const loc = mainMbt.trim().split('\n').length
 
   runMoon(['check', '--deny-warn'], appDir)
+  const expected = 'FULL=GO,HOLD,ERR;B1=GO,HOLD,ERR;B2=GO,HOLD,ERR'
   const outJs = runMoon(['run', '.', '--target', 'js'], appDir).trim()
   const outWasm = runMoon(['run', '.', '--target', 'wasm-gc'], appDir).trim()
-  assert(outJs.endsWith('GO,HOLD,ERR'), `unexpected js output: ${outJs}`)
-  assert(outWasm.endsWith('GO,HOLD,ERR'), `unexpected wasm-gc output: ${outWasm}`)
+  assert(outJs.endsWith(expected), `unexpected js output: ${outJs}`)
+  assert(outWasm.endsWith(expected), `unexpected wasm-gc output: ${outWasm}`)
 
   console.log(JSON.stringify({
     ok: true,
     consumer_kind: 'standalone_local_path_mbt_consumer',
     external_third_party_adoption: 0,
     consumer_loc: loc,
-    js: 'GO,HOLD,ERR',
-    wasm_gc: 'GO,HOLD,ERR',
+    modes_verified: ['full', 'B1_ProvenanceStreamSession', 'B2_B2TwoPassSession'],
+    js: expected,
+    wasm_gc: expected,
   }))
 } finally {
   rmSync(base, {recursive: true, force: true})

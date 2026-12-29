@@ -171,7 +171,10 @@ pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(
 
 ///|
 /// Create a B2 Pass-2 streaming session with an exact pre-scanned duplicate `call_id` set
-/// (trusted internal low-level constructor; prefer `B2TwoPassSession` for snapshot safety).
+/// (**trusted internal low-level constructor — NO snapshot verification**).
+/// Callers passing stale or incomplete `known_dups` can observe silently incorrect counts.
+/// Prefer `B2TwoPassSession` (snapshot-verified two-pass streaming) or `ProvenanceStreamSession::new`
+/// (single-pass default). Planned for deprecation/removal in `v0.3.0`.
 pub fn ProvenanceStreamSession::new_with_known_dups(
   known_dups : Array[String],
   config~ : ProvenanceConfig = ProvenanceConfig::strict(),
