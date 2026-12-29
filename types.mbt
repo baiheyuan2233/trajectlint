@@ -79,8 +79,10 @@ pub(all) struct Finding {
 pub(all) struct AuditConfig {
   min_go_score : Int32
   min_valid_content_bytes : Int32
+  min_unique_domains : Int32
   check_coaching_phrases : Bool
   check_mechanical_intervals : Bool
+  ignored_rules : Array[String]
 }
 
 ///|
@@ -89,8 +91,10 @@ pub fn AuditConfig::default() -> AuditConfig {
   {
     min_go_score: 85,
     min_valid_content_bytes: 64,
+    min_unique_domains: 0,
     check_coaching_phrases: true,
     check_mechanical_intervals: true,
+    ignored_rules: [],
   }
 }
 

@@ -194,3 +194,45 @@ test "json reporter emits valid structured json with escaped findings" {
     Err(e) => fail(e)
   }
 }
+
+///|
+test "extract_host parses standard URLs with ports and queries" {
+  assert_eq(
+    @trajectlint.extract_host(
+      "https://www.rfc-editor.org:443/rfc/rfc9110.txt?v=1",
+    ),
+    "www.rfc-editor.org",
+  )
+  assert_eq(
+    @trajectlint.extract_host("http://docs.Playwright.dev/docs/docker#ipc"),
+    "docs.playwright.dev",
+  )
+}
+
+///|
+test "R07 domain diversity check and ignored_rules suppression work as configured" {
+  let clean =
+    #|{"id":"div_001","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Check docs"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"Done","tool_calls":[{"call_id":"div_c1","tool_name":"http_fetch","url":"https://docs.example.org/a","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:03Z","http_status":200,"content":"A complete official documentation body with well over sixty-four UTF-8 bytes to pass length validation cleanly."}]}]}
+  let strict_cfg : @trajectlint.AuditConfig = {
+    ..@trajectlint.AuditConfig::default(),
+    min_unique_domains: 3,
+  }
+  match @trajectlint.audit_jsonl(clean, config=strict_cfg) {
+    Ok(rep) => {
+      assert_eq(rep.p1_count, 1)
+      assert_eq(rep.findings[0].rule_id, "R07-LOW-DIVERSITY")
+    }
+    Err(e) => fail(e)
+  }
+  let suppressed_cfg : @trajectlint.AuditConfig = {
+    ..strict_cfg,
+    ignored_rules: ["R07-LOW-DIVERSITY"],
+  }
+  match @trajectlint.audit_jsonl(clean, config=suppressed_cfg) {
+    Ok(rep) => {
+      assert_eq(rep.p1_count, 0)
+      assert_eq(rep.score, 100)
+    }
+    Err(e) => fail(e)
+  }
+}

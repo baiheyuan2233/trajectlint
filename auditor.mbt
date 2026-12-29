@@ -14,6 +14,7 @@ pub fn audit_trajectories(
     let traj = trajectories[ti]
     let traj_call_ids : Map[String, Bool] = Map([])
     let seen_content_hashes : Map[String, String] = Map([])
+    let traj_domains : Map[String, Bool] = Map([])
     let response_deltas : Array[Int64] = []
     let mut last_user_ms : Int64? = None
     let mut prev_turn_ms : Int64? = None
@@ -113,6 +114,16 @@ pub fn audit_trajectories(
           location: loc,
           message: "Potential API key / token leak detected: " +
           turn_secrets[pi],
+        })
+      }
+      let turn_emails = find_email_leaks(turn.content)
+      for pi = 0; pi < turn_emails.length(); pi = pi + 1 {
+        findings.push({
+          rule_id: "R06-PII-EMAIL",
+          severity: P0Critical,
+          trajectory_id: traj.id,
+          location: loc,
+          message: "Potential private email leak detected: " + turn_emails[pi],
         })
       }
 
@@ -279,6 +290,10 @@ pub fn audit_trajectories(
                 seen_content_hashes.set(fp, tc.call_id)
                 unique_valid_docs = unique_valid_docs + 1
                 valid_content_bytes = valid_content_bytes + actual_bytes
+                let host = extract_host(tc.url)
+                if host != "" {
+                  traj_domains.set(host, true)
+                }
               }
             }
           }
@@ -384,14 +399,46 @@ pub fn audit_trajectories(
         message: "Trajectory lists unresolved_items but overall_status is still 'success' (should be 'partial')",
       })
     }
+
+    // R07: Minimum unique source domain diversity check (when configured > 0)
+    if config.min_unique_domains > 0 &&
+      traj_domains.length() < config.min_unique_domains {
+      findings.push({
+        rule_id: "R07-LOW-DIVERSITY",
+        severity: P1Warning,
+        trajectory_id: traj.id,
+        location: "domains",
+        message: "Trajectory has only " +
+        traj_domains.length().to_string() +
+        " unique valid domains (minimum required: " +
+        config.min_unique_domains.to_string() +
+        ")",
+      })
+    }
+  }
+
+  // Filter out explicitly ignored rule IDs
+  let active_findings : Array[Finding] = []
+  for i = 0; i < findings.length(); i = i + 1 {
+    let f = findings[i]
+    let mut ignored = false
+    for ii = 0; ii < config.ignored_rules.length(); ii = ii + 1 {
+      if config.ignored_rules[ii] == f.rule_id {
+        ignored = true
+        break
+      }
+    }
+    if !ignored {
+      active_findings.push(f)
+    }
   }
 
   // Score calculation: start at 100, -25 per P0, -7 per P1, -2 per P2, floor 0
   let mut p0 = 0
   let mut p1 = 0
   let mut p2 = 0
-  for i = 0; i < findings.length(); i = i + 1 {
-    match findings[i].severity {
+  for i = 0; i < active_findings.length(); i = i + 1 {
+    match active_findings[i].severity {
       P0Critical => p0 = p0 + 1
       P1Warning => p1 = p1 + 1
       P2Info => p2 = p2 + 1
@@ -411,7 +458,7 @@ pub fn audit_trajectories(
     total_calls,
     unique_valid_docs,
     valid_content_bytes,
-    findings,
+    findings: active_findings,
   }
 }
 

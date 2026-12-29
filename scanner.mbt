@@ -339,3 +339,28 @@ pub fn redact_sensitive(text : String) -> String {
   out = out.replace_all(old="/home/", new="[REDACTED_PATH]/")
   out
 }
+
+///|
+/// Extract lowercase hostname from an HTTP/HTTPS URL (strips scheme, port, and path).
+pub fn extract_host(url : String) -> String {
+  let lower = to_ascii_lower(url.trim().to_owned())
+  let chars = lower.to_array()
+  let n = chars.length()
+  let mut start = 0
+  // Skip scheme:// if present
+  for i = 0; i + 2 < n; i = i + 1 {
+    if chars[i] == ':' && chars[i + 1] == '/' && chars[i + 2] == '/' {
+      start = i + 3
+      break
+    }
+  }
+  let mut end = start
+  while end < n &&
+        chars[end] != '/' &&
+        chars[end] != '?' &&
+        chars[end] != '#' &&
+        chars[end] != ':' {
+    end = end + 1
+  }
+  chars_slice(chars, start, end)
+}
