@@ -12,6 +12,13 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const IS_STANDALONE_BUNDLE = existsSync(resolve(__dirname, 'manifest.json'))
 
+async function loadSharedValidator() {
+  const rel = IS_STANDALONE_BUNDLE ? './trajectlint_validate.mjs' : '../trajectlint_validate.mjs'
+  const p = resolve(__dirname, rel)
+  if (!existsSync(p)) throw new Error('shared validator module missing')
+  return import(pathToFileURL(p).href)
+}
+
 function loadBridgeCandidates(bundleRel, repoRels) {
   if (IS_STANDALONE_BUNDLE) {
     const bp = resolve(__dirname, bundleRel)
@@ -76,11 +83,16 @@ try {
 
   let report, exitCode
   if (format === 'trajectlint') {
-    const {audit_provenance} = await loadBridgeCandidates('bridges/trajectlint.mjs', [
+    const {audit_provenance, redact} = await loadBridgeCandidates('bridges/trajectlint.mjs', [
       '../_build/js/release/build/cmd/bridge/bridge.js',
       '../_build/js/debug/build/cmd/bridge/bridge.js',
     ])
-    const out = audit_provenance(raw, true)
+    const {createTrajectlintValidator} = await loadSharedValidator()
+    const validator = createTrajectlintValidator(redact)
+    // Shared strict schema, Int32 bound, identifier privacy, and pre-parse duplicate JSON key check.
+    const cleanInput = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
+    validator.validateJsonlText(cleanInput)
+    const out = audit_provenance(cleanInput, true)
     if (!out) throw new Error('trajectlint rejected input')
     report = {format, action: 'read_only_audit', ...JSON.parse(out)}
     exitCode = report.verdict === 'GO' ? 0 : 1

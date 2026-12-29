@@ -173,26 +173,6 @@ fn decode_json_str_span(
 }
 
 ///|
-fn is_structural_key(k : String) -> Bool {
-  k == "turns" ||
-  k == "tool_calls" ||
-  k == "call_id" ||
-  k == "citations" ||
-  k == "cited_call_ids" ||
-  k == "execution_mode" ||
-  k == "delivered_at" ||
-  k == "retry_of" ||
-  k == "parallel_group" ||
-  k == "turn_index" ||
-  k == "role" ||
-  k == "timestamp" ||
-  k == "status" ||
-  k == "started_at" ||
-  k == "finished_at" ||
-  k == "overall_status"
-}
-
-///|
 fn contains_str(arr : Array[String], target : String) -> Bool {
   for i = 0; i < arr.length(); i = i + 1 {
     if arr[i] == target {
@@ -203,13 +183,58 @@ fn contains_str(arr : Array[String], target : String) -> Bool {
 }
 
 ///|
-/// Reject duplicate structural JSON keys within the same object (including escaped
-/// equivalent keys such as `"call\u005fid"` and `"call_id"`).
-/// Distinct objects sharing the same key name and cross-row duplicates are permitted.
-pub fn check_no_duplicate_structural_keys(raw : String) -> Result[Unit, String] {
+/// Per-object seen-key tracker: linear scan on small objects (<= 16 keys, zero Map alloc),
+/// spilling to Map[String, Bool] above 16 keys for O(K) worst-case performance.
+priv struct ObjKeySet {
+  small : Array[String]
+  mut large : Map[String, Bool]?
+}
+
+///|
+fn ObjKeySet::new() -> ObjKeySet {
+  { small: [], large: None, }
+}
+
+///|
+/// Returns true if `key` was already present in this JSON object.
+fn ObjKeySet::insert(self : ObjKeySet, key : String) -> Bool {
+  match self.large {
+    Some(m) =>
+      if m.contains(key) {
+        true
+      } else {
+        m.set(key, true)
+        false
+      }
+    None =>
+      if contains_str(self.small, key) {
+        true
+      } else if self.small.length() < 16 {
+        self.small.push(key)
+        false
+      } else {
+        let m : Map[String, Bool] = Map([])
+        for i = 0; i < self.small.length(); i = i + 1 {
+          m.set(self.small[i], true)
+        }
+        m.set(key, true)
+        self.small.clear()
+        self.large = Some(m)
+        false
+      }
+  }
+}
+
+///|
+/// Reject ANY duplicate decoded JSON key within the same object (including escaped
+/// equivalent keys such as `"call\u005fids"` / `"call_ids"` and `"\u0069d"` / `"id"`).
+/// Covers `id`, `content`, `call_ids`, `claim_id`, `tool_name`, `http_status`,
+/// `citations`, `cited_call_ids`, `turns`, `tool_calls`, `call_id`, and all other keys.
+/// Distinct objects sharing the same key name and JSON text inside string values are allowed.
+pub fn check_no_duplicate_json_keys(raw : String) -> Result[Unit, String] {
   let n = raw.length()
-  // Stack entries: Some(seen_structural_keys) for objects, None for arrays
-  let stack : Array[Array[String]?] = []
+  // Stack entries: Some(ObjKeySet) for objects, None for arrays
+  let stack : Array[ObjKeySet?] = []
   let mut i = 0
   while i < n {
     let cu = raw.code_unit_at(i).to_int()
@@ -222,20 +247,14 @@ pub fn check_no_duplicate_structural_keys(raw : String) -> Result[Unit, String] 
       let after_ws = skip_ws_cu(raw, end_q + 1)
       if after_ws < n && raw.code_unit_at(after_ws).to_int() == 58 {
         // ':' -> object key!
-        // Fast check: unescaped key length must be in 4..14 for our structural keys
-        let raw_len = end_q - (i + 1)
-        if has_esc || (raw_len >= 4 && raw_len <= 14) {
-          let key = decode_json_str_span(raw, i, end_q, has_esc)
-          if is_structural_key(key) && stack.length() > 0 {
-            match stack[stack.length() - 1] {
-              Some(seen) =>
-                if contains_str(seen, key) {
-                  return Err("duplicate structural JSON key '" + key + "'")
-                } else {
-                  seen.push(key)
-                }
-              None => ()
-            }
+        let key = decode_json_str_span(raw, i, end_q, has_esc)
+        if stack.length() > 0 {
+          match stack[stack.length() - 1] {
+            Some(seen) =>
+              if seen.insert(key) {
+                return Err("duplicate JSON key '" + key + "'")
+              }
+            None => ()
           }
         }
         i = after_ws + 1
@@ -245,7 +264,7 @@ pub fn check_no_duplicate_structural_keys(raw : String) -> Result[Unit, String] 
       continue
     } else if cu == 123 {
       // '{'
-      stack.push(Some([]))
+      stack.push(Some(ObjKeySet::new()))
     } else if cu == 91 {
       // '['
       stack.push(None)
@@ -261,9 +280,16 @@ pub fn check_no_duplicate_structural_keys(raw : String) -> Result[Unit, String] 
 }
 
 ///|
+/// Backwards-compatible alias delegating to `check_no_duplicate_json_keys` (now rejects ALL
+/// duplicate decoded keys within the same JSON object, not just a partial allowlist).
+pub fn check_no_duplicate_structural_keys(raw : String) -> Result[Unit, String] {
+  check_no_duplicate_json_keys(raw)
+}
+
+///|
 /// Pass-1 extraction of all `call_id` strings inside `root.turns[].tool_calls[].call_id`
 /// for a single JSONL trajectory line (zero AST/body allocation).
-/// Rejects duplicate structural keys identically to `parse_trajectory_json`.
+/// Rejects ANY duplicate decoded JSON key within the same object identically to `parse_trajectory_json`.
 pub fn scan_line_call_ids_checked(
   line : String,
   out : Array[String],
@@ -273,7 +299,7 @@ pub fn scan_line_call_ids_checked(
   // 0 = other object, 1 = root object, 2 = turns array, 3 = turn object,
   // 4 = tool_calls array, 5 = call object, 6 = other array
   let stack : Array[Int32] = []
-  let seen_stack : Array[Array[String]?] = []
+  let seen_stack : Array[ObjKeySet?] = []
   let mut expect_key_val_kind : Int32 = 0 // 0=none, 1=turns, 2=tool_calls, 3=call_id
   let mut i = 0
   while i < n {
@@ -286,31 +312,24 @@ pub fn scan_line_call_ids_checked(
       let after_ws = skip_ws_cu(line, end_q + 1)
       let top = if stack.length() > 0 { stack[stack.length() - 1] } else { -1 }
       if after_ws < n && line.code_unit_at(after_ws).to_int() == 58 {
-        let raw_len = end_q - (i + 1)
-        if has_esc || (raw_len >= 4 && raw_len <= 14) {
-          let key = decode_json_str_span(line, i, end_q, has_esc)
-          if is_structural_key(key) && seen_stack.length() > 0 {
-            match seen_stack[seen_stack.length() - 1] {
-              Some(seen) =>
-                if contains_str(seen, key) {
-                  return Err("duplicate structural JSON key '" + key + "'")
-                } else {
-                  seen.push(key)
-                }
-              None => ()
-            }
+        let key = decode_json_str_span(line, i, end_q, has_esc)
+        if seen_stack.length() > 0 {
+          match seen_stack[seen_stack.length() - 1] {
+            Some(seen) =>
+              if seen.insert(key) {
+                return Err("duplicate JSON key '" + key + "'")
+              }
+            None => ()
           }
-          expect_key_val_kind = if top == 1 && key == "turns" {
-            1
-          } else if top == 3 && key == "tool_calls" {
-            2
-          } else if top == 5 && key == "call_id" {
-            3
-          } else {
-            0
-          }
+        }
+        expect_key_val_kind = if top == 1 && key == "turns" {
+          1
+        } else if top == 3 && key == "tool_calls" {
+          2
+        } else if top == 5 && key == "call_id" {
+          3
         } else {
-          expect_key_val_kind = 0
+          0
         }
         i = after_ws + 1
         continue
@@ -334,7 +353,7 @@ pub fn scan_line_call_ids_checked(
         0
       }
       stack.push(kind)
-      seen_stack.push(Some([]))
+      seen_stack.push(Some(ObjKeySet::new()))
       expect_key_val_kind = 0
     } else if cu == 91 {
       let top = if stack.length() > 0 { stack[stack.length() - 1] } else { -1 }
@@ -805,4 +824,67 @@ test "check_no_duplicate_structural_keys rejects shadow and escaped equivalent k
   // Same key in different objects MUST be allowed
   let two_calls = "{\"id\":\"t1\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"hi\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"a\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"x\"},{\"call_id\":\"b\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"y\"}]}]}"
   assert_true(check_no_duplicate_structural_keys(two_calls) is Ok(_))
+}
+
+///|
+test "check_no_duplicate_json_keys rejects call_ids, content, id, tool_name, http_status and escapes" {
+  assert_true(
+    check_no_duplicate_json_keys(
+      "{\"call_ids\":[\"call_2\"],\"call_ids\":[\"call_1\"]}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys(
+      "{\"call_ids\":[\"call_2\"],\"call\\u005fids\":[\"call_1\"]}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys(
+      "{\"content\":\"marker@trace.invalid\",\"content\":\"clean\"}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys("{\"id\":\"shadow\",\"id\":\"real\"}")
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys("{\"\\u0069d\":\"shadow\",\"id\":\"real\"}")
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys("{\"tool_name\":\"a\",\"tool_name\":\"b\"}")
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys("{\"http_status\":200,\"http_status\":500}")
+    is Err(_),
+  )
+  assert_true(
+    check_no_duplicate_json_keys("{\"claim_id\":\"c1\",\"claim_id\":\"c2\"}")
+    is Err(_),
+  )
+  // Embedded duplicate-key JSON inside a string value MUST remain untouched (allowed)
+  assert_true(
+    check_no_duplicate_json_keys(
+      "{\"content\":\"{\\\"id\\\":\\\"a\\\",\\\"id\\\":\\\"b\\\"}\"}",
+    )
+    is Ok(_),
+  )
+  // Distinct nested objects sharing keys MUST remain allowed
+  assert_true(
+    check_no_duplicate_json_keys(
+      "{\"id\":\"1\",\"turns\":[{\"content\":\"a\"},{\"content\":\"b\"}]}",
+    )
+    is Ok(_),
+  )
+  // >16 keys object spill to Map still catches duplicates
+  let mut big = "{"
+  for k = 0; k < 20; k = k + 1 {
+    big = big + "\"k" + k.to_string() + "\":" + k.to_string() + ","
+  }
+  assert_true(check_no_duplicate_json_keys(big + "\"k0\":99}") is Err(_))
+  assert_true(check_no_duplicate_json_keys(big + "\"k99\":99}") is Ok(_))
 }

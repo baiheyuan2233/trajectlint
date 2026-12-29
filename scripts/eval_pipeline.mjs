@@ -254,7 +254,7 @@ if (extIdx !== -1) {
           cov.unauditable_lines++
           cov.bytes_skipped += lineBytes
           anyIncomplete = true
-          lineOutcomes.push({line_no: i + 1, format: fmt, verdict: 'UNAUDITABLE', reason: 'bridge_rejected_schema'})
+          lineOutcomes.push({line_no: i + 1, format: fmt, verdict: 'UNAUDITABLE', reason: dupKey ? 'duplicate_key_rejected' : 'bridge_rejected_schema'})
         } else {
           const rep = JSON.parse(out)
           cov.audited_lines++

@@ -22,6 +22,7 @@ moonVer = moonVer || 'unknown'
 
 const SOURCES = [
   ['cli.mjs', 'cli.mjs'],
+  ['trajectlint_validate.mjs', 'trajectlint_validate.mjs'],
   ['scripts/audit_unified.mjs', 'audit_unified.mjs'],
   ['_build/js/release/build/cmd/bridge/bridge.js', 'bridges/trajectlint.mjs'],
   ['integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js', 'bridges/moon_trace.mjs'],

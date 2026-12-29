@@ -13,3 +13,4 @@ HACKATHON.md
 evaluate.mjs
 cli.mjs
 cli.test.mjs
+trajectlint_validate.mjs

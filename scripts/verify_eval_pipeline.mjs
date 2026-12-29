@@ -51,7 +51,7 @@ try {
   const r2 = run(['--external-jsonl', dirtyFile, '--require-external-coverage'])
   assert(r2.status === 1 && r2.json?.runner_ok === true && r2.json?.ok === false, 'incomplete external must exit 1 with --require-external-coverage')
   const c2 = r2.json.groups.C_public_licensed_real_traces
-  assert(c2.coverage.blank_lines >= 1 && c2.coverage.unauditable_lines === 1 && c2.coverage.duplicate_key_lines === 1 && c2.coverage.audited_lines === 2, `unexpected dirty coverage: ${JSON.stringify(c2.coverage)}`)
+  assert(c2.coverage.blank_lines >= 1 && c2.coverage.unauditable_lines === 2 && c2.coverage.duplicate_key_lines === 1 && c2.coverage.audited_lines === 1, `unexpected dirty coverage: ${JSON.stringify(c2.coverage)}`)
   assert(c2.external_eval_complete === false, 'dirty file must not be marked complete')
 
   // 4. --require-external-coverage without --external-jsonl must exit non-zero

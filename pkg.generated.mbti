@@ -20,6 +20,8 @@ pub fn b2_parse_snapshot_token(String) -> Result[(Array[String], Int64, UInt64, 
 
 pub fn b2_scan_dup_ids_json(String) -> String
 
+pub fn check_no_duplicate_json_keys(String) -> Result[Unit, String]
+
 pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
 
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats

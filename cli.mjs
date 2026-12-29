@@ -1,6 +1,7 @@
 import {createReadStream, existsSync, readFileSync, writeFileSync} from 'node:fs'
 import {dirname, resolve} from 'node:path'
 import {fileURLToPath, pathToFileURL} from 'node:url'
+import {createTrajectlintValidator, MAX_STREAM_LINE_BYTES, requireValid} from './trajectlint_validate.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -23,32 +24,7 @@ function resolveBridgeUrl() {
 }
 
 let bridge, audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish, stream_begin_base
-
-const MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
-const ALLOWED_ROW_KEYS = new Set(['id', 'trajectory_id', 'overall_status', 'unresolved_items', 'referenced_call_ids', 'turns'])
-const ALLOWED_TURN_KEYS = new Set(['turn_index', 'role', 'timestamp', 'content', 'tool_calls', 'citations', 'cited_call_ids'])
-const ALLOWED_CALL_KEYS = new Set([
-  'call_id', 'tool_name', 'url', 'status', 'started_at', 'finished_at', 'http_status',
-  'content', 'error_snippet', 'extracted_full_text', 'reported_bytes', 'extracted_text_bytes',
-  'execution_mode', 'delivered_at', 'retry_of', 'parallel_group',
-])
-const ALLOWED_CIT_KEYS = new Set(['claim_id', 'call_ids', 'role'])
-const ARRAY_KEYS = new Set(['turns', 'tool_calls', 'unresolved_items', 'referenced_call_ids', 'citations', 'cited_call_ids'])
-const INT_KEYS = new Set(['turn_index', 'http_status', 'reported_bytes', 'extracted_text_bytes'])
-const RAW_TEXT_KEYS = new Set(['content', 'error_snippet', 'extracted_full_text', 'url'])
-
-// Bounded memo cache for already-verified clean identifier/enum strings (never caches dirty values).
-const cleanIdCache = new Set()
-function requireCleanId(value) {
-  requireValid(typeof value === 'string')
-  if (cleanIdCache.has(value)) return
-  requireValid(redact(value) === value)
-  if (cleanIdCache.size < 4096) cleanIdCache.add(value)
-}
-
-function requireValid(ok) {
-  if (!ok) throw new Error('invalid input')
-}
+let validator
 
 function time(ns) {
   requireValid(typeof ns === 'string' && /^\d+$/.test(ns))
@@ -82,70 +58,14 @@ function project(batch) {
 
 function readRows(input, otlp) {
   if (otlp) return project(JSON.parse(input))
-  return input.split('\n').filter(line => line.trim()).map(line => JSON.parse(line))
-}
-
-// Shared strict field allowlist, type, Int32 bound, and identifier-privacy validator.
-// Does NOT clone or redact body fields on read-only paths.
-function validateFields(obj, allowedSet) {
-  requireValid(obj && typeof obj === 'object' && !Array.isArray(obj))
-  for (const [key, value] of Object.entries(obj)) {
-    requireValid(allowedSet.has(key))
-    if (ARRAY_KEYS.has(key)) {
-      requireValid(Array.isArray(value))
-    } else if (INT_KEYS.has(key)) {
-      requireValid(Number.isSafeInteger(value) && value >= 0 && value <= 2147483647)
-    } else {
-      requireValid(typeof value === 'string')
-      if (!RAW_TEXT_KEYS.has(key)) requireCleanId(value)
-    }
-  }
-}
-
-function validateCitations(citations) {
-  for (const cit of citations) {
-    requireValid(cit && typeof cit === 'object' && !Array.isArray(cit))
-    for (const key of Object.keys(cit)) {
-      requireValid(ALLOWED_CIT_KEYS.has(key))
-    }
-    if ('claim_id' in cit) requireCleanId(cit.claim_id)
-    requireValid(Array.isArray(cit.call_ids))
-    for (const v of cit.call_ids) requireCleanId(v)
-    if ('role' in cit) {
-      requireValid(typeof cit.role === 'string' && ['supporting', 'negative_evidence'].includes(cit.role.toLowerCase()))
-    }
-  }
-}
-
-function validateRow(row) {
-  validateFields(row, ALLOWED_ROW_KEYS)
-  requireValid(Array.isArray(row.turns))
-  if ('referenced_call_ids' in row) {
-    for (const v of row.referenced_call_ids) requireCleanId(v)
-  }
-  if ('unresolved_items' in row) {
-    for (const v of row.unresolved_items) requireValid(typeof v === 'string')
-  }
-  for (const turn of row.turns) {
-    validateFields(turn, ALLOWED_TURN_KEYS)
-    if ('citations' in turn) validateCitations(turn.citations)
-    if ('cited_call_ids' in turn) {
-      for (const v of turn.cited_call_ids) requireCleanId(v)
-    }
-    if ('tool_calls' in turn) {
-      for (const call of turn.tool_calls) {
-        validateFields(call, ALLOWED_CALL_KEYS)
-        requireValid(!('content' in call && 'extracted_full_text' in call))
-      }
-    }
-  }
+  return validator.validateJsonlText(input)
 }
 
 // Redact a validated deep copy strictly for `--redact` write mode.
 function redactRows(rows) {
   const copy = structuredClone(rows)
   for (const row of copy) {
-    validateRow(row)
+    validator.validateRow(row)
     if (row.unresolved_items) row.unresolved_items = row.unresolved_items.map(v => redact(v))
     for (const turn of row.turns) {
       if (turn.content) turn.content = redact(turn.content)
@@ -167,26 +87,6 @@ function redactRows(rows) {
 }
 
 const encode = rows => rows.map(row => JSON.stringify(row)).join('\n') + '\n'
-
-function validateCompleteLines(text, lineState) {
-  let start = 0
-  while (start < text.length) {
-    const nl = text.indexOf('\n', start)
-    const end = nl === -1 ? text.length : nl
-    lineState.lineNo++
-    const line = text.slice(start, end)
-    if (Buffer.byteLength(line, 'utf8') > MAX_STREAM_LINE_BYTES) {
-      throw new Error(`line ${lineState.lineNo} exceeds 16 MiB streaming limit`)
-    }
-    const trimmed = line.trim()
-    if (trimmed.length > 0) {
-      const obj = JSON.parse(trimmed)
-      validateRow(obj)
-    }
-    if (nl === -1) break
-    start = nl + 1
-  }
-}
 
 async function runStream(file, provenance, strict) {
   if (!provenance && !stream_begin_base) {
@@ -225,7 +125,7 @@ async function runStream(file, provenance, strict) {
       pendingParts.length = 0
       pendingBytes = 0
       // Validate lines strictly (excludes trailing empty slice after final \n)
-      validateCompleteLines(complete.slice(0, -1), lineState)
+      validator.validateCompleteLines(complete.slice(0, -1), lineState)
       const err = stream_feed(handle, complete)
       if (err !== '') throw new Error(err)
       if (tailPart.length > 0) {
@@ -249,7 +149,7 @@ async function runStream(file, provenance, strict) {
     if (pendingParts.length > 0) {
       const rem = pendingParts.join('')
       pendingParts.length = 0
-      validateCompleteLines(rem, lineState)
+      validator.validateCompleteLines(rem, lineState)
       const err = stream_feed(handle, rem)
       if (err !== '') throw new Error(err)
     }
@@ -291,7 +191,9 @@ async function run(args) {
   const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
   const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
   const rows = readRows(input, otlp)
-  for (const row of rows) validateRow(row)
+  if (otlp) {
+    for (const row of rows) validator.validateRow(row)
+  }
   const runAudit = jsonl => {
     const out = provenance ? audit_provenance(jsonl, strict) : audit(jsonl)
     requireValid(out !== '')
@@ -314,6 +216,7 @@ try {
   bridge = await import(resolveBridgeUrl())
   ;({audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish} = bridge)
   stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
+  validator = createTrajectlintValidator(redact)
   const result = await run(process.argv.slice(2))
   console.log(JSON.stringify(result))
   process.exitCode = result.verdict === 'GO' ? 0 : 1
