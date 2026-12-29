@@ -84,7 +84,7 @@ test('truncated PEM blocks write; multiline JSON secret redacts cleanly with BOM
   assert.equal(pemRes.written,false)
   assert.equal(existsSync(pemDest),false)
 
-  // 2. Multiline nested JSON secret + leading UTF-8 BOM redacts cleanly with zero residual on disk
+  // 2. Multiline nested JSON secret + leading UTF-8 BOM redacts cleanly with BOM support
   const mlDest = join(dir,'ml_clean.jsonl')
   const mlRow = JSON.parse(sample)
   mlRow.turns[1].tool_calls[1].error_snippet = '{\r\n\t"nested": {\n\t\t"api_key"\r\n:\n\t"fake_sentinel_ml_999"\n\t}\n}'
@@ -92,4 +92,51 @@ test('truncated PEM blocks write; multiline JSON secret redacts cleanly with BOM
   assert.equal(mlRes.written,true)
   const written = readFileSync(mlDest,'utf8')
   assert.doesNotMatch(written,/fake_sentinel_ml_999/)
+})
+
+test('recursive JSON values, unclosed containers, log URLs, and Bearer log context', t => {
+  const dir = mkdtempSync(join(tmpdir(),'trajectlint-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+
+  // 1. Unclosed JSON array and object must HOLD and never write
+  for (const [tag, snippet] of [
+    ['open-arr', '{"api_key":["fake_sentinel_arr"'],
+    ['open-obj', '{"api_key":{"first":"fake_sentinel_obj"'],
+  ]) {
+    const dest = join(dir, tag + '.jsonl')
+    const row = JSON.parse(sample)
+    row.turns[1].tool_calls[1].error_snippet = snippet
+    const res = run(1, ['-','--redact',dest], JSON.stringify(row))
+    assert.equal(res.verdict, 'HOLD')
+    assert.equal(res.written, false)
+    assert.equal(existsSync(dest), false)
+  }
+
+  // 2. Numeric, mixed-array, and nested JSON preserve valid JSON structure and distinct keys
+  for (const [tag, snippet, check] of [
+    ['numeric', '{"api_key":78652914}', obj => assert.equal(obj.api_key, '[REDACTED_SECRET]')],
+    ['mixed', '{"api_key":["fake_sentinel_mix",78652913]}', obj => assert.deepEqual(obj.api_key, ['[REDACTED_SECRET]','[REDACTED_SECRET]'])],
+    ['nested', '{"api_key":{"primary":"fake_sentinel_1","backup":"fake_sentinel_2"}}', obj => assert.deepEqual(obj.api_key, {primary:'[REDACTED_SECRET]',backup:'[REDACTED_SECRET]'})],
+  ]) {
+    const dest = join(dir, tag + '.jsonl')
+    const row = JSON.parse(sample)
+    row.turns[1].tool_calls[1].error_snippet = snippet
+    const res = run(0, ['-','--redact',dest], JSON.stringify(row))
+    assert.equal(res.before.verdict, 'HOLD')
+    assert.equal(res.written, true)
+    const rawOut = readFileSync(dest, 'utf8')
+    assert.doesNotMatch(rawOut, /78652913|78652914|fake_sentinel/)
+    const parsedSnippet = JSON.parse(JSON.parse(rawOut).turns[1].tool_calls[1].error_snippet)
+    check(parsedSnippet)
+  }
+
+  // 3. Prefixed log URL IPv4 and Bearer token followed by English word are redacted
+  const logDest = join(dir, 'log_ctx.jsonl')
+  const logRow = JSON.parse(sample)
+  logRow.turns[1].tool_calls[1].error_snippet = 'request=https://example.invalid/lookup/192.0.2.83 Bearer fake_sentinel_tok expired'
+  const logRes = run(0, ['-','--redact',logDest], JSON.stringify(logRow))
+  assert.equal(logRes.before.verdict, 'HOLD')
+  assert.equal(logRes.written, true)
+  const logOut = JSON.parse(readFileSync(logDest, 'utf8')).turns[1].tool_calls[1].error_snippet
+  assert.equal(logOut, 'request=https://example.invalid/lookup/[REDACTED_IP] [REDACTED_SECRET] expired')
 })

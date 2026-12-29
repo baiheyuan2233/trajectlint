@@ -585,3 +585,76 @@ test "P1: UTF-8 BOM is stripped consistently and same-target retry allows overal
     Err(e) => fail(e)
   }
 }
+
+///|
+test "P0: recursive JSON secret redaction covers numbers, mixed arrays, nested objects, and unclosed containers" {
+  // 1. Numeric value under sensitive JSON key -> valid JSON string placeholder, idempotent
+  let num_in = "{\"api_key\":78652914}"
+  assert_true(@trajectlint.find_secret_leaks(num_in).length() > 0)
+  assert_false(@trajectlint.has_uncertain_redaction(num_in))
+  let num_out = @trajectlint.redact_sensitive(num_in)
+  assert_eq(num_out, "{\"api_key\":\"[REDACTED_SECRET]\"}")
+  assert_eq(@trajectlint.find_secret_leaks(num_out).length(), 0)
+  assert_eq(@trajectlint.redact_sensitive(num_out), num_out)
+
+  // 2. Mixed string + numeric array under sensitive JSON key
+  let mix_in = "{\"api_key\":[\"DemoMarker106\",78652913]}"
+  assert_eq(@trajectlint.find_secret_leaks(mix_in).length(), 2)
+  assert_false(@trajectlint.has_uncertain_redaction(mix_in))
+  let mix_out = @trajectlint.redact_sensitive(mix_in)
+  assert_eq(
+    mix_out, "{\"api_key\":[\"[REDACTED_SECRET]\",\"[REDACTED_SECRET]\"]}",
+  )
+  assert_eq(@trajectlint.find_secret_leaks(mix_out).length(), 0)
+  assert_eq(@trajectlint.redact_sensitive(mix_out), mix_out)
+
+  // 3. Nested JSON object preserves distinct field names and never produces duplicate keys
+  let nested_in = "{\"api_key\":{\"primary\":\"DemoMarker107\",\"backup\":\"DemoMarker108\"}}"
+  assert_eq(@trajectlint.find_secret_leaks(nested_in).length(), 2)
+  assert_false(@trajectlint.has_uncertain_redaction(nested_in))
+  let nested_out = @trajectlint.redact_sensitive(nested_in)
+  assert_eq(
+    nested_out, "{\"api_key\":{\"primary\":\"[REDACTED_SECRET]\",\"backup\":\"[REDACTED_SECRET]\"}}",
+  )
+  assert_eq(@trajectlint.find_secret_leaks(nested_out).length(), 0)
+  assert_eq(@trajectlint.redact_sensitive(nested_out), nested_out)
+
+  // 4. Unclosed array, object, and string under sensitive JSON key all mark uncertain=true
+  assert_true(
+    @trajectlint.has_uncertain_redaction("{\"api_key\":[\"DemoMarker101\""),
+  )
+  assert_true(
+    @trajectlint.has_uncertain_redaction(
+      "{\"api_key\":{\"first\":\"DemoMarker102\"",
+    ),
+  )
+  assert_true(
+    @trajectlint.has_uncertain_redaction("{\"api_key\":\"DemoMarker103"),
+  )
+}
+
+///|
+test "P0: prefixed log URLs with IPv4 and Bearer credentials followed by prose are caught" {
+  // Prefixed log URL IPv4 is caught while non-URL Product/version is preserved
+  let log_url = "request=https://example.invalid/lookup/192.0.2.83"
+  assert_eq(@trajectlint.find_ipv4_leaks(log_url).length(), 1)
+  assert_eq(
+    @trajectlint.redact_sensitive(log_url),
+    "request=https://example.invalid/lookup/[REDACTED_IP]",
+  )
+  assert_eq(@trajectlint.find_ipv4_leaks("Client/1.2.3.4").length(), 0)
+
+  // Bearer credential followed by English log word is caught; RFC 6750 prose remains exempt
+  let bearer_log = "Bearer toycredential expired"
+  assert_eq(@trajectlint.find_secret_leaks(bearer_log).length(), 1)
+  assert_eq(
+    @trajectlint.redact_sensitive(bearer_log),
+    "[REDACTED_SECRET] expired",
+  )
+  assert_eq(
+    @trajectlint.find_secret_leaks(
+      "The Bearer authentication scheme is documented.",
+    ).length(),
+    0,
+  )
+}

@@ -57,8 +57,8 @@ fn scan_field_pii(
       message: "Local filesystem path detected",
     })
   }
-  let secrets = find_secret_leaks(text)
-  for i = 0; i < secrets.length(); i = i + 1 {
+  let secret_res = scan_secrets_unified(text.to_array())
+  for i = 0; i < secret_res.spans.length(); i = i + 1 {
     findings.push({
       rule_id: "R06-SECRET",
       severity: P0Critical,
@@ -67,13 +67,13 @@ fn scan_field_pii(
       message: "Credential or secret token detected",
     })
   }
-  if has_uncertain_redaction(text) {
+  if secret_res.uncertain {
     findings.push({
       rule_id: "R06-UNCERTAIN-BOUNDARY",
       severity: P0Critical,
       trajectory_id: traj_id,
       location: field_loc,
-      message: "Sensitive construct has uncertain boundary (truncated PEM or unterminated JSON secret); conservative HOLD",
+      message: "Sensitive construct has uncertain boundary (truncated PEM or unclosed/malformed JSON secret); conservative HOLD",
     })
   }
 }

@@ -57,7 +57,7 @@ node evaluate.mjs
 | `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and per-trajectory body equality |
 | `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | Rejects out-of-range HTTP status codes or `status: "success"` paired with 4xx/5xx HTTP status |
 | `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment (allows `success` only when every failed call is recovered by a later valid `success` call to the exact same URL with `started_at >= failed.finished_at` and `unresolved_items` is empty) |
-| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items` (any Windows drive `[A-Za-z]:\Users\`, POSIX `/Users/`/`/home/`/`/root/` preserving trailing sentence punctuation, single- & multi-line nested JSON string/array/object secrets, Header/Query/Bearer/PEM secrets, URL-path IPv4s never exempted by version heuristics, `0.0.0.0` allowed while bare `0.x.y.z` flagged, non-URL `Product/x.y.z.w` & `RFC <num> x.y.z.w` preservation, conservative `HOLD` on truncated PEM or unterminated JSON secret) without echoing raw identifiers |
+| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items`: unified secret pass sharing scanning, redaction, and uncertainty gating; recursive RFC 8259 JSON value parser under sensitive keys (strings, numbers replaced as valid JSON strings, mixed arrays, nested objects preserving distinct field names, conservative `HOLD` on unclosed strings/arrays/objects or malformed values); any Windows drive `[A-Za-z]:\Users\`, POSIX `/Users/`/`/home/`/`/root/` preserving trailing punctuation; Header/Query/PEM/Bearer secrets (fail-closed on arbitrary lowercase words followed by prose such as `Bearer <token> expired`, only exempting RFC 6750 protocol grammar nouns in sentence context); URL-path IPv4s caught even inside prefixed log tokens (`request=https://.../192.0.2.83`), `0.0.0.0` allowed while bare `0.x.y.z` flagged, non-URL `Product/x.y.z.w` & `RFC <num> x.y.z.w` preserved — without echoing raw identifiers |
 | `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
 | `R07-LOW-DIVERSITY` | **P1** | Configurable minimum unique source domain diversity check (`AuditConfig.min_unique_domains`) |
 
@@ -110,15 +110,20 @@ let safe = @trajectlint.redact_sensitive(raw_log)
 - `stats.mbt` — Dataset telemetry & latency aggregator (`DatasetStats`, `compute_stats`)
 - `reporter.mbt` — Non-echoing Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
 - `cmd/main/main.mbt` — Executable 4-scenario verification demo
-- `trajectlint_test.mbt` & `privacy_test.mbt` — 45-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`)
-- `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 6 end-to-end integration tests (including UTF-8 BOM stripping and conservative uncertain-boundary gating)
+- `trajectlint_test.mbt` & `privacy_test.mbt` — 47-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`, debug + release)
+- `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 7 end-to-end integration tests (including UTF-8 BOM stripping, recursive JSON redaction, and conservative uncertain-boundary gating)
 - `evaluate.mjs` — Development (17 pos / 17 neg) and holdout (16 pos / 16 neg) redaction benchmark script
-- `review/` — Integrated external regression suites (`boundary-23.mjs`, `check-0c2d594.mjs`, `extra-47496d3.mjs`, `new-13.mjs`)
+- `review/` — Integrated external regression suites (`boundary-23.mjs`, `check-0c2d594.mjs`, `extra-47496d3.mjs`, `new-13.mjs`, `followup-13.mjs`)
 
-### Product Policy on Ambiguous Technical Text (Conservative Safety)
-- **Space-separated `<Word> <a.b.c.d>` (e.g., `OpenSSL 3.0.2.1`)**: Without an explicit version/section marker (`v`, `version`, `release`, `build`, `Section`, `RFC <num>`, or non-URL `Product/a.b.c.d`), space-separated four-octet numbers are lexically indistinguishable from `host 10.33.0.42` or `from 192.0.2.122`. Rather than maintaining a brittle software-name allowlist, `trajectlint` conservatively flags bare `<Word> <a.b.c.d>`.
-- **Dotted package attributes (`sk-learn.<attr>`)**: Standalone `sk-learn` and path-delimited `sk-learn/docs/intro` are preserved, whereas dotted suffixes like `sk-learn.foo` / `sk-learn.models` are conservatively flagged as potential prefixed credentials (aligned with `privacy_test.mbt`).
-- **Passing tests is not a formal anonymization proof**: Automated checks cover known structural and lexical classes only; IPv6, encoded/split secrets, and unquoted multi-word paths without separators or extensions remain outside current guarantees and require human review before public release.
+### Product Policy & Known Remaining Limitations
+- **Space-separated `<Word> <a.b.c.d>` (e.g., `OpenSSL 3.0.2.1`)**: Without an explicit version/section marker (`v`, `version`, `release`, `build`, `Section`, `RFC <num>`, or non-URL `Product/a.b.c.d`), space-separated four-octet numbers are lexically indistinguishable from `host 10.33.0.42` or `from 192.0.2.122`. Rather than maintaining a brittle software-name allowlist, `trajectlint` conservatively flags bare `<Word> <a.b.c.d>` (`R02` in `review/boundary-23.mjs`).
+- **Dotted package attributes (`sk-learn.<attr>`)**: Standalone `sk-learn` and path-delimited `sk-learn/docs/intro` are preserved, whereas dotted suffixes like `sk-learn.foo` / `sk-learn.models` are conservatively flagged as potential prefixed credentials (`R03` in `review/boundary-23.mjs`, aligned with `privacy_test.mbt`).
+- **Known remaining blind spots**:
+  - Double-escaped JSON-inside-JSON strings, base64/hex/URL-encoded secrets, or secrets split across multiple fields/turns.
+  - Non-JSON structured formats (YAML, TOML, XML, INI multi-line values) and sensitive values under custom/non-canonical key names not in the sensitive-key list.
+  - Bare IPv6 addresses, unquoted multi-word local paths without path separators/extensions, and free-form high-entropy credentials without a known prefix or key/Bearer context.
+  - Unclosed JSON outer envelopes whose sensitive key value itself already closed cleanly (e.g. `{"api_key":"ok","other":"unclosed`) do not trigger `R06-UNCERTAIN-BOUNDARY` unless a sensitive key's own value is unclosed/malformed.
+  - **Passing tests is not a formal anonymization proof**: Automated suites cover known structural and lexical classes only and cannot guarantee zero leakage on arbitrary unseen inputs; human review remains required before publishing datasets.
 
 ## License
 

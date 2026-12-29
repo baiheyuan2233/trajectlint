@@ -159,23 +159,9 @@ fn is_json_ws(c : Char) -> Bool {
 }
 
 ///|
-/// Check if a token is purely lowercase ASCII letters (e.g. English prose words
-/// like "token", "authentication", "scheme") with no digits, uppercase, or symbols.
-fn is_pure_lower_word(s : String) -> Bool {
-  let chars = s.to_array()
-  if chars.length() == 0 {
-    return false
-  }
-  for i = 0; i < chars.length(); i = i + 1 {
-    if !(chars[i] >= 'a' && chars[i] <= 'z') {
-      return false
-    }
-  }
-  true
-}
-
-///|
-/// Check if the token containing `pos` is inside a URL (starts with http://, https://, etc.).
+/// Check if the token containing `pos` is inside a URL (contains an RFC 3986
+/// `<scheme>://` before `pos` within the same non-whitespace/non-quote token,
+/// including prefixed log strings like `request=https://example.invalid/lookup/192.0.2.83`).
 fn is_inside_url(chars : Array[Char], pos : Int32) -> Bool {
   let mut s = pos
   while s > 0 &&
@@ -184,15 +170,30 @@ fn is_inside_url(chars : Array[Char], pos : Int32) -> Bool {
         chars[s - 1] != '\'' &&
         chars[s - 1] != '(' &&
         chars[s - 1] != '[' &&
+        chars[s - 1] != '{' &&
         chars[s - 1] != '<' {
     s = s - 1
   }
-  let tok = to_ascii_lower(chars_slice(chars, s, pos))
-  tok.has_prefix("http://") ||
-  tok.has_prefix("https://") ||
-  tok.has_prefix("ftp://") ||
-  tok.has_prefix("ws://") ||
-  tok.has_prefix("wss://")
+  let mut k = s
+  while k + 2 < pos {
+    if chars[k] == ':' && chars[k + 1] == '/' && chars[k + 2] == '/' {
+      let mut m = k
+      while m > s &&
+            (
+              is_ascii_alnum(chars[m - 1]) ||
+              chars[m - 1] == '+' ||
+              chars[m - 1] == '-' ||
+              chars[m - 1] == '.'
+            ) {
+        m = m - 1
+      }
+      if m < k && is_ascii_alpha(chars[m]) {
+        return true
+      }
+    }
+    k = k + 1
+  }
+  false
 }
 
 ///|
@@ -509,16 +510,287 @@ fn is_sensitive_key_name(raw_key : String) -> Bool {
 }
 
 ///|
-/// Internal structured secret finder returning `(replace_start, replace_end, key, val)`.
-/// For JSON/Query/Header, replaces either the value (JSON/Query) or whole assignment.
-fn find_structured_secret_spans(
+priv struct StructuredSpan {
+  start : Int32
+  end : Int32
+  key : String
+  value : String
+  replacement : String
+}
+
+///|
+priv struct StructuredScanResult {
+  spans : Array[StructuredSpan]
+  uncertain : Bool
+}
+
+///|
+priv struct SecretSpan {
+  start : Int32
+  end : Int32
+  label : String
+  replacement : String
+}
+
+///|
+priv struct SecretScanResult {
+  spans : Array[SecretSpan]
+  uncertain : Bool
+}
+
+///|
+fn match_json_literal(
   chars : Array[Char],
-) -> Array[(Int32, Int32, String, String)] {
+  pos : Int32,
+  lit : Array[Char],
+) -> Bool {
   let n = chars.length()
-  let found : Array[(Int32, Int32, String, String)] = []
+  if pos + lit.length() > n {
+    return false
+  }
+  for i = 0; i < lit.length(); i = i + 1 {
+    if chars[pos + i] != lit[i] {
+      return false
+    }
+  }
+  let end = pos + lit.length()
+  end == n || (!is_ascii_alnum(chars[end]) && chars[end] != '_')
+}
+
+///|
+/// Recursively parse an RFC 8259 JSON value under a sensitive key.
+/// - Strings: redact inner content unless already a safe placeholder.
+/// - Numbers: redact the entire numeric token to `"[REDACTED_SECRET]"` so output stays valid JSON.
+/// - `true` / `false` / `null`: advance without redacting.
+/// - Arrays: recursively scan every element.
+/// - Objects: preserve every field key name verbatim and recursively scan only field values.
+/// Returns `(next_pos, ok)`. When `ok == false` (unclosed string/array/object, malformed syntax,
+/// or excessive nesting depth), callers mark `uncertain = true` and conservatively HOLD.
+fn scan_json_value(
+  chars : Array[Char],
+  start_pos : Int32,
+  key : String,
+  spans : Array[StructuredSpan],
+  depth : Int32,
+) -> (Int32, Bool) {
+  let n = chars.length()
+  if depth > 32 {
+    return (n, false)
+  }
+  let mut p = start_pos
+  while p < n && is_json_ws(chars[p]) {
+    p = p + 1
+  }
+  if p >= n {
+    return (n, false)
+  }
+  let c = chars[p]
+  // 1. JSON String
+  if c == '"' {
+    let v_start = p + 1
+    let mut v_end = v_start
+    while v_end < n && chars[v_end] != '"' {
+      if chars[v_end] == '\\' {
+        if v_end + 1 < n {
+          v_end = v_end + 2
+        } else {
+          return (n, false)
+        }
+      } else {
+        v_end = v_end + 1
+      }
+    }
+    if v_end >= n {
+      return (n, false)
+    }
+    let val = chars_slice(chars, v_start, v_end)
+    if !is_placeholder_secret(val) {
+      spans.push({
+        start: v_start,
+        end: v_end,
+        key,
+        value: val,
+        replacement: "[REDACTED_SECRET]",
+      })
+    }
+    return (v_end + 1, true)
+  }
+  // 2. JSON Array
+  if c == '[' {
+    let mut q = p + 1
+    while q < n && is_json_ws(chars[q]) {
+      q = q + 1
+    }
+    if q >= n {
+      return (n, false)
+    }
+    if chars[q] == ']' {
+      return (q + 1, true)
+    }
+    while true {
+      let (next_q, elem_ok) = scan_json_value(chars, q, key, spans, depth + 1)
+      if !elem_ok {
+        return (n, false)
+      }
+      q = next_q
+      while q < n && is_json_ws(chars[q]) {
+        q = q + 1
+      }
+      if q >= n {
+        return (n, false)
+      }
+      if chars[q] == ']' {
+        return (q + 1, true)
+      }
+      if chars[q] == ',' {
+        q = q + 1
+        continue
+      }
+      return (n, false)
+    }
+    return (n, false)
+  }
+  // 3. JSON Object (preserve distinct field keys, recurse only on field values)
+  if c == '{' {
+    let mut q = p + 1
+    while q < n && is_json_ws(chars[q]) {
+      q = q + 1
+    }
+    if q >= n {
+      return (n, false)
+    }
+    if chars[q] == '}' {
+      return (q + 1, true)
+    }
+    while true {
+      while q < n && is_json_ws(chars[q]) {
+        q = q + 1
+      }
+      if q >= n || chars[q] != '"' {
+        return (n, false)
+      }
+      let mut fk_end = q + 1
+      while fk_end < n && chars[fk_end] != '"' {
+        if chars[fk_end] == '\\' {
+          if fk_end + 1 < n {
+            fk_end = fk_end + 2
+          } else {
+            return (n, false)
+          }
+        } else {
+          fk_end = fk_end + 1
+        }
+      }
+      if fk_end >= n {
+        return (n, false)
+      }
+      q = fk_end + 1
+      while q < n && is_json_ws(chars[q]) {
+        q = q + 1
+      }
+      if q >= n || chars[q] != ':' {
+        return (n, false)
+      }
+      q = q + 1
+      let (next_q, val_ok) = scan_json_value(chars, q, key, spans, depth + 1)
+      if !val_ok {
+        return (n, false)
+      }
+      q = next_q
+      while q < n && is_json_ws(chars[q]) {
+        q = q + 1
+      }
+      if q >= n {
+        return (n, false)
+      }
+      if chars[q] == '}' {
+        return (q + 1, true)
+      }
+      if chars[q] == ',' {
+        q = q + 1
+        continue
+      }
+      return (n, false)
+    }
+    return (n, false)
+  }
+  // 4. JSON Number (-?\d+(\.\d+)?([eE][+-]?\d+)?)
+  if c == '-' || is_ascii_digit(c) {
+    let num_start = p
+    let mut q = p
+    if chars[q] == '-' {
+      q = q + 1
+      if q >= n || !is_ascii_digit(chars[q]) {
+        return (n, false)
+      }
+    }
+    if chars[q] == '0' {
+      q = q + 1
+      if q < n && is_ascii_digit(chars[q]) {
+        return (n, false)
+      }
+    } else {
+      while q < n && is_ascii_digit(chars[q]) {
+        q = q + 1
+      }
+    }
+    if q < n && chars[q] == '.' {
+      q = q + 1
+      if q >= n || !is_ascii_digit(chars[q]) {
+        return (n, false)
+      }
+      while q < n && is_ascii_digit(chars[q]) {
+        q = q + 1
+      }
+    }
+    if q < n && (chars[q] == 'e' || chars[q] == 'E') {
+      q = q + 1
+      if q < n && (chars[q] == '+' || chars[q] == '-') {
+        q = q + 1
+      }
+      if q >= n || !is_ascii_digit(chars[q]) {
+        return (n, false)
+      }
+      while q < n && is_ascii_digit(chars[q]) {
+        q = q + 1
+      }
+    }
+    if q < n && (is_ascii_alnum(chars[q]) || chars[q] == '_' || chars[q] == '.') {
+      return (n, false)
+    }
+    let val = chars_slice(chars, num_start, q)
+    spans.push({
+      start: num_start,
+      end: q,
+      key,
+      value: val,
+      replacement: "\"[REDACTED_SECRET]\"",
+    })
+    return (q, true)
+  }
+  // 5. JSON boolean / null literals (non-secret placeholders)
+  if match_json_literal(chars, p, "true".to_array()) {
+    return (p + 4, true)
+  }
+  if match_json_literal(chars, p, "false".to_array()) {
+    return (p + 5, true)
+  }
+  if match_json_literal(chars, p, "null".to_array()) {
+    return (p + 4, true)
+  }
+  (n, false)
+}
+
+///|
+/// Unified structured secret scanner for JSON (recursive values), HTTP headers, and query params.
+/// Shares a single parse pass for span detection, redaction, and uncertain-boundary signaling.
+fn scan_structured_secrets(chars : Array[Char]) -> StructuredScanResult {
+  let n = chars.length()
+  let found : Array[StructuredSpan] = []
+  let mut uncertain = false
   let mut i = 0
   while i < n {
-    // Pattern A: JSON quoted key "key" <ws> : <ws> "value" (supports LF, CRLF, tabs, nested objects, escapes)
+    // Pattern A: JSON quoted key "key" <ws> : <ws> <json_value>
     if chars[i] == '"' {
       let k_start = i + 1
       let mut k_end = k_start
@@ -540,98 +812,29 @@ fn find_structured_secret_spans(
             while p < n && is_json_ws(chars[p]) {
               p = p + 1
             }
-            if p < n && chars[p] == '"' {
-              let v_start = p + 1
-              let mut v_end = v_start
-              while v_end < n && chars[v_end] != '"' {
-                if chars[v_end] == '\\' && v_end + 1 < n {
-                  v_end = v_end + 2
-                } else {
-                  v_end = v_end + 1
-                }
+            let val_spans : Array[StructuredSpan] = []
+            let (next_pos, ok) = scan_json_value(chars, p, key, val_spans, 0)
+            if ok {
+              for vi = 0; vi < val_spans.length(); vi = vi + 1 {
+                found.push(val_spans[vi])
               }
-              if v_end < n && chars[v_end] == '"' {
-                let val = chars_slice(chars, v_start, v_end)
-                if !is_placeholder_secret(val) {
-                  found.push((v_start, v_end, key, val))
-                }
-                i = v_end + 1
-                continue
-              } else {
-                // Unterminated sensitive JSON string: conservatively cover through end of text
-                found.push((v_start, n, key, chars_slice(chars, v_start, n)))
-                i = n
-                continue
+              i = next_pos
+              continue
+            } else {
+              // Unclosed string/array/object or malformed JSON value under sensitive key:
+              // mark uncertain so audit/CLI enforces conservative HOLD and refuses to write.
+              uncertain = true
+              if p < n {
+                found.push({
+                  start: p,
+                  end: n,
+                  key,
+                  value: chars_slice(chars, p, n),
+                  replacement: "[REDACTED_SECRET]",
+                })
               }
-            } else if p < n && (chars[p] == '[' || chars[p] == '{') {
-              // Sensitive JSON key holding an array or nested object (e.g. {"api_key":["ToyMarker343"]})
-              let c_start = p
-              let mut depth = 0
-              let mut q = p
-              let mut in_str = false
-              while q < n {
-                let ch = chars[q]
-                if in_str {
-                  if ch == '\\' && q + 1 < n {
-                    q = q + 2
-                    continue
-                  } else if ch == '"' {
-                    in_str = false
-                  }
-                } else if ch == '"' {
-                  in_str = true
-                } else if ch == '[' || ch == '{' {
-                  depth = depth + 1
-                } else if ch == ']' || ch == '}' {
-                  depth = depth - 1
-                  if depth == 0 {
-                    q = q + 1
-                    break
-                  }
-                }
-                q = q + 1
-              }
-              if depth == 0 {
-                let mut inner_hits = 0
-                let mut r = c_start + 1
-                while r < q - 1 {
-                  if chars[r] == '"' {
-                    let s_start = r + 1
-                    let mut s_end = s_start
-                    while s_end < q - 1 && chars[s_end] != '"' {
-                      if chars[s_end] == '\\' && s_end + 1 < q - 1 {
-                        s_end = s_end + 2
-                      } else {
-                        s_end = s_end + 1
-                      }
-                    }
-                    if s_end < q - 1 && chars[s_end] == '"' {
-                      let elem = chars_slice(chars, s_start, s_end)
-                      if !is_placeholder_secret(elem) {
-                        found.push((s_start, s_end, key, elem))
-                        inner_hits = inner_hits + 1
-                      }
-                      r = s_end + 1
-                      continue
-                    }
-                  }
-                  r = r + 1
-                }
-                if inner_hits == 0 {
-                  let raw_container = chars_slice(chars, c_start, q)
-                  if raw_container != "[]" &&
-                    raw_container != "{}" &&
-                    !raw_container.contains("[REDACTED_SECRET]") {
-                    found.push((c_start, q, key, raw_container))
-                  }
-                }
-                i = q
-                continue
-              } else {
-                found.push((c_start, n, key, chars_slice(chars, c_start, n)))
-                i = n
-                continue
-              }
+              i = n
+              continue
             }
           }
         }
@@ -708,13 +911,17 @@ fn find_structured_secret_spans(
           }
           let val = chars_slice(chars, v_start, p).trim().to_owned()
           if val.length() >= 4 && !is_placeholder_secret(val) {
-            // For standalone "api_key=sk-learn" / "X-API-Key: sk-learn", replace entire match
-            // when it's not part of a URL query; for URL query (?api_key=VAL&x=2), replace VAL
             let is_url_query = k_start > 0 &&
               (chars[k_start - 1] == '?' || chars[k_start - 1] == '&')
             let rep_s = if is_url_query { v_start } else { k_start }
             let rep_e = if quoted && p < n { p + 1 } else { p }
-            found.push((rep_s, rep_e, key, val))
+            found.push({
+              start: rep_s,
+              end: rep_e,
+              key,
+              value: val,
+              replacement: "[REDACTED_SECRET]",
+            })
           }
           i = if p > i { p } else { i + 1 }
           continue
@@ -723,16 +930,16 @@ fn find_structured_secret_spans(
     }
     i = i + 1
   }
-  found
+  { spans: found, uncertain, }
 }
 
 ///|
 /// Extract structured secret `(key, value)` pairs from JSON, HTTP headers, and query params.
 pub fn find_structured_secrets(text : String) -> Array[(String, String)] {
-  let spans = find_structured_secret_spans(text.to_array())
+  let res = scan_structured_secrets(text.to_array())
   let out : Array[(String, String)] = []
-  for i = 0; i < spans.length(); i = i + 1 {
-    out.push((spans[i].2, spans[i].3))
+  for i = 0; i < res.spans.length(); i = i + 1 {
+    out.push((res.spans[i].key, res.spans[i].value))
   }
   out
 }
@@ -751,11 +958,48 @@ fn is_secret_token_char(chars : Array[Char], pos : Int32) -> Bool {
 }
 
 ///|
-/// Internal span finder for all secret leaks (PEM blocks, Bearer tokens, prefixed keys,
-/// and structured JSON/Header/Query secrets). Returns `(start, end, label)`.
-fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
+/// Return true only when "Bearer <word>" is clearly RFC 6750 protocol prose
+/// (e.g. "The Bearer authentication scheme is documented." or "Uses Bearer token headers."),
+/// never when it appears at the start of a log snippet, after ':'/'='/quotes, or with an
+/// arbitrary lowercase word (e.g. "Bearer toycredential expired").
+fn is_rfc_bearer_prose(
+  chars : Array[Char],
+  bearer_start : Int32,
+  sep_char : Char,
+  tok : String,
+  tok_end : Int32,
+) -> Bool {
+  if sep_char != ' ' {
+    return false
+  }
+  if bearer_start < 2 ||
+    chars[bearer_start - 1] != ' ' ||
+    !is_ascii_alpha(chars[bearer_start - 2]) {
+    return false
+  }
   let n = chars.length()
-  let spans : Array[(Int32, Int32, String)] = []
+  if !(tok_end + 1 < n &&
+    chars[tok_end] == ' ' &&
+    is_ascii_alpha(chars[tok_end + 1])) {
+    return false
+  }
+  let lower = to_ascii_lower(tok)
+  lower == "authentication" ||
+  lower == "authorization" ||
+  lower == "token" ||
+  lower == "tokens" ||
+  lower == "scheme" ||
+  lower == "header" ||
+  lower == "headers"
+}
+
+///|
+/// Single unified secret scanner shared across scanning, redaction, and uncertainty gating.
+/// Covers PEM private keys, structured JSON/Header/Query secrets, Bearer tokens, and prefixed keys.
+fn scan_secrets_unified(chars : Array[Char]) -> SecretScanResult {
+  let n = chars.length()
+  let spans : Array[SecretSpan] = []
+  let mut uncertain = false
 
   // 1. Full PEM private key blocks
   let pem_begin = "-----BEGIN ".to_array()
@@ -763,7 +1007,6 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
   let mut i = 0
   while i < n {
     if starts_with_ci_at(chars, i, pem_begin) {
-      // Find matching -----END ... PRIVATE KEY-----
       let mut p = i + pem_begin.length()
       let mut found_end = -1
       while p < n {
@@ -783,17 +1026,28 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         p = p + 1
       }
       if found_end > 0 {
-        spans.push((i, found_end, "PEM_PRIVATE_KEY"))
+        spans.push({
+          start: i,
+          end: found_end,
+          label: "PEM_PRIVATE_KEY",
+          replacement: "[REDACTED_SECRET]",
+        })
         i = found_end
         continue
       } else {
-        // Truncated PEM private key without END marker: conservatively redact to end of text
+        // Truncated PEM private key without END marker: mark uncertain & cover remainder
         let mut q = i
         while q < n && chars[q] != '\n' {
           q = q + 1
         }
         if contains_ci(chars_slice(chars, i, q), "PRIVATE KEY-----") {
-          spans.push((i, n, "PEM_PRIVATE_KEY_TRUNCATED"))
+          uncertain = true
+          spans.push({
+            start: i,
+            end: n,
+            label: "PEM_PRIVATE_KEY_TRUNCATED",
+            replacement: "[REDACTED_SECRET]",
+          })
           i = n
           continue
         }
@@ -802,11 +1056,19 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
     i = i + 1
   }
 
-  // 2. Structured JSON / Header / Query secrets
-  let struct_spans = find_structured_secret_spans(chars)
-  for si = 0; si < struct_spans.length(); si = si + 1 {
-    let (s, e, k, _) = struct_spans[si]
-    spans.push((s, e, "structured:" + k))
+  // 2. Structured JSON / Header / Query secrets (shared parse + uncertainty)
+  let struct_res = scan_structured_secrets(chars)
+  if struct_res.uncertain {
+    uncertain = true
+  }
+  for si = 0; si < struct_res.spans.length(); si = si + 1 {
+    let sp = struct_res.spans[si]
+    spans.push({
+      start: sp.start,
+      end: sp.end,
+      label: "structured:" + sp.key,
+      replacement: sp.replacement,
+    })
   }
 
   // 3. Standalone "Bearer <token>" (supports space or tab, outside already-captured spans)
@@ -820,6 +1082,7 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         chars[i + bearer_word.length()] == ' ' ||
         chars[i + bearer_word.length()] == '\t'
       ) {
+      let sep_char = chars[i + bearer_word.length()]
       let mut p = i + bearer_word.length()
       while p < n && (chars[p] == ' ' || chars[p] == '\t') {
         p = p + 1
@@ -829,25 +1092,22 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         p = p + 1
       }
       let tok = chars_slice(chars, t_start, p)
-      // Only treat as English prose when token is a short lowercase word (<= 14 chars)
-      // AND is followed by continuing English prose (e.g. "The Bearer authentication scheme...").
-      // Long opaque lowercase tokens or standalone "Bearer <word>" are always flagged as secrets.
-      let has_following_prose = p + 1 < n &&
-        chars[p] == ' ' &&
-        is_ascii_alpha(chars[p + 1])
-      let is_prose_desc = is_pure_lower_word(tok) &&
-        tok.length() <= 14 &&
-        has_following_prose
+      let is_prose_desc = is_rfc_bearer_prose(chars, i, sep_char, tok, p)
       if tok.length() >= 4 && !is_placeholder_secret(tok) && !is_prose_desc {
         let mut covered = false
         for si = 0; si < spans.length(); si = si + 1 {
-          if i >= spans[si].0 && p <= spans[si].1 {
+          if i >= spans[si].start && p <= spans[si].end {
             covered = true
             break
           }
         }
         if !covered {
-          spans.push((i, p, "Bearer"))
+          spans.push({
+            start: i,
+            end: p,
+            label: "Bearer",
+            replacement: "[REDACTED_SECRET]",
+          })
         }
       }
       i = p
@@ -891,15 +1151,18 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         if !is_benign_pkg && end - i >= pref.length() + 4 {
           let mut covered = false
           for si = 0; si < spans.length(); si = si + 1 {
-            if i >= spans[si].0 && end <= spans[si].1 {
+            if i >= spans[si].start && end <= spans[si].end {
               covered = true
               break
             }
           }
           if !covered {
-            spans.push(
-              (i, end, chars_slice(chars, i, i + pref.length()) + "***"),
-            )
+            spans.push({
+              start: i,
+              end,
+              label: chars_slice(chars, i, i + pref.length()) + "***",
+              replacement: "[REDACTED_SECRET]",
+            })
           }
         }
         i = end
@@ -911,16 +1174,16 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
       i = i + 1
     }
   }
-  spans
+  { spans, uncertain, }
 }
 
 ///|
 /// Scan text for prefix-based secrets, Bearer tokens, PEM private keys, and structured secrets.
 pub fn find_secret_leaks(text : String) -> Array[String] {
-  let spans = find_all_secret_spans(text.to_array())
+  let res = scan_secrets_unified(text.to_array())
   let out : Array[String] = []
-  for i = 0; i < spans.length(); i = i + 1 {
-    out.push(spans[i].2)
+  for i = 0; i < res.spans.length(); i = i + 1 {
+    out.push(res.spans[i].label)
   }
   out
 }
@@ -1055,9 +1318,10 @@ pub fn redact_sensitive(text : String) -> String {
   }
 
   // 2. All secrets (PEM, structured JSON/Header/Query, Bearer, prefixed keys)
-  let secret_spans = find_all_secret_spans(chars)
-  for i = 0; i < secret_spans.length(); i = i + 1 {
-    all_spans.push((secret_spans[i].0, secret_spans[i].1, "[REDACTED_SECRET]"))
+  let secret_res = scan_secrets_unified(chars)
+  for i = 0; i < secret_res.spans.length(); i = i + 1 {
+    let sp = secret_res.spans[i]
+    all_spans.push((sp.start, sp.end, sp.replacement))
   }
 
   // 3. Real IPv4 spans (preserves adjacent RFC Section numbers!)
@@ -1104,59 +1368,8 @@ pub fn extract_host(url : String) -> String {
 ///|
 /// Return true when text contains a sensitive construct whose end boundary cannot be
 /// determined reliably (e.g. truncated PEM private key without END marker, or an
-/// unterminated quoted secret value in JSON). Used to enforce conservative HOLD gating.
+/// unclosed/malformed JSON string, array, or object under a sensitive key).
+/// Shares the exact unified parse pass with scanning and redaction.
 pub fn has_uncertain_redaction(text : String) -> Bool {
-  let chars = text.to_array()
-  let spans = find_all_secret_spans(chars)
-  for i = 0; i < spans.length(); i = i + 1 {
-    if spans[i].2 == "PEM_PRIVATE_KEY_TRUNCATED" {
-      return true
-    }
-  }
-  let n = chars.length()
-  let mut i = 0
-  while i < n {
-    if chars[i] == '"' {
-      let k_start = i + 1
-      let mut k_end = k_start
-      while k_end < n &&
-            chars[k_end] != '"' &&
-            chars[k_end] != '\n' &&
-            k_end - k_start < 48 {
-        k_end = k_end + 1
-      }
-      if k_end < n && chars[k_end] == '"' {
-        let key = chars_slice(chars, k_start, k_end)
-        if is_sensitive_key_name(key) {
-          let mut p = k_end + 1
-          while p < n && is_json_ws(chars[p]) {
-            p = p + 1
-          }
-          if p < n && chars[p] == ':' {
-            p = p + 1
-            while p < n && is_json_ws(chars[p]) {
-              p = p + 1
-            }
-            if p < n && chars[p] == '"' {
-              let mut v_end = p + 1
-              while v_end < n && chars[v_end] != '"' {
-                if chars[v_end] == '\\' && v_end + 1 < n {
-                  v_end = v_end + 2
-                } else {
-                  v_end = v_end + 1
-                }
-              }
-              if v_end >= n {
-                return true
-              }
-              i = v_end + 1
-              continue
-            }
-          }
-        }
-      }
-    }
-    i = i + 1
-  }
-  false
+  scan_secrets_unified(text.to_array()).uncertain
 }
