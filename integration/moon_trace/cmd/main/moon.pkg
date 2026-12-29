@@ -1,0 +1,5 @@
+import {
+  "baiheyuan2233/trajectlint_moon_trace" @mt,
+}
+
+pkgtype(kind: "executable")

@@ -1,0 +1,114 @@
+// Generated file, DON'T EDIT IT
+package "baiheyuan2233/trajectlint_moon_trace"
+
+import {
+  "baiheyuan2233/trajectlint",
+}
+
+// Values
+pub fn audit_moon_trace_jsonl(String) -> Result[MoonTraceBatchReport, String]
+
+pub fn audit_sidecar_provenance(String) -> Result[@trajectlint.ProvenanceAuditReport, String]
+
+pub fn parse_moon_trace_line(String, Int32) -> Result[MoonTraceRecord, String]
+
+pub fn render_batch_report_json(MoonTraceBatchReport) -> String
+
+pub fn render_sidecar_json(@trajectlint.ProvenanceAuditReport) -> String
+
+// Errors
+
+// Types and methods
+pub(all) struct MoonTraceBatchReport {
+  traces : Int32
+  spans : Int32
+  unique_trace_ids : Int32
+  unique_local_span_ids : Int32
+  false_cross_trace_dups : Int32
+  root_spans : Int32
+  tool_spans : Int32
+  generic_spans : Int32
+  running_spans : Int32
+  skipped_spans : Int32
+  missing_end_spans : Int32
+  delta_0ms : Int32
+  delta_1ms : Int32
+  delta_other : Int32
+  dup_span_keys : Int32
+  structure_verdict : String
+  privacy_verdict : String
+  overall_verdict : String
+  publishable : Bool
+  answer_provenance_status : String
+  answer_provenance_not_applicable : Bool
+  privacy : MoonTracePrivacyStats
+  findings : Array[MoonTraceFinding]
+}
+
+#derive(Eq)
+pub(all) struct MoonTraceEvent {
+  timestamp_ms : Int64?
+  name : String
+  data_strings : Array[String]
+  has_non_string_data : Bool
+}
+
+#derive(Eq)
+pub(all) struct MoonTraceFinding {
+  rule_id : String
+  severity : String
+  trace_idx : Int32
+  location : String
+  message : String
+}
+
+pub(all) struct MoonTracePrivacyStats {
+  mut strings_scanned : Int32
+  mut ip_leaks : Int32
+  mut email_leaks : Int32
+  mut example_emails_observed : Int32
+  mut path_leaks : Int32
+  mut secret_leaks : Int32
+  mut uncertain_redactions : Int32
+  by_field_ip : Map[String, Int32]
+  by_field_email : Map[String, Int32]
+  by_field_example_email : Map[String, Int32]
+  by_field_path : Map[String, Int32]
+  by_field_secret : Map[String, Int32]
+  skipped_fields : Map[String, Int32]
+}
+
+#derive(Eq)
+pub(all) struct MoonTraceRecord {
+  trace_idx : Int32
+  id : String
+  root_span_id : String
+  start_time_ms : Int64?
+  end_time_ms : Int64?
+  spans : Array[MoonTraceSpan]
+  dup_span_keys : Int32
+}
+
+#derive(Eq)
+pub(all) struct MoonTraceSpan {
+  map_key : String
+  id : String
+  scoped_id : String
+  trace_id : String
+  parent_id : String
+  name : String
+  kind : String
+  start_time_ms : Int64?
+  end_time_ms : Int64?
+  duration_ms : Int64?
+  status : String
+  input_str : String
+  output_str : String
+  error_message : String
+  metadata : Array[(String, String)]
+  events : Array[MoonTraceEvent]
+}
+
+// Type aliases
+
+// Traits

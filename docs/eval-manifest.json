@@ -1,0 +1,49 @@
+{
+  "manifest_version": "1.0",
+  "project": "baiheyuan2233/trajectlint",
+  "version": "0.2.0",
+  "frozen_at": "2026-12-30",
+  "policy": {
+    "default_email_allowlist": ["example.com", "example.org", "example.net"],
+    "note": "Real organization domains (e.g. ietf.org, w3.org) are flagged and redacted by default unless explicitly opted in."
+  },
+  "groups": {
+    "A_real_lib_synthetic_input": {
+      "label": "Real library export format on synthetic input (NOT production logs)",
+      "fixture": "integration/moon_trace/fixtures/batch.jsonl",
+      "upstream_repo": "https://github.com/guo-dong-123/moon-trace",
+      "upstream_version": "0.1.3",
+      "upstream_license": "MIT",
+      "sha256": "e64dc4031a9198f650f635f36cba52f304d4fb3935c3b7298c964dcc518cb153",
+      "size_bytes": 30208,
+      "traces": 32,
+      "spans": 64
+    },
+    "B_deterministic_sentinel_injected": {
+      "label": "Deterministic synthetic sentinel-injected regressions & controls",
+      "sources": [
+        "evaluate.mjs (--dev & holdout)",
+        "review/boundary-23.mjs",
+        "review/check-0c2d594.mjs",
+        "review/extra-47496d3.mjs",
+        "review/new-13.mjs",
+        "review/followup-13.mjs",
+        "review/quarter14.mjs",
+        "review/spacing84.mjs",
+        "review/policy-email.mjs",
+        "scripts/run_moon_trace_eval.mjs (8 structural/privacy variants + 4 sidecar controls)"
+      ]
+    },
+    "C_public_licensed_real_traces": {
+      "label": "Publicly licensed real agent trajectory logs",
+      "status": "not_bundled",
+      "count": 0,
+      "reason": "Public candidates discovered via anonymous search (e.g. cx-cmu/agent_trajectories, Apache-2.0 on Hugging Face) require external download/schema inspection and PII-safety review before committing; zero raw external datasets are bundled in git. Use `node scripts/eval_pipeline.mjs --external-jsonl <path>` for offline evaluation."
+    },
+    "D_independent_maintainer_adoption": {
+      "label": "Verified independent third-party maintainer adoption",
+      "count": 0,
+      "status": "none_verified"
+    }
+  }
+}
