@@ -128,11 +128,67 @@ jobs:
           node scripts/verify_openhands_review.mjs
           node scripts/build_cli_bundle.mjs
           node scripts/verify_cli_bundle.mjs
+          node scripts/verify_publishable_api.mjs
           node scripts/verify_parity.mjs
+          node scripts/verify_acceptance_generator.mjs
+          node scripts/verify_scale_curve_gate.mjs
           node examples/consumer_ci/run_ci_check.mjs
           node scripts/verify_standalone_mbt_consumer.mjs
           node scripts/demo_60s_real_world.mjs
           node scripts/demo_controlled_comparison.mjs
+
+      - name: Verify empty-results manifest reports not_run (never fabricates pass)
+        run: |
+          node scripts/generate_acceptance_manifest.mjs --results-dir _build/acceptance/empty_raw --out _build/acceptance/acceptance-manifest.json
+          node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('_build/acceptance/acceptance-manifest.json','utf8'));if(m.summary.overall_ok!==false||m.summary.passed!==0)process.exit(1)"
+
+      - name: Upload empty-results generator proof artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-manifest-empty-proof-${{ matrix.os }}
+          path: _build/acceptance/acceptance-manifest.json
+
+  cli-bundle-node-matrix:
+    name: cli-bundle (${{ matrix.os }}, node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['20.19.5', '22.22.2', '24.22.2']
+    runs-on: ${{ matrix.os }}
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+
+      - name: Install pinned Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Verify exact Node version
+        run: node --version
+
+      - name: Build root release JS bridge
+        run: |
+          moon update
+          moon build --target js --release
+
+      - name: Build moon_trace release JS bridge
+        working-directory: integration/moon_trace
+        run: moon build --target js --release
+
+      - name: Build openhands release JS bridge
+        working-directory: integration/openhands
+        run: moon build --target js --release
+
+      - name: Build and verify standalone CLI bundle under Node ${{ matrix.node }}
+        run: |
+          node scripts/build_cli_bundle.mjs
+          node scripts/verify_cli_bundle.mjs
+          node scripts/verify_parity.mjs
 
   native-ubuntu:
     name: native (ubuntu-latest)
