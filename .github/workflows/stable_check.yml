@@ -97,8 +97,23 @@ jobs:
 
       - name: Moon Trace & frozen evaluation pipeline verification
         run: |
+          node scripts/verify_moon_trace_cases.mjs
           node scripts/run_moon_trace_eval.mjs
+          node scripts/verify_eval_pipeline.mjs
           node scripts/eval_pipeline.mjs
+
+      - name: OpenHands read-only adapter verification (synthetic fixture only)
+        working-directory: integration/openhands
+        run: |
+          moon check --deny-warn
+          moon test --target js
+          moon test --target wasm-gc
+          moon build --target js
+          moon run cmd/main --target js
+          moon run cmd/main --target wasm-gc
+
+      - name: Real-world aggregate 60s demo #2
+        run: node scripts/demo_60s_real_world.mjs
 
   native-ubuntu:
     name: native (ubuntu-latest)

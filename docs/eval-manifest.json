@@ -37,10 +37,23 @@
       ]
     },
     "C_public_licensed_real_traces": {
-      "label": "Publicly licensed real agent trajectory logs",
-      "status": "not_bundled",
-      "count": 0,
-      "reason": "Public candidates discovered via anonymous search (e.g. cx-cmu/agent_trajectories, Apache-2.0 on Hugging Face) require external download/schema inspection and PII-safety review before committing; zero raw external datasets are bundled in git. Use `node scripts/eval_pipeline.mjs --external-jsonl <path>` for offline evaluation."
+      "label": "Publicly licensed real agent trajectory logs (aggregate stats only; ZERO raw data committed)",
+      "status": "evaluated_anonymous_in_memory",
+      "dataset": "OpenHands/openhands-feedback",
+      "author": "All Hands AI / OpenHands",
+      "license": "MIT",
+      "data_card_url": "https://huggingface.co/datasets/OpenHands/openhands-feedback/blob/main/README.md",
+      "revision": "facf45600d625510b98222ec584a8c9ac59272a2",
+      "split": "train",
+      "row_window": "0..31",
+      "count": 32,
+      "events": 1902,
+      "canonical_sha256": "aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a",
+      "summary_file": "docs/openhands-group-c-summary.json",
+      "raw_data_committed": false,
+      "human_confirmed_leaks": 0,
+      "natural_rule_hits_6mib": 136,
+      "reason": "Evaluated in-memory via `python scripts/fetch_openhands_window.py` without committing raw third-party text. Natural rule hits are NOT human-confirmed leaks; public dataset evaluation is NOT independent maintainer adoption. Offline mixed/external files supported via `node scripts/eval_pipeline.mjs --external-jsonl <path>`."
     },
     "D_independent_maintainer_adoption": {
       "label": "Verified independent third-party maintainer adoption",

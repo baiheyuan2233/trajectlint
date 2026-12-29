@@ -1,0 +1,58 @@
+// Generated file, DON'T EDIT IT
+package "baiheyuan2233/trajectlint_openhands"
+
+// Values
+pub fn audit_openhands(String, Int32) -> Result[OpenHandsReport, String]
+
+pub fn render_openhands_json(OpenHandsReport) -> String
+
+// Errors
+
+// Types and methods
+pub(all) struct FieldStats {
+  mut nonempty_strings : Int32
+  mut scanned : Int32
+  mut changed : Int32
+  mut skipped_large : Int32
+  mut suspected_encoded : Int32
+  mut uncertain : Int32
+  mut utf8_bytes_scanned : Int32
+  mut utf8_bytes_skipped : Int32
+  mut non_idempotent : Int32
+}
+
+pub(all) struct OpenHandsReport {
+  rows : Int32
+  events : Int32
+  action_events : Int32
+  observation_events : Int32
+  with_timestamp : Int32
+  missing_timestamp : Int32
+  with_timezone : Int32
+  unknown_timezone : Int32
+  with_citations : Int32
+  with_delivery : Int32
+  nonempty_strings : Int32
+  scanned : Int32
+  changed : Int32
+  rows_changed : Int32
+  skipped_large : Int32
+  rows_skipped_large : Int32
+  suspected_encoded_not_decoded : Int32
+  uncertain_boundaries : Int32
+  utf8_bytes_scanned : Int32
+  utf8_bytes_skipped : Int32
+  non_idempotent : Int32
+  max_field_bytes : Int32
+  incomplete : Bool
+  privacy_verdict : String
+  publishable : Bool
+  answer_provenance : String
+  content_stats : FieldStats
+  message_stats : FieldStats
+  extras_stats : FieldStats
+}
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,9 @@
+import {
+  "baiheyuan2233/trajectlint_openhands" @oh,
+}
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: { "js": { "format": "esm" } },
+)
