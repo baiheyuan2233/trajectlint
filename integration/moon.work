@@ -1,4 +1,6 @@
 members = [
   "..",
   "./consumer",
+  "./demo_60s",
+  "./moon_trace",
 ]

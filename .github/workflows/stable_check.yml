@@ -65,8 +65,11 @@ jobs:
       - name: External regression & disk-residual verification
         run: node scripts/verify_external.mjs
 
-      - name: Mooncakes package archive check
-        run: moon package --list
+      - name: Standalone JS 60s demo
+        run: node scripts/demo_60s.mjs
+
+      - name: Mooncakes package archive & standalone unpack verification
+        run: node scripts/verify_package.mjs
 
       - name: Three-library consumer integration verification
         working-directory: integration/consumer
@@ -74,3 +77,47 @@ jobs:
           moon check --target js --deny-warn
           moon run . --target js
           moon run . --target wasm-gc
+
+      - name: Genuine three-library 60s demo verification
+        working-directory: integration/demo_60s
+        run: |
+          moon check --target js --deny-warn
+          moon run . --target js
+          moon run . --target wasm-gc
+
+      - name: Moon Trace offline adapter verification
+        working-directory: integration/moon_trace
+        run: |
+          moon check --deny-warn
+          moon test --target js
+          moon test --target wasm-gc
+          moon build --target js
+          moon run cmd/main --target js
+          moon run cmd/main --target wasm-gc
+
+      - name: Moon Trace & frozen evaluation pipeline verification
+        run: |
+          node scripts/run_moon_trace_eval.mjs
+          node scripts/eval_pipeline.mjs
+
+  native-ubuntu:
+    name: native (ubuntu-latest)
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+
+      - name: Tool versions
+        run: moon version --all
+
+      - name: moon update
+        run: moon update
+
+      - name: moon test (native debug)
+        run: moon test --target native
+
+      - name: moon test (native release)
+        run: moon test --target native --release

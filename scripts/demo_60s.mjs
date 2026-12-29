@@ -63,12 +63,12 @@ assert(strictFixed.status === 0 && strictFixed.report.verdict === 'GO' && strict
 assert(strictFixed.report.provenance.verified_citations === 3 && strictFixed.report.provenance.failed_citations === 0, 'expected verified=3 failed=0')
 
 console.log('=== TrajectLint 60s Demo: Can This Answer Be Supported by Then-Available Evidence? ===')
-console.log('[00-10s] Privacy check (redact == raw)            : PASS (clean=true, 0 leaks)')
-console.log(`[10-20s] Tool-step check (expected http_fetch x2) : PASS (actual=${JSON.stringify(actualSteps)})`)
-console.log(`[20-32s] Default audit_jsonl (trajectory-level)   : ${legacy.report.verdict} (${legacy.report.score}/100, exit=${legacy.status}) <-- MISSED cross-turn contradiction`)
-console.log(`[32-48s] --provenance-strict (answer-level)       : ${strictBad.report.verdict} (${strictBad.report.score}/100, exit=${strictBad.status}) @ ${futureFinding.location} (${futureFinding.rule_id})`)
+console.log('[00-10s] trajectlint redact (指定字段未命中)          : PASS (clean=true, 0 leaks)')
+console.log(`[10-20s] 本地步骤名对照 (expected http_fetch x2)    : PASS (actual=${JSON.stringify(actualSteps)})`)
+console.log(`[20-32s] Default audit_jsonl (trajectory-level)     : ${legacy.report.verdict} (${legacy.report.score}/100, exit=${legacy.status}) <-- MISSED cross-turn contradiction`)
+console.log(`[32-48s] --provenance-strict (answer-level)         : ${strictBad.report.verdict} (${strictBad.report.score}/100, exit=${strictBad.status}) @ ${futureFinding.location} (${futureFinding.rule_id})`)
 console.log(`         message="${futureFinding.message}" (zero raw ID echo)`)
-console.log(`[48-60s] Fixed control (--provenance-strict)      : ${strictFixed.report.verdict} (${strictFixed.report.score}/100, exit=${strictFixed.status}, verified=${strictFixed.report.provenance.verified_citations}, failed=${strictFixed.report.provenance.failed_citations})`)
+console.log(`[48-60s] Fixed control (--provenance-strict)        : ${strictFixed.report.verdict} (${strictFixed.report.score}/100, exit=${strictFixed.status}, verified=${strictFixed.report.provenance.verified_citations}, failed=${strictFixed.report.provenance.failed_citations})`)
 console.log(JSON.stringify({
   ok: true,
   privacy_clean: cleanTexts,

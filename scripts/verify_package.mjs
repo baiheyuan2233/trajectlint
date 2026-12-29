@@ -1,0 +1,123 @@
+import {spawnSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join, resolve} from 'node:path'
+
+// Verifies Mooncakes package archive contents and standalone unpacked build/tests.
+// Does NOT run `moon login` or `moon publish`.
+
+const REQUIRED_PATHS = [
+  'moon.mod',
+  'LICENSE',
+  'README.md',
+  'trajectlint.mbt',
+  'scanner.mbt',
+  'auditor.mbt',
+  'provenance.mbt',
+  'cmd/bridge/bridge.mbt',
+  'cmd/main/main.mbt',
+]
+
+const FORBIDDEN_PREFIXES = [
+  'integration/',
+  'moon.work',
+  'review/',
+  'scripts/',
+  'docs/',
+  'cli.mjs',
+  'cli.test.mjs',
+  'evaluate.mjs',
+  'AGENTS.md',
+  'HACKATHON.md',
+  '.git/',
+]
+
+function run(cmd, args, cwd) {
+  const res = spawnSync(cmd, args, {cwd, encoding: 'utf8'})
+  if (res.error && res.error.code === 'ENOENT' && process.platform === 'win32' && cmd === 'moon') {
+    const res2 = spawnSync(`${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`, args, {cwd, encoding: 'utf8'})
+    if (res2.error) throw res2.error
+    if (res2.status !== 0) {
+      throw new Error(`${cmd} ${args.join(' ')} failed (exit=${res2.status})\n${res2.stdout}\n${res2.stderr}`)
+    }
+    return `${res2.stdout || ''}\n${res2.stderr || ''}`
+  }
+  if (res.error) throw res.error
+  if (res.status !== 0) {
+    throw new Error(`${cmd} ${args.join(' ')} failed (exit=${res.status})\n${res.stdout}\n${res.stderr}`)
+  }
+  return `${res.stdout || ''}\n${res.stderr || ''}`
+}
+
+function unzipArchive(zipPath, destDir) {
+  if (process.platform === 'win32') {
+    run(
+      'powershell',
+      ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`],
+      process.cwd(),
+    )
+    return
+  }
+  const py = spawnSync('python3', ['-m', 'zipfile', '-e', zipPath, destDir], {encoding: 'utf8'})
+  if (!py.error && py.status === 0) return
+  run('unzip', ['-q', '-o', zipPath, '-d', destDir], process.cwd())
+}
+
+const listOut = run('moon', ['package', '--list'], process.cwd())
+const rawLines = listOut.split(/\r?\n/).map(l => l.trim().replace(/\\/g, '/'))
+const listedFiles = rawLines.filter(l => {
+  if (!l) return false
+  if (l.startsWith('Running moon')) return false
+  if (l.startsWith('Finished.')) return false
+  if (l === 'Check passed') return false
+  if (l.startsWith('Package to ')) return false
+  if (l.startsWith('Publishing')) return false
+  if (l.startsWith('Files')) return false
+  if (l.startsWith('Warning')) return false
+  return true
+})
+
+const missingRequired = REQUIRED_PATHS.filter(p => !listedFiles.includes(p))
+const forbiddenFound = listedFiles.filter(f =>
+  FORBIDDEN_PREFIXES.some(pref => f === pref || f.startsWith(pref)),
+)
+
+if (missingRequired.length > 0 || forbiddenFound.length > 0) {
+  console.error(JSON.stringify({ok: false, missingRequired, forbiddenFound, fileCount: listedFiles.length}, null, 2))
+  process.exit(1)
+}
+
+run('moon', ['package'], process.cwd())
+const modText = readFileSync('moon.mod', 'utf8')
+const verMatch = modText.match(/version\s*=\s*"([^"]+)"/)
+const nameMatch = modText.match(/name\s*=\s*"([^"]+)"/)
+const version = verMatch ? verMatch[1] : '0.2.0'
+const pkgName = (nameMatch ? nameMatch[1] : 'baiheyuan2233/trajectlint').replace('/', '-')
+const zipPath = resolve(`_build/publish/${pkgName}-${version}.zip`)
+if (!existsSync(zipPath)) {
+  throw new Error(`Expected package archive not found: ${zipPath}`)
+}
+const zipBytes = readFileSync(zipPath)
+const sha256 = createHash('sha256').update(zipBytes).digest('hex')
+
+const tmpDir = mkdtempSync(join(tmpdir(), 'trajectlint-pkg-check-'))
+try {
+  unzipArchive(zipPath, tmpDir)
+  // Standalone check & test outside any parent moon.work
+  run('moon', ['check', '--deny-warn'], tmpDir)
+  run('moon', ['test', '--target', 'wasm-gc'], tmpDir)
+  run('moon', ['test', '--target', 'js'], tmpDir)
+  console.log(JSON.stringify({
+    ok: true,
+    archive: `_build/publish/${pkgName}-${version}.zip`,
+    size_bytes: zipBytes.length,
+    sha256,
+    file_count: listedFiles.length,
+    required_checked: REQUIRED_PATHS.length,
+    forbidden_found: forbiddenFound.length,
+    standalone_checks: ['moon check --deny-warn', 'moon test --target wasm-gc', 'moon test --target js'],
+  }, null, 2))
+} finally {
+  rmSync(tmpDir, {recursive: true, force: true})
+}
