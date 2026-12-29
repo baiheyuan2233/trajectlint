@@ -93,6 +93,7 @@ jobs:
           moon test --target js
           moon test --target wasm-gc
           moon build --target js
+          moon build --target js --release
           moon run cmd/main --target js
           moon run cmd/main --target wasm-gc
 
@@ -103,6 +104,8 @@ jobs:
           node scripts/run_moon_trace_eval.mjs
           node scripts/verify_eval_pipeline.mjs
           node scripts/verify_stream_equivalence.mjs
+          node scripts/verify_stream_diff.mjs
+          node scripts/verify_cli_contracts.mjs
           node scripts/eval_pipeline.mjs
 
       - name: OpenHands read-only adapter verification (synthetic fixture only)
@@ -112,13 +115,16 @@ jobs:
           moon test --target js
           moon test --target wasm-gc
           moon build --target js
+          moon build --target js --release
           moon run cmd/main --target js
           moon run cmd/main --target wasm-gc
 
-      - name: OpenHands boundary cases, review metrics & real-world 60s demo #2
+      - name: OpenHands boundary cases, review metrics, CLI bundle & real-world 60s demo #2
         run: |
           node scripts/verify_openhands_cases.mjs
           node scripts/verify_openhands_review.mjs
+          node scripts/build_cli_bundle.mjs
+          node scripts/verify_cli_bundle.mjs
           node scripts/demo_60s_real_world.mjs
 
   native-ubuntu:

@@ -109,46 +109,76 @@ if (!existsSync(zipPath)) {
 const zipBytes = readFileSync(zipPath)
 const sha256 = createHash('sha256').update(zipBytes).digest('hex')
 
-const tmpDir = mkdtempSync(join(tmpdir(), 'trajectlint pkg check-'))
-try {
-  unzipArchive(zipPath, tmpDir)
-  // Per-file SHA256 verification (equivalent to review-fc266b7/zipcheck.py)
-  const fileHashes = {}
-  const hashMismatches = []
-  for (const rel of listedFiles) {
-    const unpackedFile = join(tmpDir, rel)
-    const srcFile = resolve(rel)
-    if (!existsSync(unpackedFile) || !existsSync(srcFile)) {
-      hashMismatches.push(rel)
-      continue
+// Double-pack repeatability check: run `moon package` a second time and verify identical content hashes
+const hashUnpackedArchive = zPath => {
+  const d = mkdtempSync(join(tmpdir(), 'trajectlint pkg check-'))
+  try {
+    unzipArchive(zPath, d)
+    const hashes = {}
+    const mismatches = []
+    const crlfFiles = []
+    for (const rel of listedFiles) {
+      const unpackedFile = join(d, rel)
+      const srcFile = resolve(rel)
+      if (!existsSync(unpackedFile) || !existsSync(srcFile)) {
+        mismatches.push(rel)
+        continue
+      }
+      const unpackedBytes = readFileSync(unpackedFile)
+      const srcBytes = readFileSync(srcFile)
+      if (unpackedBytes.includes(Buffer.from('\r\n'))) crlfFiles.push(rel)
+      const hUnpacked = createHash('sha256').update(unpackedBytes).digest('hex')
+      const hSrc = createHash('sha256').update(srcBytes).digest('hex')
+      hashes[rel] = hUnpacked
+      if (hUnpacked !== hSrc) mismatches.push(rel)
     }
-    const hUnpacked = createHash('sha256').update(readFileSync(unpackedFile)).digest('hex')
-    const hSrc = createHash('sha256').update(readFileSync(srcFile)).digest('hex')
-    fileHashes[rel] = hUnpacked
-    if (hUnpacked !== hSrc) hashMismatches.push(rel)
+    const contentSha = createHash('sha256')
+      .update(JSON.stringify(Object.fromEntries(Object.entries(hashes).sort())))
+      .digest('hex')
+    return {d, contentSha, mismatches, crlfFiles}
+  } catch (e) {
+    rmSync(d, {recursive: true, force: true})
+    throw e
   }
-  const canonicalContentSha = createHash('sha256')
-    .update(JSON.stringify(Object.fromEntries(Object.entries(fileHashes).sort())))
-    .digest('hex')
-  if (hashMismatches.length > 0) {
-    throw new Error(`Archive file SHA256 mismatch: ${hashMismatches.join(', ')}`)
+}
+
+const firstCheck = hashUnpackedArchive(zipPath)
+try {
+  if (firstCheck.mismatches.length > 0) {
+    throw new Error(`Archive file SHA256 mismatch: ${firstCheck.mismatches.join(', ')}`)
+  }
+  if (firstCheck.crlfFiles.length > 0) {
+    throw new Error(`Packaged files contain CRLF line endings (expected unified LF): ${firstCheck.crlfFiles.join(', ')}`)
   }
   // Standalone check & test outside any parent moon.work
-  run('moon', ['check', '--deny-warn'], tmpDir)
-  run('moon', ['test', '--target', 'wasm-gc'], tmpDir)
-  run('moon', ['test', '--target', 'js'], tmpDir)
+  run('moon', ['check', '--deny-warn'], firstCheck.d)
+  run('moon', ['test', '--target', 'wasm-gc'], firstCheck.d)
+  run('moon', ['test', '--target', 'js'], firstCheck.d)
+} finally {
+  rmSync(firstCheck.d, {recursive: true, force: true})
+}
+
+// Re-pack once more and confirm identical canonical content hash
+run('moon', ['package'], process.cwd())
+const secondCheck = hashUnpackedArchive(zipPath)
+try {
+  if (secondCheck.contentSha !== firstCheck.contentSha) {
+    throw new Error(`Non-repeatable package content hash: ${firstCheck.contentSha} != ${secondCheck.contentSha}`)
+  }
   console.log(JSON.stringify({
     ok: true,
     archive: `_build/publish/${pkgName}-${version}.zip`,
     size_bytes: zipBytes.length,
     sha256,
-    canonical_content_sha256: canonicalContentSha,
+    canonical_content_sha256: firstCheck.contentSha,
+    double_pack_repeatable: true,
+    crlf_files_found: firstCheck.crlfFiles.length,
     file_count: listedFiles.length,
-    file_hash_mismatches: hashMismatches.length,
+    file_hash_mismatches: firstCheck.mismatches.length,
     required_checked: REQUIRED_PATHS.length,
     forbidden_found: forbiddenFound.length,
     standalone_checks: ['moon check --deny-warn', 'moon test --target wasm-gc', 'moon test --target js'],
   }, null, 2))
 } finally {
-  rmSync(tmpDir, {recursive: true, force: true})
+  rmSync(secondCheck.d, {recursive: true, force: true})
 }

@@ -138,7 +138,7 @@ node scripts/eval_pipeline.mjs
 
 ### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-- **MoonBit 核心测试**：**67/67** 通过（含默认组织域名邮箱拦截与显式豁免单测、流式会话跨批重复 `call_id` 撤销单测；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **MoonBit 核心测试**：**69/69** 通过（含默认组织域名邮箱拦截与显式豁免单测、流式会话跨批重复 `call_id` 撤销单测、B2 JSON 转义与强制哈希桶冲突单测；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
 - **Node CLI 集成测试** (`cli.test.mjs`)：**11/11** 通过（含 `review-28dfc2e` 新增 12 例时间边界/时区/生命周期/批次/空 ID 断言及 `--provenance-strict` 跨轮未来证据阻断）。
 - **60 秒对照演示**：
   - 独立 JS CLI (`node scripts/demo_60s.mjs`)：5 拍全部断言通过（明确标注仅使用本地 `trajectlint redact` 指定字段检查与步骤名对照，不冒充外部库调用）。
@@ -165,11 +165,15 @@ node scripts/eval_pipeline.mjs
   - **Group C（公开许可真实日志 — [`OpenHands/openhands-feedback`](https://huggingface.co/datasets/OpenHands/openhands-feedback/blob/main/README.md)，MIT，修订 `facf45600d625510b98222ec584a8c9ac59272a2`，`train 0..31`，仅存聚合统计零原始数据）**：32 行 / 1,902 事件 / 3,763 非空字符串（87,402,892 字节；`canonical_sha256=aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a`）；`16 KiB / 160 KiB / 6 MiB` 依次命中 **68 / 100 / 136** 个字符串（跳过 **99 / 53 / 0**，`non_idempotent=0`），`with_timezone=0 / with_citations=0 / with_delivery=0 -> answer_provenance=unavailable`。**自然规则命中 ≠ 已人工确认泄漏（`human_confirmed_leaks=0`）**；另支持 `--external-jsonl <path>` 逐行混合格式只读评测（含 `--require-external-coverage` 门禁）。
   - **Group D（独立第三方维护者采用）**：`0`。
   - **双 60 秒答辩演示**：[`scripts/demo_60s.mjs`](scripts/demo_60s.mjs)（本地合成对照）、[`integration/demo_60s/`](integration/demo_60s/main.mbt)（真实三库纯 MoonBit 对照）与 [`scripts/demo_60s_real_world.mjs`](scripts/demo_60s_real_world.mjs)（OpenHands 聚合覆盖边界 + 真实 Trace+Sidecar 配对错引拦截）。
-- **核心测试与回归**：核心 `*.mbt` **67/67**（6 组 backends，`stream_test.mbt` 覆盖跨批重复 `call_id` 撤销）、`cli.test.mjs` **11/11**、`verify_external.mjs` **13/13**、`verify_moon_trace_cases.mjs` **24/24**、`verify_pair_cases.mjs` **20/20**、`verify_openhands_cases.mjs` **14/14**、`verify_stream_equivalence.mjs` **5/5**、`verify_openhands_review.mjs` **5/5**、`verify_eval_pipeline.mjs` **4/4**。
+- **核心测试与回归**：核心 `*.mbt` **69/69**（6 组 backends，`stream_test.mbt` + `b2_twopass.mbt`）、`cli.test.mjs` **11/11**、`verify_external.mjs` **13/13**、`verify_moon_trace_cases.mjs` **24/24**、`verify_pair_cases.mjs` **20/20**、`verify_openhands_cases.mjs` **14/14**、`verify_stream_equivalence.mjs` **5/5**、`verify_stream_diff.mjs`（**18 固定 + 状态机 + 2,100 截断 + 120 随机 + 20 逆序**）、`verify_cli_contracts.mjs`（**15×2 schema + 分帧 + 8 联合 sidecar**）、`verify_openhands_review.mjs` **12/12**（`61 + 67 = 128` 双窗口清单与严格门禁）、`verify_eval_pipeline.mjs` **4/4**、`verify_cli_bundle.mjs` **9/9**（外部空目录 + 含空格路径）。
 - **统一只读入口与流式模式**：
-  - `node cli.mjs --stream --provenance-strict FILE|-`：增量严格 UTF-8 流式只读审计（单次 BOM、CRLF、跨块 UTF-8、无末尾换行；`--redact` 保持原子安全写路径）。
-  - `node scripts/audit_unified.mjs [--format auto|trajectlint|moon_trace|openhands] [--sidecar FILE] FILE|-`：统一三格式只读审计入口（退出码 `0=GO`, `1=HOLD/INCOMPLETE/UNAUDITABLE`, `2=ERROR`）。
-- **第二独立公开窗口（`OpenHands/openhands-feedback` MIT `train 32..63`）**：匿名内存扫描（零原始数据入库），32 行 / 2,305 事件 / 162 变化项（[`docs/openhands-window-32-63-summary.json`](docs/openhands-window-32-63-summary.json)）；**`human_reviewed_n=0, human_precision=null`**，独立第三方维护者采用 **`0`**。
+  - `node cli.mjs --stream [--provenance|--provenance-strict] FILE|-`：默认模式与 `audit()` 等价；共享 `validateRow` 严格输入合同，只读路径零 `structuredClone`/脱敏；拒绝 `--stream` 与 `--redact`/`--otlp` 混用（退出码 `2`）。
+  - `node scripts/audit_unified.mjs [--format auto|trajectlint|moon_trace|openhands] [--sidecar FILE] FILE|-`：统一三格式只读审计入口；`--sidecar` 同步运行源 Trace 隐私/结构审计与配对验证，源不可发布时绝不被配对 `GO` 掩盖（退出码 `0=GO`, `1=HOLD/INCOMPLETE/UNAUDITABLE`, `2=ERROR`）。
+- **双公开窗口清单（`OpenHands/openhands-feedback` MIT，`docs/openhands-review-manifest.json`）**：
+  - 窗口 `0..31`（61 条空白分层样本）+ 窗口 `32..63`（67 条空白分层样本）合计 **128 条**；未变更值负抽样计划已登记（120 条待审）。正式精确率仅在全层 100% 双人一致或仲裁完成时输出，当前 **`confirmed_n=0, formal_precision=null, recall=null, independent_maintainer_adoption=0`**。
+- **两类独立发行归档（严格区分）**：
+  - **纯 MoonBit 核心库归档**（Mooncakes 候选）：`_build/publish/baiheyuan2233-trajectlint-0.2.0.zip`（零外部依赖，`.gitattributes` 统一 LF，两次打包逐文件哈希一致）。
+  - **独立本地离线 CLI 归档**（**不在** Mooncakes 包内）：`_build/publish/trajectlint-cli-0.2.0.zip`（含 `cli.mjs`、`audit_unified.mjs`、三座 JS release 桥、`manifest.json` 哈希清单）。
 - **核心包边界**：`integration/moon_trace` 与 `integration/openhands` 均为独立子模块，**不在**核心 Mooncakes 归档内；核心 `moon.mod` 保持零外部依赖。
 - **Native 后端**：本机 Windows 无 MSVC（MinGW 编译 MoonBit Windows 运行时报错 `#error "Currently only MSVC is supported on Windows"`），WSL `Ubuntu-22.04` 未安装 `moon`；Linux Native 验证已加入独立 GitHub Actions 任务 `native-ubuntu`。
 - **三库联合消费** (`integration/consumer`)：`valid` 放行，`late`、`missing`、`wrong_step`、`both` 均按预期拦截（`js` 与 `wasm-gc` 双后端通过）。
