@@ -255,3 +255,58 @@ test "compute_stats aggregates turns, call outcomes, domains, and latency" {
     Err(e) => fail(e)
   }
 }
+
+///|
+test "batch jsonl detects cross-trajectory duplicate call_id as P0" {
+  let batch =
+    #|{"id":"t1","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"A"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"OK","tool_calls":[{"call_id":"shared_id_01","tool_name":"http_fetch","url":"https://a.dev/1","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:03Z","http_status":200,"content":"First trajectory valid full document body exceeding sixty-four UTF-8 bytes cleanly for testing."}]}]}
+    #|{"id":"t2","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T11:00:00Z","content":"B"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T11:00:05Z","content":"OK","tool_calls":[{"call_id":"shared_id_01","tool_name":"http_fetch","url":"https://b.dev/2","status":"success","started_at":"2026-12-28T11:00:01Z","finished_at":"2026-12-28T11:00:03Z","http_status":200,"content":"Second trajectory valid full document body exceeding sixty-four UTF-8 bytes cleanly for testing."}]}]}
+  match @trajectlint.audit_jsonl(batch) {
+    Ok(rep) => {
+      assert_eq(rep.total_trajectories, 2)
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_eq(rep.p0_count, 1)
+      assert_eq(rep.findings[0].rule_id, "R02-DUP-CALL-ID")
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "parse_jsonl reports exact line number on malformed JSON line" {
+  let bad_jsonl =
+    #|{"id":"line1_ok","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[]}
+    #|{not valid json
+  match @trajectlint.parse_jsonl(bad_jsonl) {
+    Ok(_) => fail("expected Err on malformed line 2")
+    Err(msg) => assert_true(msg.contains("line 2"))
+  }
+}
+
+///|
+test "failed call with empty error_snippet triggers R05-EMPTY-ERR-SNIPPET" {
+  let missing_err =
+    #|{"id":"err_01","overall_status":"partial","unresolved_items":["https://x.test/403"],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Check"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"403 received","tool_calls":[{"call_id":"err_c1","tool_name":"http_fetch","url":"https://x.test/403","status":"failed","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:02Z","http_status":403,"content":"","error_snippet":""}]}]}
+  match @trajectlint.audit_jsonl(missing_err) {
+    Ok(rep) => {
+      assert_eq(rep.p0_count, 0)
+      assert_eq(rep.p1_count, 1)
+      assert_eq(rep.findings[0].rule_id, "R05-EMPTY-ERR-SNIPPET")
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "private email inside assistant message triggers R06-PII-EMAIL P0" {
+  let leaked =
+    #|{"id":"mail_01","overall_status":"success","unresolved_items":[],"referenced_call_ids":[],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Who ran this?"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:03Z","content":"Contact bob.private@gmail.com for logs.","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(leaked) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_eq(rep.p0_count, 1)
+      assert_eq(rep.findings[0].rule_id, "R06-PII-EMAIL")
+    }
+    Err(e) => fail(e)
+  }
+}
