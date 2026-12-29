@@ -56,8 +56,8 @@ node evaluate.mjs
 | `R04-TRUNCATED` | **P0** | Hard content truncation markers (`[...truncated...]`) |
 | `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and per-trajectory body equality |
 | `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | Rejects out-of-range HTTP status codes or `status: "success"` paired with 4xx/5xx HTTP status |
-| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment |
-| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items` (any Windows drive `[A-Za-z]:\Users\`, POSIX home paths, JSON/Header/Query/Bearer/PEM including truncated PEM, real IPv4, private emails) without echoing raw identifiers in reports |
+| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment (allows `success` when a failed call was recovered by a later valid `success` call and `unresolved_items` is empty) |
+| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items` (any Windows drive `[A-Za-z]:\Users\`, POSIX `/Users/`/`/home/`/`/root/`, single- & multi-line nested JSON/Header/Query/Bearer/PEM secrets, `0.0.0.0` allowed while bare `0.x.y.z` flagged, generic `Product/x.y.z.w` version preservation, conservative `HOLD` on truncated PEM or unterminated JSON secret) without echoing raw identifiers |
 | `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
 | `R07-LOW-DIVERSITY` | **P1** | Configurable minimum unique source domain diversity check (`AuditConfig.min_unique_domains`) |
 
@@ -110,8 +110,8 @@ let safe = @trajectlint.redact_sensitive(raw_log)
 - `stats.mbt` — Dataset telemetry & latency aggregator (`DatasetStats`, `compute_stats`)
 - `reporter.mbt` — Non-echoing Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
 - `cmd/main/main.mbt` — Executable 4-scenario verification demo
-- `trajectlint_test.mbt` & `privacy_test.mbt` — 41-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`)
-- `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 5 end-to-end integration tests
+- `trajectlint_test.mbt` & `privacy_test.mbt` — 45-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`)
+- `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 6 end-to-end integration tests (including UTF-8 BOM stripping and conservative uncertain-boundary gating)
 - `evaluate.mjs` — Development (17 pos / 17 neg) and holdout (16 pos / 16 neg) redaction benchmark script
 
 ## License

@@ -154,25 +154,48 @@ fn apply_spans(
 }
 
 ///|
+fn is_json_ws(c : Char) -> Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+///|
+/// Check if a token is purely lowercase ASCII letters (e.g. English prose words
+/// like "token", "authentication", "scheme") with no digits, uppercase, or symbols.
+fn is_pure_lower_word(s : String) -> Bool {
+  let chars = s.to_array()
+  if chars.length() == 0 {
+    return false
+  }
+  for i = 0; i < chars.length(); i = i + 1 {
+    if !(chars[i] >= 'a' && chars[i] <= 'z') {
+      return false
+    }
+  }
+  true
+}
+
+///|
 /// Check immediate preceding context before an `a.b.c.d` token.
-/// Only treats it as a benign section/version when the *immediately* preceding word
-/// is a section/version marker (so "Section 5.3.2.1 IP 5.3.2.1" preserves the first
-/// and still flags the second!).
+/// Uses general lexical patterns (product/version slash, section/version markers)
+/// without maintaining a product-name allowlist.
 fn is_benign_dotted_quad(
   chars : Array[Char],
   start : Int32,
   octets : Array[Int32],
 ) -> Bool {
-  if octets[0] == 0 {
+  // 0.0.0.0 is the RFC 1122 unspecified bind address (non-sensitive placeholder)
+  if octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0 {
     return true
   }
-  // Check tight suffix immediately before start (ignoring single space/slash)
+  // General "<Product>/<a.b.c.d>" version syntax (e.g. Chrome/132.0.6793.0, OpenSSL/3.0.12.1)
+  if start >= 2 && chars[start - 1] == '/' && is_ascii_alnum(chars[start - 2]) {
+    // Exclude URLs like "http://198.51.100.14" where chars[start - 2] is '/'
+    return true
+  }
   let prefix_start = if start >= 12 { start - 12 } else { 0 }
   let prefix = to_ascii_lower(chars_slice(chars, prefix_start, start))
   if prefix.has_suffix("v") ||
     prefix.has_suffix("v.") ||
-    prefix.has_suffix("chrome/") ||
-    prefix.has_suffix("chromium/") ||
     prefix.has_suffix("version ") ||
     prefix.has_suffix("ver ") ||
     prefix.has_suffix("release ") ||
@@ -333,6 +356,7 @@ fn find_local_path_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
   let posix_prefixes : Array[Array[Char]] = [
     "/users/".to_array(),
     "/home/".to_array(),
+    "/root/".to_array(),
   ]
   let mut i = 0
   while i < n {
@@ -438,7 +462,7 @@ fn find_structured_secret_spans(
   let found : Array[(Int32, Int32, String, String)] = []
   let mut i = 0
   while i < n {
-    // Pattern A: JSON quoted key "key" : "value"
+    // Pattern A: JSON quoted key "key" <ws> : <ws> "value" (supports LF, CRLF, tabs, nested objects, escapes)
     if chars[i] == '"' {
       let k_start = i + 1
       let mut k_end = k_start
@@ -452,18 +476,18 @@ fn find_structured_secret_spans(
         let key = chars_slice(chars, k_start, k_end)
         if is_sensitive_key_name(key) {
           let mut p = k_end + 1
-          while p < n && (chars[p] == ' ' || chars[p] == '\t') {
+          while p < n && is_json_ws(chars[p]) {
             p = p + 1
           }
           if p < n && chars[p] == ':' {
             p = p + 1
-            while p < n && (chars[p] == ' ' || chars[p] == '\t') {
+            while p < n && is_json_ws(chars[p]) {
               p = p + 1
             }
             if p < n && chars[p] == '"' {
               let v_start = p + 1
               let mut v_end = v_start
-              while v_end < n && chars[v_end] != '"' && chars[v_end] != '\n' {
+              while v_end < n && chars[v_end] != '"' {
                 if chars[v_end] == '\\' && v_end + 1 < n {
                   v_end = v_end + 2
                 } else {
@@ -476,6 +500,11 @@ fn find_structured_secret_spans(
                   found.push((v_start, v_end, key, val))
                 }
                 i = v_end + 1
+                continue
+              } else {
+                // Unterminated sensitive JSON string: conservatively cover through end of text
+                found.push((v_start, n, key, chars_slice(chars, v_start, n)))
+                i = n
                 continue
               }
             }
@@ -675,7 +704,12 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         p = p + 1
       }
       let tok = chars_slice(chars, t_start, p)
-      if tok.length() >= 4 && !is_placeholder_secret(tok) {
+      // Avoid false positives on English prose like "Bearer authentication" or "Bearer token"
+      // (pure lowercase ASCII word without digits/uppercase/symbols), while always catching
+      // real credentials (mixed case, digits, hyphens/dots/underscores, or Authorization header).
+      if tok.length() >= 4 &&
+        !is_placeholder_secret(tok) &&
+        !is_pure_lower_word(tok) {
         let mut covered = false
         for si = 0; si < spans.length(); si = si + 1 {
           if i >= spans[si].0 && p <= spans[si].1 {
@@ -936,4 +970,64 @@ pub fn extract_host(url : String) -> String {
     end = end + 1
   }
   chars_slice(chars, start, end)
+}
+
+///|
+/// Return true when text contains a sensitive construct whose end boundary cannot be
+/// determined reliably (e.g. truncated PEM private key without END marker, or an
+/// unterminated quoted secret value in JSON). Used to enforce conservative HOLD gating.
+pub fn has_uncertain_redaction(text : String) -> Bool {
+  let chars = text.to_array()
+  let spans = find_all_secret_spans(chars)
+  for i = 0; i < spans.length(); i = i + 1 {
+    if spans[i].2 == "PEM_PRIVATE_KEY_TRUNCATED" {
+      return true
+    }
+  }
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    if chars[i] == '"' {
+      let k_start = i + 1
+      let mut k_end = k_start
+      while k_end < n &&
+            chars[k_end] != '"' &&
+            chars[k_end] != '\n' &&
+            k_end - k_start < 48 {
+        k_end = k_end + 1
+      }
+      if k_end < n && chars[k_end] == '"' {
+        let key = chars_slice(chars, k_start, k_end)
+        if is_sensitive_key_name(key) {
+          let mut p = k_end + 1
+          while p < n && is_json_ws(chars[p]) {
+            p = p + 1
+          }
+          if p < n && chars[p] == ':' {
+            p = p + 1
+            while p < n && is_json_ws(chars[p]) {
+              p = p + 1
+            }
+            if p < n && chars[p] == '"' {
+              let mut v_end = p + 1
+              while v_end < n && chars[v_end] != '"' {
+                if chars[v_end] == '\\' && v_end + 1 < n {
+                  v_end = v_end + 2
+                } else {
+                  v_end = v_end + 1
+                }
+              }
+              if v_end >= n {
+                return true
+              }
+              i = v_end + 1
+              continue
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  false
 }

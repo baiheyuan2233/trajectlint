@@ -67,6 +67,15 @@ fn scan_field_pii(
       message: "Credential or secret token detected",
     })
   }
+  if has_uncertain_redaction(text) {
+    findings.push({
+      rule_id: "R06-UNCERTAIN-BOUNDARY",
+      severity: P0Critical,
+      trajectory_id: traj_id,
+      location: field_loc,
+      message: "Sensitive construct has uncertain boundary (truncated PEM or unterminated JSON secret); conservative HOLD",
+    })
+  }
 }
 
 ///|
@@ -102,6 +111,7 @@ pub fn audit_trajectories(
     let mut prev_turn_ms : Int64? = None
     let mut prev_turn_index = 0
     let mut has_failed_or_partial = false
+    let mut has_success_call = false
     let mut valid_user_turns = 0
     let mut all_event_turns = traj.turns.length() > 0
     let mut any_tool_calls = false
@@ -416,6 +426,7 @@ pub fn audit_trajectories(
               })
             }
             if is_valid_doc {
+              has_success_call = true
               let fp = content_fingerprint(tc.content)
               match seen_content_hashes.get(fp) {
                 Some(_) =>
@@ -521,15 +532,20 @@ pub fn audit_trajectories(
     }
 
     // R05: Task-level overall_status consistency
-    if has_failed_or_partial &&
-      to_ascii_lower(traj.overall_status) == "success" &&
-      traj.unresolved_items.length() > 0 {
+    // Allows overall_status="success" when a failed call was recovered by a later valid
+    // success call and unresolved_items is empty; flags conflict when unresolved_items
+    // remain OR when failures occurred with zero successful recovery.
+    if to_ascii_lower(traj.overall_status) == "success" &&
+      (
+        traj.unresolved_items.length() > 0 ||
+        (has_failed_or_partial && !has_success_call)
+      ) {
       findings.push({
         rule_id: "R05-STATUS-CONFLICT",
         severity: P1Warning,
         trajectory_id: traj.id,
         location: "overall_status",
-        message: "Trajectory lists unresolved_items but overall_status is still 'success' (should be 'partial')",
+        message: "Trajectory marked 'success' despite unresolved items or unrecovered failed/partial calls",
       })
     }
 

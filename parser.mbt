@@ -208,9 +208,25 @@ fn parse_turn(j : Json, idx : Int32) -> Result[Turn, String] {
 }
 
 ///|
-/// Parse a single Trajectory JSON string.
+/// Strip an optional leading UTF-8 BOM (U+FEFF) for consistent cross-platform parsing.
+fn strip_bom(s : String) -> String {
+  if s.has_prefix("\u{FEFF}") {
+    let chars = s.to_array()
+    let buf = StringBuilder()
+    for i = 1; i < chars.length(); i = i + 1 {
+      buf.write_char(chars[i])
+    }
+    buf.to_string()
+  } else {
+    s
+  }
+}
+
+///|
+/// Parse a single Trajectory JSON string (strips optional leading UTF-8 BOM).
 pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
-  let parsed = @json.parse(input) catch {
+  let clean_input = strip_bom(input)
+  let parsed = @json.parse(clean_input) catch {
     e => return Err("JSON parse error: " + e.to_string())
   }
   match parsed {
@@ -251,9 +267,10 @@ pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
 }
 
 ///|
-/// Parse a multi-line JSONL dataset (blank lines ignored) into `Array[Trajectory]`.
+/// Parse a multi-line JSONL dataset (strips optional leading UTF-8 BOM; blank lines ignored).
 pub fn parse_jsonl(jsonl : String) -> Result[Array[Trajectory], String] {
-  let lines = jsonl.split("\n").collect()
+  let clean_jsonl = strip_bom(jsonl)
+  let lines = clean_jsonl.split("\n").collect()
   let out : Array[Trajectory] = []
   for i = 0; i < lines.length(); i = i + 1 {
     let trimmed = lines[i].trim().to_owned()

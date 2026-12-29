@@ -89,14 +89,17 @@ function run(args) {
   if (otlp) args.shift()
   const [file, flag, destination] = args
   requireValid(args.length === 1 || (args.length === 3 && flag === '--redact' && destination !== '-'))
-  const input = new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(file === '-' ? 0 : file))
+  const raw = new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(file === '-' ? 0 : file))
+  const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
   const rows = readRows(input, otlp)
   const before = JSON.parse(audit(encode(rows)))
   const clean = encode(cleanRows(rows))
   if (!destination) return before
   const after = JSON.parse(audit(clean))
-  // Removing text can hide a truncation marker. Retain original non-privacy blockers.
-  const blockers = before.findings.filter(f => f.severity === 'P0' && !f.rule_id.startsWith('R06-'))
+  // Retain original non-privacy P0 blockers AND uncertain-boundary redaction blockers.
+  const blockers = before.findings.filter(
+    f => f.severity === 'P0' && (!f.rule_id.startsWith('R06-') || f.rule_id === 'R06-UNCERTAIN-BOUNDARY')
+  )
   const verdict = blockers.length ? 'HOLD' : after.verdict
   if (verdict === 'GO') writeFileSync(destination, clean, {flag:'wx',mode:0o600})
   return {before, after, blockers, verdict, written:verdict === 'GO'}

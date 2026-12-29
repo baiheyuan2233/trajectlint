@@ -32,6 +32,8 @@ pub fn has_nav_chrome_pollution(String) -> Bool
 
 pub fn has_truncation_marker(String) -> Bool
 
+pub fn has_uncertain_redaction(String) -> Bool
+
 pub fn is_spa_or_challenge_shell(String) -> Bool
 
 pub fn parse_iso8601_ms(String) -> Result[Int64, String]

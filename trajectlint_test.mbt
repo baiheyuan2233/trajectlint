@@ -512,3 +512,76 @@ test "regression #6: HTTP/status conflict, invalid overall_status, and bad turn_
     Err(e) => fail(e)
   }
 }
+
+///|
+test "P0: multiline nested JSON secrets with LF/CRLF/tabs and escapes are caught and redacted" {
+  let multiline = "{\r\n\t\"nested\": {\n\t\t\"api_key\"\r\n:\n\t\"val\\\"123_secret\",\n\t\t\"x-api-key\" : \"val_456_secret\"\n\t}\n}"
+  let pairs = @trajectlint.find_structured_secrets(multiline)
+  assert_eq(pairs.length(), 2)
+  let clean = @trajectlint.redact_sensitive(multiline)
+  assert_true(!clean.contains("123_secret"))
+  assert_true(!clean.contains("456_secret"))
+  assert_eq(@trajectlint.find_secret_leaks(clean).length(), 0)
+}
+
+///|
+test "P0: truncated PEM triggers R06-UNCERTAIN-BOUNDARY conservative HOLD" {
+  let trunc_pem =
+    #|{"id":"tp_01","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Hi"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:03Z","content":"-----BEGIN PRIVATE KEY-----\nPARTIAL_BODY_LINE","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(trunc_pem) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw_uncertain = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R06-UNCERTAIN-BOUNDARY" {
+          saw_uncertain = true
+        }
+      }
+      assert_true(saw_uncertain)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "P1: /root/ paths, 0.x IPv4 policy, generic Product/version, and Bearer prose" {
+  // /root/ home directory must be redacted
+  let root_clean = @trajectlint.redact_sensitive("key at /root/.ssh/id_ed25519")
+  assert_true(!root_clean.contains("id_ed25519"))
+  assert_true(root_clean.contains("[REDACTED_PATH]"))
+
+  // 0.0.0.0 is allowed; bare non-zero 0.x.y.z is flagged; v0.1.2.3 is preserved
+  assert_eq(
+    @trajectlint.find_ipv4_leaks("listen 0.0.0.0:8080 and v0.1.2.3").length(),
+    0,
+  )
+  assert_eq(@trajectlint.find_ipv4_leaks("src 0.10.20.30").length(), 1)
+
+  // Generic Product/Major.Minor.Patch.Build without hardcoded product allowlist
+  assert_eq(
+    @trajectlint.find_ipv4_leaks("OpenSSL/3.0.12.1 and Node/24.22.2.1").length(),
+    0,
+  )
+
+  // Bearer English prose must not false-positive
+  assert_eq(
+    @trajectlint.find_secret_leaks(
+      "Uses Bearer authentication and Bearer token headers.",
+    ).length(),
+    0,
+  )
+}
+
+///|
+test "P1: UTF-8 BOM is stripped consistently and recovered failed call allows overall_status=success" {
+  let with_bom = "\u{FEFF}" +
+    "{\"id\":\"retry_01\",\"overall_status\":\"success\",\"unresolved_items\":[],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-28T10:00:00Z\",\"content\":\"Fetch\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-28T10:00:10Z\",\"content\":\"Recovered via mirror.\",\"tool_calls\":[{\"call_id\":\"r_c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://a.test/404\",\"status\":\"failed\",\"started_at\":\"2026-12-28T10:00:01Z\",\"finished_at\":\"2026-12-28T10:00:02Z\",\"http_status\":404,\"content\":\"\",\"error_snippet\":\"404 Not Found\"},{\"call_id\":\"r_c2\",\"tool_name\":\"http_fetch\",\"url\":\"https://mirror.test/ok\",\"status\":\"success\",\"started_at\":\"2026-12-28T10:00:03Z\",\"finished_at\":\"2026-12-28T10:00:05Z\",\"http_status\":200,\"content\":\"Complete documentation body recovered from mirror exceeding sixty-four UTF-8 bytes cleanly.\"}]}]}"
+  match @trajectlint.audit_jsonl(with_bom) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+      assert_eq(rep.p0_count, 0)
+      assert_eq(rep.p1_count, 0)
+    }
+    Err(e) => fail(e)
+  }
+}

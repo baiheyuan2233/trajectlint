@@ -71,3 +71,25 @@ test('redaction cannot erase an integrity blocker', t => {
   assert.equal(result.written,false)
   assert.equal(existsSync(dest),false)
 })
+
+test('truncated PEM blocks write; multiline JSON secret redacts cleanly with BOM support', t => {
+  const dir = mkdtempSync(join(tmpdir(),'trajectlint-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+
+  // 1. Truncated PEM must remain HOLD and never write output file
+  const pemDest = join(dir,'pem_blocked.jsonl')
+  const pemRow = JSON.parse(sample)
+  pemRow.turns[1].tool_calls[1].error_snippet = '-----BEGIN PRIVATE KEY-----\nLEAKED_BODY_LINE_777'
+  const pemRes = run(1,['-','--redact',pemDest],JSON.stringify(pemRow))
+  assert.equal(pemRes.written,false)
+  assert.equal(existsSync(pemDest),false)
+
+  // 2. Multiline nested JSON secret + leading UTF-8 BOM redacts cleanly with zero residual on disk
+  const mlDest = join(dir,'ml_clean.jsonl')
+  const mlRow = JSON.parse(sample)
+  mlRow.turns[1].tool_calls[1].error_snippet = '{\r\n\t"nested": {\n\t\t"api_key"\r\n:\n\t"fake_sentinel_ml_999"\n\t}\n}'
+  const mlRes = run(0,['-','--redact',mlDest],'\uFEFF'+JSON.stringify(mlRow))
+  assert.equal(mlRes.written,true)
+  const written = readFileSync(mlDest,'utf8')
+  assert.doesNotMatch(written,/fake_sentinel_ml_999/)
+})
