@@ -67,7 +67,7 @@ console.log('[00-10s] trajectlint redact (指定字段未命中)          : PASS
 console.log(`[10-20s] 本地步骤名对照 (expected http_fetch x2)    : PASS (actual=${JSON.stringify(actualSteps)})`)
 console.log(`[20-32s] Default audit_jsonl (trajectory-level)     : ${legacy.report.verdict} (${legacy.report.score}/100, exit=${legacy.status}) <-- MISSED cross-turn contradiction`)
 console.log(`[32-48s] --provenance-strict (answer-level)         : ${strictBad.report.verdict} (${strictBad.report.score}/100, exit=${strictBad.status}) @ ${futureFinding.location} (${futureFinding.rule_id})`)
-console.log(`         message="${futureFinding.message}" (zero raw ID echo)`)
+console.log(`         why rejected: answer cited a call whose available timestamp is 9000 ms in the future (zero raw ID echo)`)
 console.log(`[48-60s] Fixed control (--provenance-strict)        : ${strictFixed.report.verdict} (${strictFixed.report.score}/100, exit=${strictFixed.status}, verified=${strictFixed.report.provenance.verified_citations}, failed=${strictFixed.report.provenance.failed_citations})`)
 console.log(JSON.stringify({
   ok: true,

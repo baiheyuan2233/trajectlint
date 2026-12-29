@@ -15,9 +15,9 @@
 - [ ] `node scripts/demo_60s.mjs` passes (explicitly scoped to local `trajectlint` redact & step list)
 - [ ] `integration/consumer` passes 5/5 on `js` and `wasm-gc`
 - [ ] `integration/demo_60s` (genuine 3-library `moon_scrub` + `mooneval` + `trajectlint`) passes on `js` and `wasm-gc`
-- [x] `integration/moon_trace` passes **70/70** tests + `cmd/main` on `js` and `wasm-gc`
+- [x] `integration/moon_trace` passes **74/74** tests + `cmd/main` on `js` and `wasm-gc`
 - [x] `integration/openhands` passes **74/74** tests + `cmd/main` on `js` and `wasm-gc`
-- [x] `node scripts/verify_moon_trace_cases.mjs` passes **24/24** (18 `mt.mjs` cases + 6 real Trace+Sidecar pairing controls)
+- [x] `node scripts/verify_moon_trace_cases.mjs` (**24/24**), `node scripts/verify_pair_cases.mjs` (**20/20**), `node scripts/verify_openhands_cases.mjs` (**14/14**), `node scripts/verify_stream_equivalence.mjs` (**5/5**), `node scripts/verify_openhands_review.mjs` (**5/5**) pass
 - [x] `node scripts/run_moon_trace_eval.mjs`, `node scripts/verify_eval_pipeline.mjs`, and `node scripts/eval_pipeline.mjs` pass (Groups A/B/C/D reported separately; zero hardcoded residual/echo counts)
 - [x] `node scripts/demo_60s_real_world.mjs` passes (real OpenHands Group C aggregate coverage + synthetic paired Trace+Sidecar controls)
 - [x] `node scripts/verify_package.mjs` passes (includes per-file SHA256 verification against working tree; `integration/moon_trace` and `integration/openhands` are NOT inside the core archive):

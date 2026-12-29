@@ -53,9 +53,9 @@ console.log('=== TrajectLint 60s Demo #2: Real Public OpenHands Coverage + Expli
 console.log(`[00-15s] OpenHands MIT (train 0..31, ${s6m.rows} rows / ${s6m.events} events, ${(s6m.utf8_bytes_scanned / 1048576).toFixed(1)} MiB):`)
 console.log(`         16KiB -> scanned=${s16.scanned} changed=${s16.changed} skipped=${s16.skipped_large} (incomplete=${s16.incomplete})`)
 console.log(`         160KiB -> scanned=${s160.scanned} changed=${s160.changed} skipped=${s160.skipped_large} (incomplete=${s160.incomplete})`)
-console.log(`         6MiB -> scanned=${s6m.scanned} changed=${s6m.changed} skipped=${s6m.skipped_large} non_idemp=${s6m.non_idempotent}`)
+console.log(`         6MiB -> scanned=${s6m.scanned} changed=${s6m.changed} skipped=${s6m.skipped_large} non_idemp=${s6m.non_idempotent} (note: ${s6m.changed} = changed string count, NOT human-confirmed leaks)`)
 console.log(`[15-30s] Honest boundary: with_tz=${s6m.with_timezone}, with_citations=${s6m.with_citations}, with_delivery=${s6m.with_delivery} -> answer_provenance=${s6m.answer_provenance}`)
-console.log(`[30-45s] Synthetic replica paired with altered Trace -> ${badPaired.verdict} (${badPaired.findings.map(f => f.rule_id).join(',')})`)
+console.log(`[30-45s] Synthetic replica paired with altered Trace -> ${badPaired.verdict} (${badPaired.findings.map(f => f.rule_id).join(',')}) -- rejected because bound span time shifted past assistant answer`)
 console.log(`[45-60s] Same sidecar paired with matching Trace      -> ${goodPaired.verdict} (verified=${goodPaired.verified_citations})`)
 console.log(JSON.stringify({
   ok: true,

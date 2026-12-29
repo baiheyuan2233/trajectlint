@@ -1,0 +1,513 @@
+{
+  "revision": "facf45600d625510b98222ec584a8c9ac59272a2",
+  "digest": "aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a",
+  "events": 1902,
+  "scanned": 3763,
+  "bytes": 87402892,
+  "changed": 136,
+  "rows_changed": 16,
+  "non_idempotent": 0,
+  "groups": {
+    "PATH+IP": 5,
+    "IP": 24,
+    "SECRET": 27,
+    "EMAIL": 59,
+    "PATH": 3,
+    "PATH+EMAIL+IP": 18
+  },
+  "fields": {
+    "content": 53,
+    "message": 13,
+    "extras": 70
+  },
+  "sample": [
+    {
+      "leaf": 132,
+      "field": "content",
+      "category": "PATH+IP",
+      "stratum_n": 1,
+      "sample_n": 1,
+      "label": null
+    },
+    {
+      "leaf": 1630,
+      "field": "content",
+      "category": "IP",
+      "stratum_n": 13,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1298,
+      "field": "content",
+      "category": "IP",
+      "stratum_n": 13,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1580,
+      "field": "content",
+      "category": "IP",
+      "stratum_n": 13,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1456,
+      "field": "content",
+      "category": "IP",
+      "stratum_n": 13,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1664,
+      "field": "content",
+      "category": "IP",
+      "stratum_n": 13,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1430,
+      "field": "content",
+      "category": "IP",
+      "stratum_n": 13,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1974,
+      "field": "content",
+      "category": "SECRET",
+      "stratum_n": 5,
+      "sample_n": 5,
+      "label": null
+    },
+    {
+      "leaf": 702,
+      "field": "content",
+      "category": "SECRET",
+      "stratum_n": 5,
+      "sample_n": 5,
+      "label": null
+    },
+    {
+      "leaf": 187,
+      "field": "content",
+      "category": "SECRET",
+      "stratum_n": 5,
+      "sample_n": 5,
+      "label": null
+    },
+    {
+      "leaf": 2274,
+      "field": "content",
+      "category": "SECRET",
+      "stratum_n": 5,
+      "sample_n": 5,
+      "label": null
+    },
+    {
+      "leaf": 2124,
+      "field": "content",
+      "category": "SECRET",
+      "stratum_n": 5,
+      "sample_n": 5,
+      "label": null
+    },
+    {
+      "leaf": 2272,
+      "field": "message",
+      "category": "SECRET",
+      "stratum_n": 7,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2125,
+      "field": "message",
+      "category": "SECRET",
+      "stratum_n": 7,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2122,
+      "field": "message",
+      "category": "SECRET",
+      "stratum_n": 7,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2275,
+      "field": "message",
+      "category": "SECRET",
+      "stratum_n": 7,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 188,
+      "field": "message",
+      "category": "SECRET",
+      "stratum_n": 7,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1972,
+      "field": "message",
+      "category": "SECRET",
+      "stratum_n": 7,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2195,
+      "field": "extras",
+      "category": "EMAIL",
+      "stratum_n": 22,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 921,
+      "field": "extras",
+      "category": "EMAIL",
+      "stratum_n": 22,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 981,
+      "field": "extras",
+      "category": "EMAIL",
+      "stratum_n": 22,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 721,
+      "field": "extras",
+      "category": "EMAIL",
+      "stratum_n": 22,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 724,
+      "field": "extras",
+      "category": "EMAIL",
+      "stratum_n": 22,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 714,
+      "field": "extras",
+      "category": "EMAIL",
+      "stratum_n": 22,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3393,
+      "field": "content",
+      "category": "EMAIL",
+      "stratum_n": 31,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1308,
+      "field": "content",
+      "category": "EMAIL",
+      "stratum_n": 31,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3403,
+      "field": "content",
+      "category": "EMAIL",
+      "stratum_n": 31,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1333,
+      "field": "content",
+      "category": "EMAIL",
+      "stratum_n": 31,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1640,
+      "field": "content",
+      "category": "EMAIL",
+      "stratum_n": 31,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3398,
+      "field": "content",
+      "category": "EMAIL",
+      "stratum_n": 31,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1315,
+      "field": "extras",
+      "category": "SECRET",
+      "stratum_n": 15,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2123,
+      "field": "extras",
+      "category": "SECRET",
+      "stratum_n": 15,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1973,
+      "field": "extras",
+      "category": "SECRET",
+      "stratum_n": 15,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2276,
+      "field": "extras",
+      "category": "SECRET",
+      "stratum_n": 15,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1365,
+      "field": "extras",
+      "category": "SECRET",
+      "stratum_n": 15,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3052,
+      "field": "extras",
+      "category": "SECRET",
+      "stratum_n": 15,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1866,
+      "field": "content",
+      "category": "PATH",
+      "stratum_n": 3,
+      "sample_n": 3,
+      "label": null
+    },
+    {
+      "leaf": 2166,
+      "field": "content",
+      "category": "PATH",
+      "stratum_n": 3,
+      "sample_n": 3,
+      "label": null
+    },
+    {
+      "leaf": 2016,
+      "field": "content",
+      "category": "PATH",
+      "stratum_n": 3,
+      "sample_n": 3,
+      "label": null
+    },
+    {
+      "leaf": 2197,
+      "field": "message",
+      "category": "EMAIL",
+      "stratum_n": 6,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2047,
+      "field": "message",
+      "category": "EMAIL",
+      "stratum_n": 6,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1894,
+      "field": "message",
+      "category": "EMAIL",
+      "stratum_n": 6,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2044,
+      "field": "message",
+      "category": "EMAIL",
+      "stratum_n": 6,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 1897,
+      "field": "message",
+      "category": "EMAIL",
+      "stratum_n": 6,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2194,
+      "field": "message",
+      "category": "EMAIL",
+      "stratum_n": 6,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2735,
+      "field": "extras",
+      "category": "IP",
+      "stratum_n": 11,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2740,
+      "field": "extras",
+      "category": "IP",
+      "stratum_n": 11,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3227,
+      "field": "extras",
+      "category": "IP",
+      "stratum_n": 11,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2798,
+      "field": "extras",
+      "category": "IP",
+      "stratum_n": 11,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2783,
+      "field": "extras",
+      "category": "IP",
+      "stratum_n": 11,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3461,
+      "field": "extras",
+      "category": "IP",
+      "stratum_n": 11,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3257,
+      "field": "extras",
+      "category": "PATH+EMAIL+IP",
+      "stratum_n": 18,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3343,
+      "field": "extras",
+      "category": "PATH+EMAIL+IP",
+      "stratum_n": 18,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3222,
+      "field": "extras",
+      "category": "PATH+EMAIL+IP",
+      "stratum_n": 18,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3405,
+      "field": "extras",
+      "category": "PATH+EMAIL+IP",
+      "stratum_n": 18,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3400,
+      "field": "extras",
+      "category": "PATH+EMAIL+IP",
+      "stratum_n": 18,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 2750,
+      "field": "extras",
+      "category": "PATH+EMAIL+IP",
+      "stratum_n": 18,
+      "sample_n": 6,
+      "label": null
+    },
+    {
+      "leaf": 3504,
+      "field": "extras",
+      "category": "PATH+IP",
+      "stratum_n": 4,
+      "sample_n": 4,
+      "label": null
+    },
+    {
+      "leaf": 3509,
+      "field": "extras",
+      "category": "PATH+IP",
+      "stratum_n": 4,
+      "sample_n": 4,
+      "label": null
+    },
+    {
+      "leaf": 3377,
+      "field": "extras",
+      "category": "PATH+IP",
+      "stratum_n": 4,
+      "sample_n": 4,
+      "label": null
+    },
+    {
+      "leaf": 3499,
+      "field": "extras",
+      "category": "PATH+IP",
+      "stratum_n": 4,
+      "sample_n": 4,
+      "label": null
+    }
+  ]
+}

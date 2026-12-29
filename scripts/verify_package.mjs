@@ -109,7 +109,7 @@ if (!existsSync(zipPath)) {
 const zipBytes = readFileSync(zipPath)
 const sha256 = createHash('sha256').update(zipBytes).digest('hex')
 
-const tmpDir = mkdtempSync(join(tmpdir(), 'trajectlint-pkg-check-'))
+const tmpDir = mkdtempSync(join(tmpdir(), 'trajectlint pkg check-'))
 try {
   unzipArchive(zipPath, tmpDir)
   // Per-file SHA256 verification (equivalent to review-fc266b7/zipcheck.py)

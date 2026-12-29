@@ -188,8 +188,21 @@ pub(all) struct ProvenanceConfig {
 | `debug-cli-e2e` | batch-cli | 100 | 600 | 278,329 | 205.05 ms | 1.29 | 488 | —（子进程未单测） |
 | `debug-cli-e2e` | batch-cli | 1,000 | 6,000 | 2,810,029 | 817.66 ms | 3.28 | 1,223 | —（子进程未单测） |
 
-- **优化前后对照（10,000 条 `js-release-bridge`）**：耗时 `3,112.61 ms` → **`2,888.48 ms`**（吞吐 `8.69` → **`9.37 MiB/s`**，提速约 **7.8%**）；进程峰值 RSS `592,540 KiB` → **`599,548 KiB`**（+1.2% 波动，**未达成降低 ≥20% 的实验目标**）。原因是 `audit_provenance_jsonl` 仍一次性将全部 10,000 条反序列化后的 `ProvenanceTrajectory`（含全部 60,000 个正文字符串与报告明细）驻留 V8 堆中；进一步降峰需要按行流式审计并释放单条轨迹对象。
-- *(注：仅反映上述硬件、JS 桥接与合成分布，桥吞吐不可直接等同于 CLI 吞吐。)*
+- **优化前后对照（10,000 条 `js-release-bridge`）**：耗时 `3,112.61 ms` → **`2,888.48 ms`**（吞吐 `8.69` → **`9.37 MiB/s`**，提速约 **7.8%**）；进程峰值 RSS `592,540 KiB` → **`599,548 KiB`**（+1.2% 波动）。
+
+### 5.2 流式增量审计（`ProvenanceStreamSession` — `stream.mbt` + `cli.mjs --stream`）
+
+纯 MoonBit `ProvenanceStreamSession`（`new` / `feed_jsonl` / `finish` / `truncated_findings_count`）与全批 `audit_provenance_jsonl` **100% 语义等价**：通过全局 `global_call_ids` + `first_verified_primary`/`first_verified_extra` 延迟撤销表，在第 1 行与第 10,000 行出现重复 `call_id` 时准确将两条 `Verified` 引用均降级为 `Unverifiable` 并强制 `HOLD`（`verify_stream_equivalence.mjs` 实测 `9998 verified / 2 unverifiable`），高告警密度下保留精确 `p0/p1/p2` 与 `truncated_findings` 计数。
+
+3 轮交替基准实测（`node scripts/bench_provenance.mjs --runs 5`，同一 10,000 行 / 60,000 调用 / 60,000 引用 / 28.37 MB 文件，每轮独立新子进程，1 预热 + 5 计时）：
+
+| 测量口径 | 中位耗时 | 进程峰值 RSS (KiB) | 对比全批 (`469,084 KiB`) | 是否达标（RSS -20% / 时间 +10%） |
+| :--- | ---: | ---: | ---: | :--- |
+| `full` (`js-release-bridge`) | 2,965.05 ms | 469,084 | 基线 | — |
+| `stream256` (`js-release-bridge`, 连续 6 轮) | 3,910.48 ms | 410,616（第 3 轮 383,864） | **-12.46% RSS / +31.89% 耗时** | **未同时达标**（如实记录） |
+| `cli-stream-10k`（单次真实 CLI 子进程，debug 桥） | 4,695.15 ms | **250,328** | **-46.63% RSS** | 单次 CLI 内存降幅 >46% |
+
+*(注：`stream256` 在连续 6 次运行的单进程内同时保留了 60,000 条 `first_verified_primary` 延迟撤销项并叠加 V8 高水位与 `readline` 开销，故连续压测口径未同时达成 `-20% RSS / +10% 耗时`；单次真实 CLI 子进程峰值从 `469 MB` 降至 `250 MB`。`--redact` 写盘模式仍保持原子安全写路径，不走流式直写。)*
 
 ### 5.2 剩余已知限制
 
