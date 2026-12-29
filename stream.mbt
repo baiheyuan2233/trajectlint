@@ -18,6 +18,8 @@
 pub struct ProvenanceStreamSession {
   config : ProvenanceConfig
   base_only : Bool
+  publishable_strict : Bool
+  clean_id_cache : Map[String, Bool]
   max_findings : Int32
   mut line_no : Int32
   pending_parts : Array[String]
@@ -78,6 +80,8 @@ pub fn ProvenanceStreamSession::new(
   {
     config,
     base_only: false,
+    publishable_strict: false,
+    clean_id_cache: Map([]),
     max_findings,
     line_no: 0,
     pending_parts: [],
@@ -143,6 +147,22 @@ pub fn ProvenanceStreamSession::new_base(
 }
 
 ///|
+/// Create a strict publishable single-pass streaming session (1:1 parity with `cli.mjs --stream --provenance-strict`).
+/// Enforces field allowlists, clean identifiers, Int32 bounds, and all-key duplicate JSON rejection natively in MoonBit.
+pub fn ProvenanceStreamSession::new_publishable(
+  config~ : ProvenanceConfig = ProvenanceConfig::strict(),
+  max_findings~ : Int32 = 2000,
+) -> ProvenanceStreamSession {
+  {
+    ..ProvenanceStreamSession::new(
+      config={ ..config, strict_provenance: true, },
+      max_findings~,
+    ),
+    publishable_strict: true,
+  }
+}
+
+///|
 /// Create a B2 Pass-2 streaming session with an exact pre-scanned duplicate `call_id` set
 /// bound to a 128-bit raw input snapshot digest + length.
 /// `finish()` refuses to return ANY report or statistics if Pass-2 bytes differ from Pass 1.
@@ -153,6 +173,7 @@ pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(
   exp_snap_h2 : UInt64,
   config~ : ProvenanceConfig = ProvenanceConfig::strict(),
   max_findings~ : Int32 = 2000,
+  publishable_strict~ : Bool = false,
 ) -> ProvenanceStreamSession {
   let kd : Map[String, Bool] = Map([])
   for i = 0; i < known_dups.length(); i = i + 1 {
@@ -160,6 +181,7 @@ pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(
   }
   {
     ..ProvenanceStreamSession::new(config~, max_findings~),
+    publishable_strict,
     known_dup_mode: true,
     known_dup_set: kd,
     expect_snapshot: true,
@@ -227,6 +249,7 @@ fn ProvenanceStreamSession::release_indexes(
   self.edge_fidx.clear()
   self.edge_skew_fidx.clear()
   self.findings_removed.clear()
+  self.clean_id_cache.clear()
 }
 
 ///|
@@ -416,10 +439,22 @@ fn ProvenanceStreamSession::process_line(
     return Ok(())
   }
 
-  let pt = match parse_provenance_trajectory_json(trimmed) {
-    Ok(v) => v
-    Err(e) =>
-      return Err(self.poison("line " + self.line_no.to_string() + ": " + e))
+  let pt = if self.publishable_strict {
+    match
+      parse_publishable_trajectory_json(
+        trimmed,
+        clean_id_cache=self.clean_id_cache,
+      ) {
+      Ok(v) => v
+      Err(e) =>
+        return Err(self.poison("line " + self.line_no.to_string() + ": " + e))
+    }
+  } else {
+    match parse_provenance_trajectory_json(trimmed) {
+      Ok(v) => v
+      Err(e) =>
+        return Err(self.poison("line " + self.line_no.to_string() + ": " + e))
+    }
   }
   let traj = pt.trajectory
   let prov = pt.provenance

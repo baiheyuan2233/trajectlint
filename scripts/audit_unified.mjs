@@ -83,16 +83,15 @@ try {
 
   let report, exitCode
   if (format === 'trajectlint') {
-    const {audit_provenance, redact} = await loadBridgeCandidates('bridges/trajectlint.mjs', [
+    const {audit_publishable, audit_provenance, redact} = await loadBridgeCandidates('bridges/trajectlint.mjs', [
       '../_build/js/release/build/cmd/bridge/bridge.js',
       '../_build/js/debug/build/cmd/bridge/bridge.js',
     ])
     const {createTrajectlintValidator} = await loadSharedValidator()
     const validator = createTrajectlintValidator(redact)
-    // Shared strict schema, Int32 bound, identifier privacy, and pre-parse duplicate JSON key check.
     const cleanInput = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
     validator.validateJsonlText(cleanInput)
-    const out = audit_provenance(cleanInput, true)
+    const out = typeof audit_publishable === 'function' ? audit_publishable(cleanInput) : audit_provenance(cleanInput, true)
     if (!out) throw new Error('trajectlint rejected input')
     report = {format, action: 'read_only_audit', ...JSON.parse(out)}
     exitCode = report.verdict === 'GO' ? 0 : 1

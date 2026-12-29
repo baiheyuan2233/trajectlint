@@ -28,6 +28,15 @@ pub fn audit_provenance(input : String, strict : Bool) -> String {
 }
 
 ///|
+#export_name("audit_publishable")
+pub fn audit_publishable(input : String) -> String {
+  match @lib.audit_publishable_jsonl(input) {
+    Ok(r) => @lib.render_provenance_json(r)
+    Err(_) => ""
+  }
+}
+
+///|
 let stream_sessions : Map[Int32, (@lib.ProvenanceStreamSession, Bool)] = Map([])
 
 ///|
@@ -44,6 +53,18 @@ pub fn stream_begin(strict : Bool) -> Int32 {
     @lib.ProvenanceConfig::default()
   }
   stream_sessions.set(h, (@lib.ProvenanceStreamSession::new(config=cfg), false))
+  h
+}
+
+///|
+#export_name("stream_begin_publishable")
+pub fn stream_begin_publishable() -> Int32 {
+  let h = stream_next_handle.val
+  stream_next_handle.val = h + 1
+  stream_sessions.set(
+    h,
+    (@lib.ProvenanceStreamSession::new_publishable(), false),
+  )
   h
 }
 
@@ -160,6 +181,15 @@ pub fn b2_begin(strict : Bool) -> Int32 {
     @lib.ProvenanceConfig::default()
   }
   b2_sessions.set(h, @lib.B2TwoPassSession::new(config=cfg))
+  h
+}
+
+///|
+#export_name("b2_begin_publishable")
+pub fn b2_begin_publishable() -> Int32 {
+  let h = stream_next_handle.val
+  stream_next_handle.val = h + 1
+  b2_sessions.set(h, @lib.B2TwoPassSession::new_publishable())
   h
 }
 

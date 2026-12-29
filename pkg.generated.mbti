@@ -3,6 +3,7 @@ package "baiheyuan2233/trajectlint"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -11,6 +12,8 @@ pub fn audit_jsonl(String, config? : AuditConfig) -> Result[AuditReport, String]
 pub fn audit_provenance_jsonl(String, config? : ProvenanceConfig) -> Result[ProvenanceAuditReport, String]
 
 pub fn audit_provenance_trajectories(Array[ProvenanceTrajectory], config? : ProvenanceConfig) -> ProvenanceAuditReport
+
+pub fn audit_publishable_jsonl(String, config? : ProvenanceConfig) -> Result[ProvenanceAuditReport, String]
 
 pub fn audit_trajectories(Array[Trajectory], config? : AuditConfig) -> AuditReport
 
@@ -58,6 +61,8 @@ pub fn parse_provenance_jsonl(String) -> Result[Array[ProvenanceTrajectory], Str
 
 pub fn parse_provenance_trajectory_json(String) -> Result[ProvenanceTrajectory, String]
 
+pub fn parse_publishable_trajectory_json(String, clean_id_cache? : Map[String, Bool]) -> Result[ProvenanceTrajectory, String]
+
 pub fn parse_trajectory_json(String) -> Result[Trajectory, String]
 
 pub fn redact_sensitive(String, allowed_domains? : Array[String]) -> String
@@ -75,6 +80,8 @@ pub fn scan_line_call_ids(String, Array[String]) -> Unit
 pub fn scan_line_call_ids_checked(String, Array[String]) -> Result[Unit, String]
 
 pub fn utf8_byte_len(String) -> Int32
+
+pub fn validate_publishable_json_obj(Map[String, @json.Json], clean_id_cache? : Map[String, Bool]) -> Result[Unit, String]
 
 // Errors
 
@@ -126,6 +133,7 @@ pub(all) struct AuditReport {
 
 pub struct B2TwoPassSession {
   config : ProvenanceConfig
+  publishable_strict : Bool
   max_findings : Int32
   mut phase : Int32
   mut failed_err : String?
@@ -147,6 +155,7 @@ pub fn B2TwoPassSession::feed_pass1(Self, String) -> Result[Unit, String]
 pub fn B2TwoPassSession::feed_pass2(Self, String) -> Result[Unit, String]
 pub fn B2TwoPassSession::finish(Self) -> Result[(ProvenanceAuditReport, Int32), String]
 pub fn B2TwoPassSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
+pub fn B2TwoPassSession::new_publishable(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum CallExecutionMode {
@@ -241,6 +250,8 @@ pub(all) enum ProvenanceStatus {
 pub struct ProvenanceStreamSession {
   config : ProvenanceConfig
   base_only : Bool
+  publishable_strict : Bool
+  clean_id_cache : Map[String, Bool]
   max_findings : Int32
   mut line_no : Int32
   pending_parts : Array[String]
@@ -293,8 +304,9 @@ pub fn ProvenanceStreamSession::feed_jsonl(Self, String) -> Result[Unit, String]
 pub fn ProvenanceStreamSession::finish(Self) -> Result[ProvenanceAuditReport, String]
 pub fn ProvenanceStreamSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_base(config? : AuditConfig, max_findings? : Int32) -> Self
+pub fn ProvenanceStreamSession::new_publishable(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_with_known_dups(Array[String], config? : ProvenanceConfig, max_findings? : Int32) -> Self
-pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(Array[String], Int64, UInt64, UInt64, config? : ProvenanceConfig, max_findings? : Int32) -> Self
+pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(Array[String], Int64, UInt64, UInt64, config? : ProvenanceConfig, max_findings? : Int32, publishable_strict? : Bool) -> Self
 pub fn ProvenanceStreamSession::truncated_findings_count(Self) -> Int32
 
 #derive(Eq, @debug.Debug)

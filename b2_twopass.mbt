@@ -421,6 +421,7 @@ pub fn b2_find_duplicate_call_ids_jsonl(jsonl : String) -> Array[String] {
 /// Incremental streaming two-pass B2 session with strict snapshot binding across Pass 1 and Pass 2.
 pub struct B2TwoPassSession {
   config : ProvenanceConfig
+  publishable_strict : Bool
   max_findings : Int32
   mut phase : Int32 // 1 = pass1, 2 = pass2, 3 = finished, -1 = failed/aborted
   mut failed_err : String?
@@ -444,6 +445,7 @@ pub fn B2TwoPassSession::new(
 ) -> B2TwoPassSession {
   {
     config,
+    publishable_strict: false,
     max_findings,
     phase: 1,
     failed_err: None,
@@ -458,6 +460,22 @@ pub fn B2TwoPassSession::new(
     dup_set: Map([]),
     dup_list: [],
     pass2_sess: None,
+  }
+}
+
+///|
+/// Create a strict publishable two-pass B2 session with snapshot verification and full
+/// CLI-parity schema, clean-ID, and all-key duplicate JSON rejection natively in MoonBit.
+pub fn B2TwoPassSession::new_publishable(
+  config~ : ProvenanceConfig = ProvenanceConfig::strict(),
+  max_findings~ : Int32 = 2000,
+) -> B2TwoPassSession {
+  {
+    ..B2TwoPassSession::new(
+      config={ ..config, strict_provenance: true, },
+      max_findings~,
+    ),
+    publishable_strict: true,
   }
 }
 
@@ -657,6 +675,7 @@ pub fn B2TwoPassSession::begin_pass2(
     self.p1_h2,
     config=self.config,
     max_findings=self.max_findings,
+    publishable_strict=self.publishable_strict,
   )
   self.dup_list.clear()
   self.pass2_sess = Some(p2)

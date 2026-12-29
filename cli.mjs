@@ -23,7 +23,7 @@ function resolveBridgeUrl() {
   throw new Error('trajectlint JS bridge not found')
 }
 
-let bridge, audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish, stream_begin_base
+let bridge, audit, audit_provenance, audit_publishable, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
 let validator
 
 function time(ns) {
@@ -92,7 +92,9 @@ async function runStream(file, provenance, strict) {
   if (!provenance && !stream_begin_base) {
     throw new Error('JS bridge does not export stream_begin_base required for default --stream mode')
   }
-  const handle = provenance ? stream_begin(strict) : stream_begin_base()
+  const handle = !provenance
+    ? stream_begin_base()
+    : (strict && stream_begin_publishable ? stream_begin_publishable() : stream_begin(strict))
   const decoder = new TextDecoder('utf-8', {fatal: true})
   const inputStream = file === '-' ? process.stdin : createReadStream(file)
   const pendingParts = []
@@ -195,7 +197,9 @@ async function run(args) {
     for (const row of rows) validator.validateRow(row)
   }
   const runAudit = jsonl => {
-    const out = provenance ? audit_provenance(jsonl, strict) : audit(jsonl)
+    const out = !provenance
+      ? audit(jsonl)
+      : (strict && audit_publishable ? audit_publishable(jsonl) : audit_provenance(jsonl, strict))
     requireValid(out !== '')
     return JSON.parse(out)
   }
@@ -215,6 +219,8 @@ async function run(args) {
 try {
   bridge = await import(resolveBridgeUrl())
   ;({audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish} = bridge)
+  audit_publishable = typeof bridge.audit_publishable === 'function' ? bridge.audit_publishable : null
+  stream_begin_publishable = typeof bridge.stream_begin_publishable === 'function' ? bridge.stream_begin_publishable : null
   stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
   validator = createTrajectlintValidator(redact)
   const result = await run(process.argv.slice(2))

@@ -6,11 +6,15 @@ pub fn audit(String) -> String
 
 pub fn audit_provenance(String, Bool) -> String
 
+pub fn audit_publishable(String) -> String
+
 pub fn b2_abort(Int32) -> Unit
 
 pub fn b2_begin(Bool) -> Int32
 
 pub fn b2_begin_pass2(Int32) -> String
+
+pub fn b2_begin_publishable() -> Int32
 
 pub fn b2_feed_pass1(Int32, String) -> String
 
@@ -29,6 +33,8 @@ pub fn stream_abort(Int32) -> Unit
 pub fn stream_begin(Bool) -> Int32
 
 pub fn stream_begin_base() -> Int32
+
+pub fn stream_begin_publishable() -> Int32
 
 pub fn stream_feed(Int32, String) -> String
 

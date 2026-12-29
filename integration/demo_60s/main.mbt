@@ -61,11 +61,10 @@ fn main {
     abort("Beat 3 failed: expected legacy GO 100")
   }
 
-  // Beat 4 (32-48s): Strict answer-level provenance HOLDs on future evidence
-  let strict_bad = match
-    @tl.audit_provenance_jsonl(bad_jsonl, config=@tl.ProvenanceConfig::strict()) {
+  // Beat 4 (32-48s): Strict publishable answer-level provenance HOLDs on future evidence
+  let strict_bad = match @tl.audit_publishable_jsonl(bad_jsonl) {
     Ok(r) => r
-    Err(e) => abort("audit_provenance_jsonl(bad) failed: " + e)
+    Err(e) => abort("audit_publishable_jsonl(bad) failed: " + e)
   }
   let mut future_loc = ""
   let mut future_msg = ""
@@ -90,14 +89,10 @@ fn main {
     abort("Beat 4 failed: unexpected strict provenance result")
   }
 
-  // Beat 5 (48-60s): Fixed trajectory passes strict provenance GO (100/100)
-  let strict_fixed = match
-    @tl.audit_provenance_jsonl(
-      fixed_jsonl,
-      config=@tl.ProvenanceConfig::strict(),
-    ) {
+  // Beat 5 (48-60s): Fixed trajectory passes strict publishable provenance GO (100/100)
+  let strict_fixed = match @tl.audit_publishable_jsonl(fixed_jsonl) {
     Ok(r) => r
-    Err(e) => abort("audit_provenance_jsonl(fixed) failed: " + e)
+    Err(e) => abort("audit_publishable_jsonl(fixed) failed: " + e)
   }
   if !(strict_fixed.verdict is @tl.Verdict::Go) ||
     strict_fixed.score != 100 ||
