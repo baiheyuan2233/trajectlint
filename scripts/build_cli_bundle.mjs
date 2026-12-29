@@ -24,6 +24,8 @@ const SOURCES = [
   ['cli.mjs', 'cli.mjs'],
   ['trajectlint_validate.mjs', 'trajectlint_validate.mjs'],
   ['scripts/audit_unified.mjs', 'audit_unified.mjs'],
+  ['examples/future_evidence.jsonl', 'examples/future_evidence.jsonl'],
+  ['examples/future_evidence_fixed.jsonl', 'examples/future_evidence_fixed.jsonl'],
   ['_build/js/release/build/cmd/bridge/bridge.js', 'bridges/trajectlint.mjs'],
   ['integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js', 'bridges/moon_trace.mjs'],
   ['integration/_build/js/release/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js', 'bridges/openhands.mjs'],
@@ -44,9 +46,12 @@ if (existsSync(zipPath)) rmSync(zipPath, {force: true})
 const stage = mkdtempSync(join(tmpdir(), 'tl-cli-bundle-'))
 try {
   mkdirSync(join(stage, 'bridges'), {recursive: true})
+  mkdirSync(join(stage, 'examples'), {recursive: true})
   const fileHashes = {}
   for (const [src, dst] of SOURCES) {
-    const data = readFileSync(src)
+    // Normalize CRLF -> LF on all text entries for cross-OS deterministic zip SHA-256.
+    const rawText = readFileSync(src, 'utf8').replace(/\r\n/g, '\n')
+    const data = Buffer.from(rawText, 'utf8')
     writeFileSync(join(stage, dst), data)
     fileHashes[dst] = createHash('sha256').update(data).digest('hex')
   }
@@ -66,11 +71,23 @@ try {
 
 > Local offline CLI distribution archive — **separate** from the pure MoonBit library package on Mooncakes (\`baiheyuan2233/trajectlint@${ver}\`). These JS/MJS bundles are **NOT** included in the Mooncakes library archive.
 
-## Runtime Requirement
-- Node.js >= 20 (tested on ${nodeVer}; Node 20 runtime not verified locally when absent)
-- Zero npm dependencies, zero network access required, read-only by default.
+## Runtime Requirement & Verification Status
+- Declared: \`Node.js >= 20\` (zero npm dependencies, zero network access required, read-only by default).
+- Locally verified on: **${nodeVer}** (Node 20 runtime is **NOT** locally verified when absent).
 - Works identically under parent \`"type": "commonjs"\`, \`"type": "module"\`, or no \`package.json\`:
-  all three MoonBit JS release bridges are shipped as \`.mjs\` alongside an explicit \`package.json\` (\`"type": "module"\`).
+  all three MoonBit JS release bridges are shipped as \`.mjs\` alongside an explicit \`package.json\` (\`"type": "module"\`) and shared validator \`trajectlint_validate.mjs\`.
+
+## Zero-Repo Quickstart (run inside this unpacked directory)
+\`\`\`sh
+# 1. Future-evidence trajectory -> exit 1 (HOLD, R08-FUTURE-EVIDENCE)
+node cli.mjs --provenance-strict --stream examples/future_evidence.jsonl
+
+# 2. Fixed early-evidence control -> exit 0 (GO)
+node cli.mjs --provenance-strict --stream examples/future_evidence_fixed.jsonl
+
+# 3. Conflicting duplicate call_ids via stdin -> exit 2 (structured JSON stderr)
+echo '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"a","citations":[{"claim_id":"c","call_ids":["a"],"call_ids":["b"],"role":"supporting"}]}]}' | node audit_unified.mjs --format trajectlint -
+\`\`\`
 
 ## Usage (works from ANY working directory)
 - \`node cli.mjs [--stream] [--provenance|--provenance-strict] FILE|-\`
@@ -80,7 +97,10 @@ try {
 ## Exit Codes
 - \`0\`: \`GO\` (and \`publishable=true\` when source privacy/coverage applies)
 - \`1\`: \`HOLD\` / \`INCOMPLETE\` / \`UNAUDITABLE\` (always emits valid JSON on stdout)
-- \`2\`: Invalid arguments, incompatible flag combo, schema/identifier privacy rejection, missing bridge, or parse/I/O error (structured JSON on stderr; zero raw paths or sentinels)
+- \`2\`: Invalid arguments, incompatible flag combo, schema/identifier privacy rejection, duplicate JSON key (same object), missing bridge, or parse/I/O error (structured JSON on stderr; zero raw paths or sentinels)
+
+## Integrity Note
+- \`manifest.json\` provides a **local self-check SHA-256 table** only — it is **NOT** cryptographic provenance or a signed supply-chain attestation.
 
 ## Known Limitations
 - Answer-level provenance verifies call existence, availability timestamps, execution mode, and retry recovery chains — NOT semantic entailment.

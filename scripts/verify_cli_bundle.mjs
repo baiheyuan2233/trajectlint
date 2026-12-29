@@ -159,6 +159,19 @@ try {
   try { verifyManifestHashes(flipDir) } catch { threwManifest = true }
   assert(threwManifest, 'manifest verifier must fail on corrupt manifest.json')
 
+  // 3. Verbatim zero-repo quickstart commands executed inside unpacked bundle directory
+  const qsDir = join(baseDir, 'quickstart_unpacked')
+  unzip(zipPath, qsDir)
+  assert(existsSync(join(qsDir, 'examples/future_evidence.jsonl')), 'bundled future_evidence.jsonl missing')
+  assert(existsSync(join(qsDir, 'examples/future_evidence_fixed.jsonl')), 'bundled future_evidence_fixed.jsonl missing')
+  const qsHold = spawnSync(process.execPath, ['cli.mjs', '--provenance-strict', '--stream', 'examples/future_evidence.jsonl'], {cwd: qsDir, env: envClean, encoding: 'utf8'})
+  assert(qsHold.status === 1 && JSON.parse(qsHold.stdout).verdict === 'HOLD', `quickstart future failed: ${qsHold.status}`)
+  const qsGo = spawnSync(process.execPath, ['cli.mjs', '--provenance-strict', '--stream', 'examples/future_evidence_fixed.jsonl'], {cwd: qsDir, env: envClean, encoding: 'utf8'})
+  assert(qsGo.status === 0 && JSON.parse(qsGo.stdout).verdict === 'GO', `quickstart fixed failed: ${qsGo.status}`)
+  const dupStdin = '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"a","citations":[{"claim_id":"c","call_ids":["a"],"call_ids":["b"],"role":"supporting"}]}]}'
+  const qsDup = spawnSync(process.execPath, ['audit_unified.mjs', '--format', 'trajectlint', '-'], {cwd: qsDir, env: envClean, input: dupStdin, encoding: 'utf8'})
+  assert(qsDup.status === 2 && !qsDup.stdout.trim() && JSON.parse(qsDup.stderr).error, `quickstart dup failed: ${qsDup.status}`)
+
   console.log(JSON.stringify({
     ok: true,
     bundle: manifestRef.bundle,
@@ -167,6 +180,7 @@ try {
     files_verified: Object.keys(manifestRef.files_sha256).length,
     matrix_checks_passed: matrixChecks,
     tamper_checks_passed: 5,
+    quickstart_checks_passed: 3,
   }))
 } finally {
   rmSync(baseDir, {recursive: true, force: true})

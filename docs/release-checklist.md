@@ -7,7 +7,8 @@
 
 - [x] `moon check --deny-warn` passes at candidate commit SHA
 - [x] `moon fmt` produces zero diff across `*.mbt`
-- [x] `moon test` passes on all 6 WASM/JS targets (`wasm-gc`, `js`, `wasm` × debug & `--release`) — **71/71**
+- [x] `moon test` passes on all 6 WASM/JS targets (`wasm-gc`, `js`, `wasm` × debug & `--release`) — **72/72**
+- [x] Authoritative acceptance manifest generated: `docs/acceptance-manifest.json` (`verify_parity` **290/290**, `verify_stress_equiv` **14/14**, `verify_openhands_leaf_order` 0 mismatches, `verify_openhands_review` **24/24**, `verify_cli_bundle` 36 matrix + 5 tamper + 3 verbatim zero-repo quickstart)
 - [x] Ubuntu Native CI (`native-ubuntu` job in GitHub Actions) passes `moon test --target native` and `moon test --target native --release`
 - [x] `node --test cli.test.mjs` passes — **11/11**
 - [x] `node scripts/verify_external.mjs` passes — **13/13** (8 review suites **106/108**, only declared `R02`/`R03`, 0 residual, 0 echo)

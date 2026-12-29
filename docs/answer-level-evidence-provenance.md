@@ -233,7 +233,31 @@ pub(all) struct ProvenanceConfig {
   - **B1 双峰诊断（临时脚本，各 4 个独立进程）**：`--hash-seed=11` 为 `1,643..1,722 ms`、`--hash-seed=22` 为 `1,650..1,702 ms`、关闭并发重编译 (`--no-concurrent-recompilation`) 为 `1,984..2,031 ms`（慢约 340 ms）。优化后样本内未再出现双峰分离，因此**不将**历史双峰单一归因于哈希种子。
   - **5 类压力等价校验**：`all_unique_2000`、`dup_20pct`、`long_256_ids`、`single_traj_2000_calls`、`last_line_reverses_first` 在 Full / B1 / B2 上 **5/5 完全一致**。
 
-### 5.4 剩余已知限制
+### 5.4 响应 `review-a9761f8`：公开流式 API 行为矩阵、统一终点基准与 1k/10k/50k 规模曲线
+
+- **流式 API 职责与迁移**：
+  - 默认流式入口：`ProvenanceStreamSession::new`（单遍，适用于 stdin 等不可重读输入）。
+  - 可重读两遍推荐入口：`B2TwoPassSession`（自动扫描重复 `call_id` + 128 位快照绑定，调用方无需手工维护重复集合）。
+  - `ProvenanceStreamSession::new_with_known_dups`：标记为受信低层无快照构造器（计划于 `v0.3.0` 弃用/移除）；传入过期或不完整集合可能静默失真。
+- **状态机与释放行为矩阵**：
+
+| 场景 | `ProvenanceStreamSession` (B1) | `B2TwoPassSession` (B2) |
+| :--- | :--- | :--- |
+| 两遍不同分块（如 `8,191` / `32,767`） | 不适用（单遍） | **支持**（快照哈希按全局偏移累计，与分块边界无关） |
+| Pass-2 字节篡改/截断/等长替换 | 不适用 | `finish()` 返回 `Err`，零可用统计 |
+| 空输入 | `finish()` 发 `R00-EMPTY-DATASET` (`HOLD`) | `finish()` 发 `R00-EMPTY-DATASET` (`HOLD`) |
+| `abort()` / `poison()` / `finish()` | 立即清空索引与缓冲（幂等 `abort`） | 立即清空 `seen_buckets`、索引与缓冲 |
+| 重复调用 `finish()` | 返回 `Err("stream session already finished")`，不可重用 | 返回 `Err`，不可重用 |
+| 报告 `findings` 顺序 | 不承诺与 Full 顺序一致（多重集/分数/计数/守恒严格一致） | 同左 |
+
+- **统一终点（`after_JSON_parse_all_modes`）四对平衡基准（空闲执行，未舍入比值判门槛，详见 [`docs/bench-a9761f8-summary.json`](bench-a9761f8-summary.json)）**：
+  - `A (full)`：`1,590.86 ms`（上中位 `1,592.85`），`503,984 KiB`（逐轮 `[503728, 377364, 504240, 504572]`，波动 `127,208 KiB` — 不将单次降幅写成稳定保证）。
+  - `B (B1 byte:65536)`：**`1,421.20 ms`（`-10.66%`）**，**`283,482 KiB`（`-43.75%`，波动 `1,244 KiB`）** — **`4/4` 对达标**。
+  - `C (B2 b2-stream)`：**`1,657.23 ms`（`+4.17%`）**，**`252,758 KiB`（`-49.85%`，波动 `42,788 KiB`）** — **`4/4` 对达标**。
+- **1k / 10k / 50k 规模与重复率资源曲线（预算 `1,536 MiB`，详见 [`docs/scale-curve-summary.json`](scale-curve-summary.json)）**：
+  - 50,000 行：`B1` 为 `1,697..1,718 ms / 140.8..142.0 MiB`；`B2` 为 `1,927..1,976 ms / 137.9..138.8 MiB`。`max_findings=2000` 严格限制报告内存，同时保留精确 `p0_count`（5% 重复 `4,995`，20% 重复 `19,980`）。
+
+### 5.5 剩余已知限制
 
 - 仅验证**调用存在性、可用时间、执行模式与重试恢复链**，不验证语义支持关系或事实真伪。
 - `parse_provenance_trajectory_json` 目前会二次调用 `@json.parse`（一次经 `parse_trajectory_json`，一次提取增量字段），解析仍为 $O(N)$ 但存在约 2× 常数开销，后续可合并为单次 AST 解析。
