@@ -27,8 +27,33 @@ fn main {
   }
 
   // Demo 3: Context-aware redaction preserving RFC section numbers & versions
-  let sample = "RFC 9110 Section 5.3.2.1 (Chrome/132.0.6793.0) failed for client 203.0.113.42 at C:\\Users\\dev\\logs"
+  let sample = "RFC 9110 Section 5.3.2.1 (Chrome/132.0.6793.0, editor@ietf.org) failed for 203.0.113.42 (alice@gmail.com) at C:\\Users\\dev\\logs"
   println("[Demo 3: Context-Aware Redaction]")
   println("Before: " + sample)
   println("After : " + @lib.redact_sensitive(sample))
+
+  // Demo 4: Structured JSON Report + Dataset Telemetry Stats
+  match @lib.parse_jsonl(clean_jsonl) {
+    Ok(trajs) => {
+      let stats = @lib.compute_stats(trajs)
+      let report = @lib.audit_trajectories(trajs)
+      println("\n[Demo 4: Dataset Telemetry & JSON Output]")
+      println(
+        "Stats : trajectories=" +
+        stats.trajectory_count.to_string() +
+        ", user_turns=" +
+        stats.effective_user_turns.to_string() +
+        ", success=" +
+        stats.success_calls.to_string() +
+        ", failed=" +
+        stats.failed_calls.to_string() +
+        ", unique_domains=" +
+        stats.unique_domains.to_string() +
+        ", avg_latency_ms=" +
+        stats.avg_call_latency_ms.to_string(),
+      )
+      println("JSON  : " + @lib.render_json(report))
+    }
+    Err(e) => println("Demo 4 error: " + e)
+  }
 }
