@@ -1,307 +1,216 @@
 # Answer-level Evidence Provenance（回答级证据追溯）技术设计规范
 
-> **状态说明**：**Phase 2 技术设计文档 — 规划中（Planned），在 `v0.2.0` 中尚未实现。**  
-> 本规范用于指导下一阶段纯 MoonBit 原生实现。所有新增规则、类型与复杂度分析均对照当前 `v0.2.0` 架构（`types.mbt` / `parser.mbt` / `auditor.mbt` / `reporter.mbt`）与黑客松四个历史评分维度制定，不宣称已完成编码或达到官方获奖线。
+> **状态说明**：**Phase 2 已实现并已验证（纯 MoonBit 原生实现于 `provenance.mbt`，`auditor.mbt` `R05-STATUS-CONFLICT` 已优化至 $O(C)$，零破坏旧公共 API）。**  
+> 本规范对照黑客松四个历史评分维度制定，目标为冲击季度一等奖（内部 90/100 目标，不声称已达到官方获奖线）。
 
 ---
 
-## 1. 动机与范围边界
+## 1. 动机与核心反例
 
-### 1.1 当前 `v0.2.0` 的结构性盲区
+### 1.1 `v0.2.0` 的跨轮未来证据盲区
 
-`v0.2.0` 的 `R02-ORPHAN-REF` 只检查**轨迹级** `Trajectory.referenced_call_ids` 是否出现在同轨迹的任意工具调用集合中，而 `R01-AFTER-ASSISTANT` 只检查**同一轮内**工具调用的 `finished_at <= turn.timestamp`。这会导致一个关键的跨轮因果漏检：
+`v0.2.0` 的 `R02-ORPHAN-REF` 只检查**轨迹级** `Trajectory.referenced_call_ids` 是否出现在同轨迹任意工具调用中；`R01-AFTER-ASSISTANT` 只检查**同一轮内**调用的 `finished_at <= turn.timestamp`。
+
+考虑如下最小两轮反例：
 
 ```text
-Turn 1 (user,      10:00:00Z): 请查一下 A 和 B 的结果。
-Turn 2 (assistant, 10:00:04Z): 结论是 X。（引用 call_b）
-Turn 3 (user,      10:00:10Z): 继续。
-Turn 4 (assistant, 10:00:15Z): 已补充。（执行 call_b: 10:00:11Z → 10:00:13Z）
+Turn 1 (user,      10:00:00Z): 请查一下 docs A 和 docs B。
+Turn 2 (assistant, 10:00:04Z): 根据 docs B 得出结论 X。（回答级引用: call_2；本轮执行 call_1: 10:00:01Z→10:00:03Z）
+Turn 3 (user,      10:00:10Z): 继续补充。
+Turn 4 (assistant, 10:00:15Z): 已补充。（本轮执行 call_2: 10:00:11Z→10:00:13Z）
+referenced_call_ids: ["call_1", "call_2"]
 ```
 
-在 `v0.2.0` 中：
-- `call_b` 全局存在 → `R02-ORPHAN-REF` **放行**。
-- Turn 4 内 `10:00:11Z <= 10:00:13Z <= 10:00:15Z` → `R01-AFTER-ASSISTANT` **放行**。
-- 实际语义矛盾：Turn 2 的回答在 `10:00:04Z` 就引用了 `10:00:13Z` 才完成的 `call_b`（**未来证据引用 / Future Evidence Violation**）。
+- **旧版 `v0.2.0` 结果**：`call_1` 与 `call_2` 全局存在，且各自所在轮内时间均合法 → **`GO (100/100)`**（误放行）。
+- **Phase 2 严格模式结果**：Turn 2 的回答（`10:00:04Z`）引用了 `10:00:13Z` 才可用的 `call_2` → **`HOLD`**，定位至 `turn[2].citations[1].call[1]`，规则 `R08-FUTURE-EVIDENCE`（P0），明确给出可用时间晚于回答时间 `9000 ms` 且来自后续轮次。
+- **正对照**：Turn 4（`10:00:15Z`）引用 Turn 2 已交付的 `call_1`（`10:00:03Z`）→ **`Verified` / `GO`**。
 
 ### 1.2 职责边界与非承诺
 
 | 维度 | `trajectlint` Phase 2（本规范） | 同账号 `TraceCheck` |
 | :--- | :--- | :--- |
-| 核心判定对象 | 每条回答（或声明）所引用工具调用的**存在性、可用时间、执行状态与重试恢复链** | 引文字符串是否逐字出现在同一次运行先前打开的快照 **UTF-8 字节区间** 内 |
-| 不承诺的能力 | **不证明**事实正确性、语义蕴含（entailment）、模型内部确实“阅读”了该来源 | 不做因果时间戳、失败重试链、多源隐私脱敏与发布门禁 |
-| 交付关系 | 独立模块 `provenance.mbt`（零外部依赖，纯 MoonBit） | 独立仓库与独立 Mooncakes 包，不重复申报 |
+| 核心判定对象 | 每条回答所引用工具调用的**存在性、可用时间、执行模式（同步/异步）、合法并行与重试恢复链** | 引文字符串是否逐字出现在同一次运行先前打开的快照 **UTF-8 字节区间** 内 |
+| 不承诺的能力 | **不证明**事实正确性、语义蕴含（entailment）、模型确实“阅读”了来源内容 | 不做因果时间戳、失败重试链、多源隐私脱敏与发布门禁 |
+| 交付关系 | 本仓独立模块 `provenance.mbt`（零外部依赖，纯 MoonBit） | 独立仓库与独立 Mooncakes 包，不重复申报 |
 
 ---
 
-## 2. 形式化时间语义（Formal Time Semantics）
+## 2. 形式化时间语义
 
-在写规则之前，先严格定义四类真实 Agent 执行语义，避免把合法并行或后台任务误报为因果错误。
+对工具调用 $c$，设开始时间 $t_{\text{start}}(c)$、完成时间 $t_{\text{finish}}(c)$、可选异步投递时间 $t_{\text{deliver}}(c)$、执行模式 $\text{mode}(c) \in \{\text{Sync}, \text{Async}\}$。
 
 ### 2.1 可用时间函数 $t_{\text{avail}}(c)$
-
-对任意工具调用 $c$，设其开始时间为 $t_{\text{start}}(c)$，完成时间为 $t_{\text{finish}}(c)$，可选的异步结果投递时间为 $t_{\text{deliver}}(c)$，执行模式为 $\text{mode}(c) \in \{\text{Sync}, \text{Async}\}$。定义：
 
 $$
 t_{\text{avail}}(c) = \begin{cases}
 t_{\text{finish}}(c), & \text{if } \text{mode}(c) = \text{Sync} \\
-\max\bigl(t_{\text{finish}}(c),\, t_{\text{deliver}}(c)\bigr), & \text{if } \text{mode}(c) = \text{Async} \land t_{\text{deliver}}(c)\text{ 已提供} \\
-\bot\ (\text{unknown}), & \text{if } \text{mode}(c) = \text{Async} \land t_{\text{deliver}}(c)\text{ 缺失}
+\max\bigl(t_{\text{finish}}(c),\, t_{\text{deliver}}(c)\bigr), & \text{if } \text{mode}(c) = \text{Async} \land t_{\text{deliver}}(c)\text{ 有效} \\
+\bot\ (\text{unknown}), & \text{if } \text{mode}(c) = \text{Async} \land t_{\text{deliver}}(c)\text{ 缺失或非法}
 \end{cases}
 $$
 
-对于异步调用生命周期，有效约束为：
+异步生命周期约束：$t_{\text{start}}(c) \le t_{\text{finish}}(c) \le t_{\text{deliver}}(c)$。缺 $t_{\text{deliver}}(c)$ 时不得回退为 $t_{\text{finish}}(c)$，应标记为 `Unverifiable(MissingDeliveryTimestamp)`。
 
-$$
-t_{\text{start}}(c) \le t_{\text{finish}}(c) \le t_{\text{deliver}}(c)
-$$
+### 2.2 同步、异步、并行与时钟偏差
 
-若缺少 $t_{\text{deliver}}(c)$，不得静默回退为 $t_{\text{finish}}(c)$，因为后台任务“完成执行”不等于“已投递给回答轮次可见”；此时应将该引用标为 `Unverifiable(MissingDeliveryTimestamp)`。
-
-### 2.2 同步与异步对比
-
-- **同步调用（`Sync`，默认值）**：在发起它的轮次内阻塞执行。除回答可见性约束外，还保持 `v0.2.0` 的 `R01-AFTER-ASSISTANT`（`finished_at <= host_turn.timestamp`）。
-- **异步调用（`Async`）**：允许在 Turn $i$ 发起（`started_at` 在 Turn $i$ 的用户锚点之后），在 Turn $j > i$ 之后完成并由 `delivered_at` 投递。Turn $i$ **不能**在 `delivered_at` 之前引用它作为 `Supporting` 证据；Turn $k$（若 $t_{\text{turn}}(k) \ge t_{\text{avail}}(c) - \Delta_{\text{skew}}$）可以合法引用它。
-
-### 2.3 合法并行（Parallel Execution）
-
-多工具并行调用是现代 Agent 的正常行为（如同时并发抓取两个文档 URL）。新增：
-- 调用级可选字段 `parallel_group : String?`：同一 `turn` 内拥有**相同非空 `parallel_group`** 的调用允许时间区间重叠，不触发 `R01-CALL-OVERLAP`。
-- 配置项 `allow_parallel_calls : Bool`（默认 `false` 保持 `v0.2.0` 严格兼容）：设为 `true` 时全局允许同轮调用重叠（仍保留 `R01-CALL-INVERTED`、`R01-BEFORE-USER`、`R01-AFTER-ASSISTANT`）。
-- 对引用校验而言，并行调用之间互不阻断，只要各自的 $t_{\text{avail}}(c) \le t_{\text{turn}}(a) + \Delta_{\text{skew}}$ 即满足可见性。
-
-### 2.4 时钟偏差容忍 $\Delta_{\text{skew}}$（Clock Skew）
-
-跨节点采集日志可能存在毫秒级 NTP 漂移。引入配置项 `max_clock_skew_ms : Int64`（默认 `0L`，单位毫秒，要求 `>= 0L`）。对于回答 $a$（时间戳 $t_a$）引用调用 $c$（可用时间 $t_c$）：
-
-$$
-\text{delta} = t_c - t_a
-$$
-
-- 若 $\text{delta} \le 0$：**严格因果有效**（无告警）。
-- 若 $0 < \text{delta} \le \Delta_{\text{skew}}$：**在容忍窗口内**，不判为 `P0` 违规，但发射一条 `P2Info`（`R08-CLOCK-SKEW-TOLERATED`），防止静默掩盖系统漂移。
-- 若 $\text{delta} > \Delta_{\text{skew}}$：**未来证据违规**，触发 `P0`（`R08-FUTURE-EVIDENCE`）。
+- **同步（`Sync`，默认）**：受本轮 `R01-AFTER-ASSISTANT` 约束，且**不得**在更早轮次（`call.turn_pos > answer.turn_pos`）被引用，即便时间戳相同。
+- **异步（`Async`）**：允许在 Turn $i$ 发起、Turn $j \ge i$ 后完成并投递；从基础 `R01-AFTER-ASSISTANT` 与 `R01-CALL-OVERLAP` 中豁免（仍检查 `R01-CALL-INVERTED`、`R01-BEFORE-USER`、`R08-INVALID-ASYNC-LIFECYCLE` 与 `R08-FUTURE-EVIDENCE`）。
+- **合法并行（`parallel_group` / `allow_parallel_calls`）**：同轮内共享非空 `parallel_group` 的调用或全局开启 `allow_parallel_calls` 时，豁免 `R01-CALL-OVERLAP`；各自引用仍独立校验 $t_{\text{avail}}(c) \le t_{\text{turn}}(a) + \Delta_{\text{skew}}$。
+- **时钟偏差容忍（`max_clock_skew_ms >= 0L`，默认 `0L`）**：
+  - $\text{delta} = t_{\text{avail}}(c) - t_{\text{turn}}(a)$；
+  - $\text{delta} \le 0$：严格有效；
+  - $0 < \text{delta} \le \Delta_{\text{skew}}$：容忍但发 `P2Info`（`R08-CLOCK-SKEW-TOLERATED`）；
+  - $\text{delta} > \Delta_{\text{skew}}$：`P0Critical`（`R08-FUTURE-EVIDENCE`）。
 
 ---
 
-## 3. MoonBit 原生数据模型
+## 3. 源码兼容与并行数据模型（回应 `review-84dd55b` #1）
 
-所有新增类型与字段放在独立模块 `provenance.mbt`（或追加到 `types.mbt` 并由 `provenance.mbt` 实现逻辑），保持纯 MoonBit 零外部依赖，兼容 `wasm-gc` / `js` / `wasm`。
+**关键修正**：仅让 JSON 字段可选只能保证*输入*兼容，**若直接给现有 `ToolCall` / `Turn` / `AuditConfig` / `AuditReport` 追加字段，会导致已有 MoonBit 消费工程的结构体字面量编译失败**（例如 `integration/consumer/main.mbt`）。
+
+因此 Phase 2 采用**并行增量模型 + 零破坏公共 API**：
+
+- **`types.mbt` 中的 `ToolCall`、`Turn`、`Trajectory`、`AuditConfig`、`AuditReport` 保持 100% 不变**，确保 `integration/consumer/main.mbt` **无需修改一行源码**即可持续编译并通过测试。
+- 所有回答级证据追溯类型与入口放在新模块 `provenance.mbt`：
 
 ```moonbit
-///|
-/// Execution mode of a tool call for availability semantics.
-#derive(Eq, Debug)
-pub(all) enum CallExecutionMode {
-  Sync
-  Async
-}
+pub(all) enum CallExecutionMode { Sync; Async }
+pub(all) enum ClaimRole { Supporting; NegativeEvidence }
 
-///|
-/// Semantic role of a citation attached to an assistant answer.
-#derive(Eq, Debug)
-pub(all) enum ClaimRole {
-  Supporting       // Answer relies on the call as positive evidence (must succeed or be recovered)
-  NegativeEvidence // Answer explicitly cites a failure/404 as evidence of absence/error
-}
-
-///|
-/// Answer-level provenance link declared on an assistant Turn.
-#derive(Eq, Debug)
 pub(all) struct AnswerCitation {
-  claim_id : String          // Optional logical claim handle (never echoed raw in reports)
-  call_ids : Array[String]   // One or more referenced tool call IDs
-  role : ClaimRole           // Defaults to Supporting
+  claim_id : String          // 可选逻辑声明句柄（报告永不回显原值）
+  call_ids : Array[String]   // 被引用的工具调用 ID 列表
+  role : ClaimRole
 }
 
-///|
-/// Reasons why a citation or answer cannot be conclusively verified.
-#derive(Eq, Debug)
-pub(all) enum UnverifiableReason {
-  LegacyNoCitations        // Trajectory/turn has no answer-level `citations` field
-  MissingAnswerTimestamp   // Assistant turn timestamp failed RFC 3339 parsing
-  MissingCallTimestamp     // Referenced call has invalid/missing started_at or finished_at
-  MissingDeliveryTimestamp // Async call lacks `delivered_at`
-  AmbiguousRetryTarget     // Fallback retry matching found non-unique/empty URL target
-  UnscopedLegacyRef        // Trajectory-level `referenced_call_ids` has no turn binding
+pub(all) struct CallProvenanceMeta {
+  call_id : String
+  execution_mode : CallExecutionMode
+  delivered_at : String
+  retry_of : String
+  parallel_group : String
 }
 
-///|
-/// Three-state provenance verification verdict (strictly separates Unverifiable from Verified).
-#derive(Eq, Debug)
-pub(all) enum ProvenanceStatus {
-  Verified
-  Unverifiable(UnverifiableReason)
-  Failed(String) // Rule ID, e.g. "R08-FUTURE-EVIDENCE"
+pub(all) struct TurnProvenanceMeta {
+  turn_index : Int32
+  citations : Array[AnswerCitation]
 }
 
-///|
-/// Per-report summary counters for answer-level provenance coverage.
-#derive(Eq, Debug)
-pub(all) struct AnswerProvenanceSummary {
-  total_assistant_turns : Int32
-  turns_with_citations : Int32
-  verified_citations : Int32
-  unverifiable_citations : Int32
-  failed_citations : Int32
-  clock_skew_tolerated_count : Int32
+pub(all) struct TrajectoryProvenance {
+  trajectory_id : String
+  call_meta : Array[CallProvenanceMeta]
+  turn_meta : Array[TurnProvenanceMeta]
+}
+
+pub(all) struct ProvenanceTrajectory {
+  trajectory : Trajectory
+  provenance : TrajectoryProvenance
+}
+
+pub(all) struct ProvenanceConfig {
+  base : AuditConfig
+  max_clock_skew_ms : Int64
+  allow_parallel_calls : Bool
+  strict_provenance : Bool   // true => 任何必要证据不可核验均发 P0 强制 HOLD
 }
 ```
 
-### 3.1 现有结构体增量字段（全部带安全默认值）
-
-- `ToolCall` 新增：
-  - `execution_mode : CallExecutionMode`（JSON `"execution_mode"`: `"sync"` | `"async"`，缺省 `Sync`）
-  - `delivered_at : String`（JSON `"delivered_at"`，仅 `Async` 使用，缺省 `""`）
-  - `retry_of : String`（JSON `"retry_of"`，显式指向被重试的前序 `call_id`，缺省 `""`）
-  - `parallel_group : String`（JSON `"parallel_group"`，同轮合法并行组标识，缺省 `""`）
-- `Turn` 新增：
-  - `citations : Array[AnswerCitation]`（JSON `"citations"`，缺省 `[]`）
-- `AuditConfig` 新增：
-  - `max_clock_skew_ms : Int64`（缺省 `0L`）
-  - `allow_parallel_calls : Bool`（缺省 `false`）
-  - `require_answer_citations : Bool`（缺省 `false`；设为 `true` 时将 `Unverifiable(LegacyNoCitations)` 从 `P2` 升为 `P1` 阻断警告）
-- `AuditReport` 新增：
-  - `provenance : AnswerProvenanceSummary`（保持现有字段不变，JSON 追加 `"provenance": {...}`）
+公开函数（纯增量，不改变既有签名）：
+- `ProvenanceConfig::default() -> ProvenanceConfig`（兼容模式，`strict_provenance: false`）
+- `ProvenanceConfig::strict() -> ProvenanceConfig`（严格模式，`strict_provenance: true`）
+- `parse_provenance_trajectory_json(String) -> Result[ProvenanceTrajectory, String]`
+- `parse_provenance_jsonl(String) -> Result[Array[ProvenanceTrajectory], String]`
+- `audit_provenance_trajectories(Array[ProvenanceTrajectory], config? : ProvenanceConfig) -> ProvenanceAuditReport`
+- `audit_provenance_jsonl(String, config? : ProvenanceConfig) -> Result[ProvenanceAuditReport, String]`
+- `render_provenance_markdown(ProvenanceAuditReport) -> String`
+- `render_provenance_json(ProvenanceAuditReport) -> String`
 
 ---
 
-## 4. 规则规范 (`R08-*`) 与错误恢复语义
+## 4. 规则矩阵 (`R08-*`) 与重试恢复链
 
-| Rule ID | Severity | 触发条件 | 定位格式（零回显） |
+| Rule ID | Severity | 触发条件 | 零回显定位格式 |
 | :--- | :---: | :--- | :--- |
-| `R08-ORPHAN-ANSWER-REF` | **P0** | 回答的 `citations` 引用了同轨迹中不存在的 `call_id` | `turn[k].citations[j]` |
-| `R08-FUTURE-EVIDENCE` | **P0** | `t_avail(c) - t_turn(a) > max_clock_skew_ms`（含跨轮未来引用） | `turn[k].citations[j]` |
-| `R08-INVALID-ASYNC-LIFECYCLE` | **P0** | `Async` 调用的 `delivered_at < finished_at` 或格式非法 | `turn[k].call[c].delivered_at` |
-| `R08-RETRY-CYCLE` | **P0** | `retry_of` 链存在环、自引用、指向不存在的 `call_id`，或重试 `started_at < prev.finished_at` | `turn[k].call[c].retry_of` |
-| `R08-FAILED-EVIDENCE` | **P0** | `Supporting` 角色引用了 `Failed`/`Partial` 调用且在回答时间之前**无有效成功恢复** | `turn[k].citations[j]` |
-| `R08-STALE-FAILED-REF` | **P1** | `Supporting` 角色直接引用了失败调用 `c_fail`，尽管存在更早于回答完成的成功重试 `c_ok`（建议改绑到 `c_ok`） | `turn[k].citations[j]` |
-| `R08-CLOCK-SKEW-TOLERATED` | **P2** | `0 < t_avail(c) - t_turn(a) <= max_clock_skew_ms` | `turn[k].citations[j]` |
-| `R08-UNVERIFIABLE-EVIDENCE` | **P2**（严格模式 **P1**） | 因缺少 `citations`、时间戳缺失或 `Async` 缺 `delivered_at` 无法完成证明 | `turn[k]` / `turn[k].citations[j]` |
+| `R08-ORPHAN-ANSWER-REF` | **P0** | 回答引用了本轨迹不存在的 `call_id` | `turn[k].citations[j].call[m]` |
+| `R08-FUTURE-EVIDENCE` | **P0** | `t_avail(c) - t_turn(a) > max_clock_skew_ms`，或 `Sync` 调用位于更晚轮次 | `turn[k].citations[j].call[m]` |
+| `R08-INVALID-ASYNC-LIFECYCLE` | **P0** | `Async` 调用 `delivered_at` 解析失败或 `delivered_at < finished_at` | `turn[k].call[c].delivered_at` |
+| `R08-RETRY-CYCLE` | **P0** | `retry_of` 指向不存在的 `call_id`、成环/自环、或重试 `started_at < parent.finished_at` | `turn[k].call[c].retry_of` |
+| `R08-FAILED-EVIDENCE` | **P0** | `Supporting` 引用指向 `Failed`/`Partial`/无效正文调用，且回答时间前无有效恢复 | `turn[k].citations[j].call[m]` |
+| `R08-STALE-FAILED-REF` | **P1** | `Supporting` 直接引用失败调用，但回答时间前已存在有效成功恢复（提示改绑） | `turn[k].citations[j].call[m]` |
+| `R08-CLOCK-SKEW-TOLERATED` | **P2** | `0 < t_avail(c) - t_turn(a) <= max_clock_skew_ms` | `turn[k].citations[j].call[m]` |
+| `R08-UNVERIFIABLE-EVIDENCE` | **严格 P0 / 兼容 P2** | 缺回答引用、时间戳缺失、`Async` 缺 `delivered_at` 或无 URL 失败调用存在歧义恢复候选 | `turn[k]` / `turn[k].citations[j].call[m]` |
 
-### 4.1 错误恢复判定（Retry Recovery Chain）
-
-当 `Supporting` 引用指向状态非 `Success` 的调用 $c_0$ 时，按以下优先级判断在回答时间 $t_a$ 之前是否已完成有效恢复：
-
-1. **显式 `retry_of` 链（优先）**：
-   - 沿反向邻接表 `retries_of[id]` 做有界遍历（带 `visited` 集合防环）。
-   - 若发现自环或成环 → 报 `R08-RETRY-CYCLE`（P0）。
-   - 若存在后继调用 $c_r$ 满足：`c_r.status == Success`、$c_r$ 内容有效（非截断/非 SPA 空壳/HTTP 2xx-3xx）、$t_{\text{start}}(c_r) \ge t_{\text{finish}}(c_0)$、且 $t_{\text{avail}}(c_r) \le t_a + \Delta_{\text{skew}}$ → 判定为**已恢复**，对直接引用 $c_0$ 发 `R08-STALE-FAILED-REF`（P1，而非 P0）。
-2. **隐式同目标有序回退（兼容无 `retry_of` 旧日志）**：
-   - 仅当 $c_0.\text{url} \ne \text{""}$ 时，在按 `(tool_name, url)` 分桶且已按 `started_at` 排序的成功调用列表中二分查找第一个满足 $t_{\text{start}}(c_r) \ge t_{\text{finish}}(c_0)$ 的有效成功调用。
-   - 若该调用满足 $t_{\text{avail}}(c_r) \le t_a + \Delta_{\text{skew}}$ → 视为已恢复（发 `R08-STALE-FAILED-REF`）；否则仍报 `R08-FAILED-EVIDENCE`（P0）。
-   - 若 $c_0.\text{url} == \text{""}$ 且无显式 `retry_of` → 标为 `Unverifiable(AmbiguousRetryTarget)`，不随意用其他无关成功调用抵消失败。
-3. **`NegativeEvidence` 例外**：
-   - 若回答的 `AnswerCitation.role == NegativeEvidence`（例如“该旧文档接口返回 404，无法访问”），允许引用 `Failed` 调用，但**仍须**满足存在性与 $t_{\text{avail}}(c) \le t_a + \Delta_{\text{skew}}$（不能在调用完成前预知它返回 404）。
+**恢复链优先级**：
+1. 显式 `retry_of` DAG：先经三色 DFS 验环与时序合法性，再通过记忆化 DFS/后序遍历预计算每个节点可达的最早有效成功恢复可用时间 `earliest_explicit_recovery_avail[id]`（单次 $O(C)$，查询 $O(1)$）。
+2. 隐式同目标有序回退（仅当 `url != ""`）：按 `(tool_name, url)` 建桶，按 `start_ms` 升序排序并预计算后缀最小可用时间 `suffix_min_avail[i]`；对未显式恢复的失败调用执行二分查找第一个 `start_ms >= finish_ms`，若 `suffix_min_avail[idx] <= t_ans + skew` 则判已恢复（发 `R08-STALE-FAILED-REF`）。
+3. 歧义目标（`url == ""` 且无显式 `retry_of`）：若存在后续同 `tool_name` 的有效成功调用，标为 `Unverifiable(AmbiguousRetryTarget)`；否则判 `R08-FAILED-EVIDENCE`（P0）。
+4. `NegativeEvidence`：允许引用失败/404 调用，但**仍须**满足存在性与时间可用性。
 
 ---
 
-## 5. 算法与复杂度分析
+## 5. 诚实的算法复杂度分析（回应 `review-84dd55b` #2）
 
-采用**每轨迹两遍扫描（Two-pass per Trajectory）**，保证与现有 `audit_trajectories` 线性可组合：
+设输入总字符数 $N$、轨迹数不计入单轨迹分析或按批次总和记：轮次数 $T$、工具调用数 $C$、回答级引用展开后的边数 $R$（每条 `call_id` 计 1）。
 
-- 设单轨迹轮次数为 $T$，工具调用总数为 $C$，回答级引用条数为 $R$，最大重试链长度 $L \le C$。
-
-### 5.1 伪代码（MoonBit 风格）
-
-```moonbit
-struct IndexedCall {
-  call : ToolCall
-  turn_idx : Int32
-  call_pos : Int32
-  start_ms : Int64?
-  finish_ms : Int64?
-  avail_ms : Int64? // None if invalid ts or Async without delivered_at
-  valid_success : Bool
-}
-
-// Pass 1: Build per-trajectory indices -> O(C)
-//   - call_index : Map[String, IndexedCall]
-//   - retry_children : Map[String, Array[String]]   // parent_id -> child retry IDs
-//   - success_by_target : Map[String, Array[IndexedCall]] // "(tool_name, url)" -> sorted list
-// Validate async lifecycle (R08-INVALID-ASYNC-LIFECYCLE) and retry_of cycles/order (R08-RETRY-CYCLE).
-
-// Pass 2: For each assistant turn k with parsed turn_ms -> O(T + R)
-//   If turn.citations is empty:
-//     record Unverifiable(LegacyNoCitations)
-//     continue
-//   For each citation j in turn.citations:
-//     For each call_id in citation.call_ids:
-//       1. Lookup in call_index -> missing => R08-ORPHAN-ANSWER-REF (P0)
-//       2. Check turn_ms and avail_ms -> missing => Unverifiable(...)
-//       3. Compare delta = avail_ms - turn_ms:
-//          - delta > max_clock_skew_ms => R08-FUTURE-EVIDENCE (P0)
-//          - 0 < delta <= max_clock_skew_ms => R08-CLOCK-SKEW-TOLERATED (P2)
-//       4. If citation.role is Supporting && !ic.valid_success:
-//          - Check explicit retry_children BFS (with memoized reachability)
-//          - Else check binary search in success_by_target[(tool_name, url)]
-//          - Recovered before turn_ms => R08-STALE-FAILED-REF (P1)
-//          - Not recovered => R08-FAILED-EVIDENCE (P0)
-//       5. Otherwise => ProvenanceStatus::Verified
-```
-
-### 5.2 时间与空间复杂度
-
-| 步骤 | 时间复杂度 | 空间复杂度 | 说明 |
+| 阶段 | 时间复杂度 | 空间复杂度 | 说明 |
 | :--- | :--- | :--- | :--- |
-| Pass 1 索引构建 | $O(C)$ | $O(C)$ | 哈希表按 `call_id` 与 `(tool_name, url)` 建索引 |
-| `retry_of` 环检测 | $O(C)$ | $O(C)$ | 三色 DFS（`Unvisited / Visiting / Done`） |
-| 按目标成功调用排序 | $O(C \log C)$（已按时间有序时退化为 $O(C)$） | $O(C)$ | 支持同 URL 高频重试 |
-| Pass 2 引用校验 | $O(R \cdot \log C)$（带显式 `retry_of` 记忆化后均摊 $O(R + C)$） | $O(1)$ 额外空间 | 每个引用做常数次查表与最多一次二分 |
-| **总计（单轨迹）** | **最坏 $O(T + C \log C + R)$** | **$O(C + R)$** | 对 1,000 条级轨迹仍为亚秒级 |
+| JSON 与时间戳解析 | $O(N + T + C)$ | $O(N + T + C)$ | 既有 `parse_trajectory_json` + 增量元数据解析 + RFC 3339 线性解析 |
+| `auditor.mbt` `R05-STATUS-CONFLICT`（**本次同步优化**） | **$O(C)$**（原为 $O(F \cdot S)$ 双层循环） | $O(C)$ | 改为按 URL 记录 `max_success_start_by_url` 哈希表，单次查表判定 |
+| Pass 1：索引、异步检查、`retry_of` 3-color DFS & 记忆化 | $O(C)$ | $O(C)$ | 每个调用与每条 `retry_of` 边最多访问常数次 |
+| Pass 1：`(tool_name, url)` 成功调用桶排序 + 后缀最小值 | $O(C \log C)$ | $O(C)$ | 最坏情况所有成功调用同目标时排序占 $O(C \log C)$，后缀最小值 $O(C)$ |
+| Pass 2：引用校验（显式 `retry_of` 查表 + 隐式回退二分） | **最坏 $O(T + R \log C)$** | $O(R)$（输出明细） | 显式恢复与常规成功引用为 $O(1)$；若全部引用均落入同目标隐式失败回退二分，则上界为 $O(R \log C)$，**不能**无条件写成 $O(R)$ |
+| **总计（单批最坏）** | **$O(N + T + (C + R) \log C)$** | **$O(N + T + C + R)$** | 实测吞吐与扩展曲线见实现后补充的 `scripts/bench_provenance.mjs` |
+
+### 5.1 真实规模化基准（`node scripts/bench_provenance.mjs`）
+
+测试环境：Windows、Node.js v24.22.2、`moon 0.1.20261218`、`js-debug-bridge`、`strict_provenance: true`。每条轨迹包含 4 轮、6 次工具调用（含并行组、异步投递、显式 `retry_of` 恢复）与 6 条严格引用；预热 1 次，取 3 次中位数：
+
+| 轨迹数 | 工具调用数 | 引用数 | 输入字节 | 中位耗时 | 吞吐 (MiB/s) | 速率 (traj/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 600 | 600 | 278,329 | 69.93 ms | 3.80 | 1,430 |
+| 1,000 | 6,000 | 6,000 | 2,810,029 | 505.64 ms | 5.30 | 1,978 |
+| 5,000 | 30,000 | 30,000 | 14,170,029 | 2,122.55 ms | 6.37 | 2,356 |
+
+*(注：该结果仅反映上述机器、JS 调试桥与合成多轮分布，未测量峰值内存、`--release` 桥构建或生产真实日志分布；1,000 → 5,000 条 5× 规模增长对应 4.20× 耗时增长。)*
+
+### 5.2 剩余已知限制
+
+- 仅验证**调用存在性、可用时间、执行模式与重试恢复链**，不验证语义支持关系或事实真伪。
+- `parse_provenance_trajectory_json` 目前会二次调用 `@json.parse`（一次经 `parse_trajectory_json`，一次提取增量字段），解析仍为 $O(N)$ 但存在约 2× 常数开销，后续可合并为单次 AST 解析。
+- 未实现跨轨迹（跨会话）异步回调引用校验。
+- Native Windows MinGW 运行时报错仍未验证。
 
 ---
 
-## 6. 向后兼容性与隐私不变量
+## 6. 隐私与零回显不变量
 
-1. **100% 向后兼容**：
-   - 所有新增 JSON 字段均可选，缺失时解析为安全默认值（`Sync`、`""`、`[]`、`0L`、`false`）。
-   - `v0.2.0` 全部 50 项 MoonBit 单测、8 项 CLI 测试、85/87 外部回归脚本在默认配置下结果完全不变。
-   - **重要**：向 `AuditReport` 追加 `provenance` 字段会变更 `pkg.generated.mbti`（属于次版本 `v0.3.0` 新增公开字段，而非 `v0.2.0` 破坏性修改）。
-2. **CLI 白名单同步**：
-   - `cli.mjs` 的 `fields()` 必须显式放行新增字段，并对所有新标识符（`call_ids`、`claim_id`、`retry_of`、`parallel_group`）执行 `redact(v) === v` 检查，含已识别敏感信息直接以退出码 `2` 拒绝。
-3. **报告零回显不变量**：
-   - 诊断 `location` 只使用 `turn[k].citations[j]`、`turn[k].call[c].delivered_at`、`turn[k].call[c].retry_of` 等 1-based 序号。
-   - 诊断 `message` 绝不拼接原始 `call_id`、`claim_id`、`parallel_group` 或 URL。
+1. `cli.mjs` 白名单同步放行可选 `citations`、`cited_call_ids`、`execution_mode`、`delivered_at`、`retry_of`、`parallel_group`，并对全部标识符字符串执行 `redact(v) === v`。
+2. 报告 Markdown / JSON 的 `location` 仅使用 1-based 序号（`turn[k].citations[j].call[m]` 等），`trajectory_ref` 使用 `traj#<16-hex FNV-1a>`，**永不回显**原始 `trajectory_id`、`call_id`、`claim_id`、`retry_of` 或 `parallel_group`。
+3. 所有 `R00`–`R07` 检查与 `R06-UNCERTAIN-BOUNDARY` 阻断完整保留；`--redact` 模式下非隐私 `P0`（含 `R08-*`）与 `R06-UNCERTAIN-BOUNDARY` 均写入 `blockers` 阻止写出。
 
 ---
 
-## 7. “无法验证”（Unverifiable）三态真值处理
+## 7. 严格模式三态真值判定（回应 `review-84dd55b` #3）
 
-必须严格区分三类状态，**绝不把“缺证据无法验证”静默当作“已验证通过”**：
+| 状态 | 计入 `verified_citations`？ | 兼容模式 (`strict_provenance: false`) | 严格模式 (`strict_provenance: true`) |
+| :--- | :---: | :--- | :--- |
+| `Verified` | **是** | 通过 | 通过 |
+| `Unverifiable(MissingAnswerCitations)`（回答缺引用） | 否（单独计 `turns_missing_citations`） | 发 `P2Info`，默认可 `GO`，报告显式列出覆盖缺口 | **发 `P0Critical`，强制 `HOLD`（无论总分）** |
+| `Unverifiable(reason)`（已有引用但缺时间戳/`delivered_at`/歧义目标） | 否（单独计 `unverifiable_citations`） | 发 `P2Info`，报告与 `turns_missing_citations` 分开列示 | **发 `P0Critical`，强制 `HOLD`（无论总分）** |
+| `Failed(rule_id)` | 否（计入 `failed_citations`） | `P0` 直接 `HOLD` / `P1`（stale）扣 7 分 | `P0` 直接 `HOLD` / `P1`（stale）扣 7 分 |
 
-| 状态 | 含义 | 是否计入 `verified_citations` | 默认 `verdict` 影响 |
-| :--- | :--- | :---: | :--- |
-| `Verified` | 引用存在、时间可用且状态合法（含 `NegativeEvidence`） | 是 | `GO` |
-| `Unverifiable(reason)` | 缺少回答级引用字段、时间戳或 `Async` `delivered_at`，证据不足 | **否**（计入 `unverifiable_citations`） | 默认发射 `P2Info`（允许旧数据平滑迁移）；开启 `require_answer_citations=true` 时升为 `P1` |
-| `Failed(rule_id)` | 证据充分但证明存在因果、引用或恢复矛盾 | **否**（计入 `failed_citations`） | 按规则等级 `P0` 直接 `HOLD`、`P1` 扣分 |
-
-同时，在 Markdown 与 JSON 报告中必须**显式并列**展示 `verified_citations`、`unverifiable_citations` 与 `failed_citations`，防止消费端误把“旧格式无引用（`unverifiable=100%`）”当成“已通过回答级溯源证明”。
+**关键修正**：不再使用仅发 `P1`（可能因总分 `93 >= 85` 仍误放行 `GO`）的方式。严格模式下凡存在必要证据不可核验，一律发射 **`P0Critical`**，数学上保证 `verdict == Hold`。
 
 ---
 
-## 8. Phase 2 验证矩阵与四维黑客松对齐
+## 8. 优先验收用例（回应 `review-84dd55b` #4）
 
-### 8.1 Phase 2 必测用例矩阵（实现时先红后绿）
-
-| 用例类型 | 场景 | 预期结果 |
-| :--- | :--- | :--- |
-| **未来证据拦截** | Turn 2 回答引用 Turn 4 完成的 `call_b`（全局 ID 存在、各自轮内时间合法） | `R08-FUTURE-EVIDENCE` (P0)，`HOLD` |
-| **合法异步调用** | Turn 2 发起 `Async` `call_a`，Turn 3 完成并 `delivered_at` 在 Turn 4 前，Turn 4 引用 | `Verified`，`GO` |
-| **异步缺投递时间** | `Async` 调用无 `delivered_at` | `Unverifiable(MissingDeliveryTimestamp)`，不计入 `Verified` |
-| **合法并行调用** | 同轮两调用共享 `parallel_group: "g1"` 且时间重叠 | 无 `R01-CALL-OVERLAP`，双引用均 `Verified`，`GO` |
-| **时钟偏差容忍** | `avail_ms - turn_ms == 50ms`，`max_clock_skew_ms == 100ms` | `R08-CLOCK-SKEW-TOLERATED` (P2)，`GO` |
-| **时钟偏差越界** | `avail_ms - turn_ms == 150ms`，`max_clock_skew_ms == 100ms` | `R08-FUTURE-EVIDENCE` (P0)，`HOLD` |
-| **显式重试恢复** | `c1` 失败 → `c2`（`retry_of: "c1"`）在回答前成功；分别测引用 `c2` 与引用 `c1` | 引 `c2` 为 `Verified`；引 `c1` 为 `R08-STALE-FAILED-REF` (P1) |
-| **重试环路拦截** | `c1.retry_of = "c2"`，`c2.retry_of = "c1"` | `R08-RETRY-CYCLE` (P0)，`HOLD` |
-| **负面证据合法引用** | 回答引用 `404` 失败调用并标记 `role: NegativeEvidence` | `Verified`，`GO` |
-| **旧格式平滑兼容** | 无 `citations` 字段的 `v0.2.0` 轨迹（默认 vs `require_answer_citations=true`） | 默认 `GO` 且 `unverifiable_citations > 0`；严格模式发 `P1` |
-| **零回显安全不变量** | 含 `SENTINEL_CALL` / `SENTINEL_CLAIM` 的失败引用报告 | Markdown 与 JSON 均不含原始哨兵字符串 |
-
-### 8.2 对照官方四个历史评分维度的工程映射（内部目标 90/100，非官方获奖线）
-
-| 历史评分维度（权重参考） | Phase 1 已落地工作 | Phase 2 本设计规划增益 | 当前主要短板 |
-| :--- | :--- | :--- | :--- |
-| **工程深度与实现强度 (25)** | 关闭 `quarter14` 3 项真实写出漏检；统一 `scan_secrets_unified`；完善 `verify_external.mjs` 与 3 库联合消费工程 | 纯 MoonBit 两遍索引与三色 DFS 重试链验证；异步/并行/时钟偏差形式化建模 | 仍需完成 Phase 2 编码及大规模轨迹内存/耗时实测 |
-| **技术贡献与攻关 (25)** | RFC 8259 键名解码（含 `\uXXXX` 代理对）与递归 JSON 值扫描；精确占位符与空赋值保护策略 | 回答级证据追溯与三态真值模型（区分 `Verified` / `Unverifiable` / `Failed`） | 需在答辩中清晰对比自研解析与组合外部库的权衡 |
-| **生态增量 (25)** | 将 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0` 接入 `integration/` 并纳入 CI；明确与 `TraceCheck` 边界 | 填补单靠步骤匹配或正文脱敏无法捕捉的“跨轮未来证据引用”缺口 | **最大缺口**：尚未发布至 `mooncakes.io`，暂无外部独立项目真实采用记录 |
-| **开发与验证能力 (25)** | TDD 先红后绿留证；CI 显式构建 JS 桥、跑 CLI、6 组外部脚本（检查 `pass`/`residual`/`echo`）及三库集成；版本/定位规则统一 | 11 类正反控制测试矩阵与三态覆盖统计 | 需积累真实连续日志上的盲测与跨日期持续维护提交记录 |
+1. **核心反例（跨轮未来证据）**：Turn 2 回答引用 Turn 4 的 `call_2`；全局 ID 存在、各轮时间合法 → `v0.2.0` 返回 **`GO`**；Phase 2 严格模式返回 **`HOLD`**（`R08-FUTURE-EVIDENCE` @ `turn[2].citations[1].call[1]`）。
+2. **核心正对照（合法跨轮引用）**：Turn 4 回答引用 Turn 2 已交付的 `call_1` → 严格模式返回 **`GO`**（`Verified`）。
+3. **严格模式缺证据阻断 vs 兼容模式显式区分**：无引用回答、缺 `delivered_at` 的异步调用、歧义重试目标在严格模式下均 **`HOLD`**，在兼容模式下分开统计 `turns_missing_citations` 与 `unverifiable_citations`。
+4. **异步交付**：合法异步跨轮引用 `GO`；`delivered_at < finished_at` 报 `R08-INVALID-ASYNC-LIFECYCLE` (`HOLD`)；提前引用未投递结果报 `R08-FUTURE-EVIDENCE` (`HOLD`)。
+5. **合法并行**：同轮同 `parallel_group` 重叠调用无 `R01-CALL-OVERLAP` 且双引用 `Verified`。
+6. **失败重试链**：显式 `retry_of` 成功恢复引用新调用 `Verified`、引旧调用 `R08-STALE-FAILED-REF`、成环 `R08-RETRY-CYCLE`；同 URL 隐式有序重试；`NegativeEvidence` 引用 404 `Verified`。
+7. **时钟偏差边界**：容忍窗口内 `P2Info`，越界 `P0Critical`。
+8. **源码兼容**：`integration/consumer/main.mbt` 零修改通过编译与运行。
+9. **隐私零回显与不确定性阻断**：报告零回显原始标识符；`R06-UNCERTAIN-BOUNDARY` 在 `provenance` 模式下仍强制 `HOLD`。

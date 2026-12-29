@@ -19,7 +19,7 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 | **已实现并已验证 (`v0.2.0`)** | 统一结构化隐私扫描、脱敏与不确定边界阻断 | 递归 RFC 8259 JSON 值解析（含 `\uXXXX` 键名解码、数字/混合数组/嵌套对象）、完整占位符精确匹配、敏感键短值保护、Header/Query/PEM/Bearer、全盘符及 POSIX 路径、IPv4/Email、截断/未闭合容器保守 `HOLD` |
 | **已实现并已验证 (`v0.2.0`)** | JS Bridge、Node CLI、OTLP 单 span 投影与外部回归 CI | 仅在最终 `GO` 时以 `wx`/`0o600` 写出新文件；CI 显式构建 JS 桥并运行 `node scripts/verify_external.mjs` 检查 `pass`/`residual`/`echo` 与落盘文件 |
 | **已实现并已验证 (`v0.2.0`)** | 三库联合消费集成示例 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 联合运行 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0`（5 条合成对照场景） |
-| **规划中（Phase 2，尚未实现）** | **Answer-level Evidence Provenance（回答级证据追溯）** | 详细技术设计见 [`docs/answer-level-evidence-provenance.md`](docs/answer-level-evidence-provenance.md)（逐条回答引用绑定、跨轮未来引用拦截、异步/并行/时钟偏差语义、三态“已验证 / 无法验证 / 失败”） |
+| **已实现并已验证 (`Phase 2`)** | **Answer-level Evidence Provenance（回答级证据追溯）** | 纯 MoonBit [`provenance.mbt`](provenance.mbt) + `cli.mjs --provenance` / `--provenance-strict`：拦截跨轮未来证据引用（`R08-FUTURE-EVIDENCE`）、异步生命周期（`delivered_at`）、合法并行（`parallel_group`）、显式 `retry_of` 恢复/环检测、时钟偏差容忍及严格模式 `P0` 三态阻断；旧公共类型 100% 源码兼容（`integration/consumer/main.mbt` 零改动通过） |
 | **待完成（外部发布动作）** | **Mooncakes.io 正式发布** | 本地 `moon package --list` 已通过；因本机尚未执行 `moon login`，`baiheyuan2233/trajectlint@0.2.0` **尚未发布到 mooncakes.io** |
 
 ---
@@ -118,8 +118,9 @@ moon run . --target wasm-gc
 
 ### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-- **MoonBit 核心测试**：**51/51** 通过（`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
-- **Node CLI 集成测试** (`cli.test.mjs`)：**9/9** 通过（含 `quarter14` 与 `spacing84` 回归落盘零残留、空值保留及歧义/未闭合容器阻断）。
+- **MoonBit 核心测试**：**57/57** 通过（含 6 组新增 Phase 2 `provenance_test.mbt` 核心测试；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **Node CLI 集成测试** (`cli.test.mjs`)：**10/10** 通过（含 `--provenance-strict` 跨轮未来证据阻断不落盘及零回显测试）。
+- **规模化基准** (`node scripts/bench_provenance.mjs`, `js-debug-bridge`, `strict_provenance: true`)：100 条 `69.93 ms`（3.80 MiB/s）、1,000 条 `505.64 ms`（5.30 MiB/s）、5,000 条 `2,122.55 ms`（6.37 MiB/s，含 30,000 调用与 30,000 引用）。
 - **内置合成基准** (`evaluate.mjs`)：
   - 开发集 `--dev`（17 阳性 / 17 阴性）：`miss=0, residual=0, damage=0`
   - 保留集（16 阳性 / 16 阴性）：`miss=0, residual=0, damage=0`（注：均由项目内编写，不代表独立外部准确率。）
@@ -179,7 +180,9 @@ moon run . --target wasm-gc
 - `scripts/verify_external.mjs` — CI 外部回归、基准与落盘残留门禁脚本
 - `review/` — 7 组独立外部回归脚本（全部合成数据）
 - `integration/` — 三库联合消费工作区示例（`moon_scrub` + `mooneval` + 本地 `trajectlint`）
-- `docs/answer-level-evidence-provenance.md` — Phase 2 回答级证据追溯技术设计（**规划中，尚未实现**）
+- `docs/answer-level-evidence-provenance.md` — Phase 2 回答级证据追溯设计规范、复杂度分析与实测基准
+- `provenance.mbt` / `provenance_test.mbt` — Phase 2 纯 MoonBit 回答级证据追溯实现与测试
+- `scripts/bench_provenance.mjs` — Phase 2 严格模式规模化吞吐基准脚本
 - `HACKATHON.md` — 黑客松申报、验收与复核记录
 
 ---

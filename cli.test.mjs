@@ -236,3 +236,61 @@ test('spacing84 regressions: spaces/tabs after = redact cleanly, EOL empties pre
   assert.equal(ambReport.written, false)
   assert.equal(existsSync(ambDest), false)
 })
+
+test('CLI --provenance-strict catches cross-turn future evidence and refuses write on --redact', t => {
+  const dir = mkdtempSync(join(tmpdir(),'trajectlint-prov-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+
+  const future = JSON.stringify({
+    id: 'future_cli_case',
+    overall_status: 'success',
+    unresolved_items: [],
+    referenced_call_ids: ['call_1', 'call_2'],
+    turns: [
+      {turn_index: 1, role: 'user', timestamp: '2026-12-29T10:00:00Z', content: 'Check A and B.'},
+      {
+        turn_index: 2,
+        role: 'assistant',
+        timestamp: '2026-12-29T10:00:04Z',
+        content: 'Answer citing future call.',
+        citations: [{claim_id: 'SENTINEL_CLAIM_CLI', call_ids: ['call_2'], role: 'supporting'}],
+        tool_calls: [{
+          call_id: 'call_1', tool_name: 'http_fetch', url: 'https://docs.invalid/a',
+          status: 'success', started_at: '2026-12-29T10:00:01Z', finished_at: '2026-12-29T10:00:03Z',
+          http_status: 200, content: 'Synthetic document A body exceeding sixty-four UTF-8 bytes cleanly for CLI provenance test.',
+        }],
+      },
+      {turn_index: 3, role: 'user', timestamp: '2026-12-29T10:00:10Z', content: 'Continue.'},
+      {
+        turn_index: 4,
+        role: 'assistant',
+        timestamp: '2026-12-29T10:00:15Z',
+        content: 'Fetched B.',
+        citations: [{call_ids: ['call_2']}],
+        tool_calls: [{
+          call_id: 'call_2', tool_name: 'http_fetch', url: 'https://docs.invalid/b',
+          status: 'success', started_at: '2026-12-29T10:00:11Z', finished_at: '2026-12-29T10:00:13Z',
+          http_status: 200, content: 'Synthetic document B body exceeding sixty-four UTF-8 bytes cleanly for CLI provenance test.',
+        }],
+      },
+    ],
+  })
+
+  // Legacy mode reproduces GO
+  const legacyRes = run(0, ['-'], future)
+  assert.equal(legacyRes.verdict, 'GO')
+
+  // Strict provenance HOLDs, pinpoints turn[2].citations[1].call[1], refuses write, and never echoes raw IDs
+  const dest = join(dir, 'blocked_future.jsonl')
+  const p = spawnSync(process.execPath, ['cli.mjs', '--provenance-strict', '-', '--redact', dest], {input: future, encoding: 'utf8'})
+  assert.equal(p.status, 1, p.stdout + p.stderr)
+  assert.ok(!(p.stdout + p.stderr).includes('SENTINEL_CLAIM_CLI'))
+  assert.ok(!(p.stdout + p.stderr).includes('call_2'))
+  const report = JSON.parse(p.stdout)
+  assert.equal(report.verdict, 'HOLD')
+  assert.equal(report.written, false)
+  assert.equal(existsSync(dest), false)
+  assert.ok(report.before.findings.some(f => f.rule_id === 'R08-FUTURE-EVIDENCE' && f.location === 'turn[2].citations[1].call[1]'))
+  assert.equal(report.before.provenance.failed_citations, 1)
+  assert.equal(report.before.provenance.verified_citations, 1)
+})

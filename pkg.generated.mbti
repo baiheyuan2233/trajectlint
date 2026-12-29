@@ -8,6 +8,10 @@ import {
 // Values
 pub fn audit_jsonl(String, config? : AuditConfig) -> Result[AuditReport, String]
 
+pub fn audit_provenance_jsonl(String, config? : ProvenanceConfig) -> Result[ProvenanceAuditReport, String]
+
+pub fn audit_provenance_trajectories(Array[ProvenanceTrajectory], config? : ProvenanceConfig) -> ProvenanceAuditReport
+
 pub fn audit_trajectories(Array[Trajectory], config? : AuditConfig) -> AuditReport
 
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
@@ -40,6 +44,10 @@ pub fn parse_iso8601_ms(String) -> Result[Int64, String]
 
 pub fn parse_jsonl(String) -> Result[Array[Trajectory], String]
 
+pub fn parse_provenance_jsonl(String) -> Result[Array[ProvenanceTrajectory], String]
+
+pub fn parse_provenance_trajectory_json(String) -> Result[ProvenanceTrajectory, String]
+
 pub fn parse_trajectory_json(String) -> Result[Trajectory, String]
 
 pub fn redact_sensitive(String) -> String
@@ -48,11 +56,34 @@ pub fn render_json(AuditReport) -> String
 
 pub fn render_markdown(AuditReport) -> String
 
+pub fn render_provenance_json(ProvenanceAuditReport) -> String
+
+pub fn render_provenance_markdown(ProvenanceAuditReport) -> String
+
 pub fn utf8_byte_len(String) -> Int32
 
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct AnswerCitation {
+  claim_id : String
+  call_ids : Array[String]
+  role : ClaimRole
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AnswerProvenanceSummary {
+  total_assistant_turns : Int32
+  turns_with_citations : Int32
+  turns_missing_citations : Int32
+  total_citations : Int32
+  verified_citations : Int32
+  unverifiable_citations : Int32
+  failed_citations : Int32
+  clock_skew_tolerated_count : Int32
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) struct AuditConfig {
   min_go_score : Int32
@@ -79,10 +110,40 @@ pub(all) struct AuditReport {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) enum CallExecutionMode {
+  Sync
+  Async
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CallProvenanceMeta {
+  call_id : String
+  execution_mode : CallExecutionMode
+  delivered_at : String
+  retry_of : String
+  parallel_group : String
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum CallStatus {
   Success
   Partial
   Failed
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CitationAuditResult {
+  turn_pos : Int32
+  citation_pos : Int32
+  call_pos : Int32
+  status : ProvenanceStatus
+  skew_ms : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ClaimRole {
+  Supporting
+  NegativeEvidence
 }
 
 #derive(Eq, @debug.Debug)
@@ -105,6 +166,42 @@ pub(all) struct Finding {
   trajectory_id : String
   location : String
   message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ProvenanceAuditReport {
+  base : AuditReport
+  verdict : Verdict
+  score : Int32
+  p0_count : Int32
+  p1_count : Int32
+  p2_count : Int32
+  summary : AnswerProvenanceSummary
+  findings : Array[Finding]
+  citation_results : Array[CitationAuditResult]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ProvenanceConfig {
+  base : AuditConfig
+  max_clock_skew_ms : Int64
+  allow_parallel_calls : Bool
+  strict_provenance : Bool
+}
+pub fn ProvenanceConfig::default() -> Self
+pub fn ProvenanceConfig::strict() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ProvenanceStatus {
+  Verified
+  Unverifiable(UnverifiableReason)
+  Failed(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ProvenanceTrajectory {
+  trajectory : Trajectory
+  provenance : TrajectoryProvenance
 }
 
 #derive(Eq, @debug.Debug)
@@ -138,12 +235,35 @@ pub(all) struct Trajectory {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct TrajectoryProvenance {
+  trajectory_id : String
+  call_meta : Array[CallProvenanceMeta]
+  turn_meta : Array[TurnProvenanceMeta]
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) struct Turn {
   turn_index : Int32
   role : String
   timestamp : String
   content : String
   tool_calls : Array[ToolCall]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TurnProvenanceMeta {
+  turn_index : Int32
+  citations : Array[AnswerCitation]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnverifiableReason {
+  MissingAnswerCitations
+  MissingAnswerTimestamp
+  MissingCallTimestamp
+  MissingDeliveryTimestamp
+  AmbiguousRetryTarget
+  UnscopedLegacyRef
 }
 
 #derive(Eq, @debug.Debug)

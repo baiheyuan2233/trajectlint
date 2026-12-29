@@ -79,10 +79,14 @@ fn scan_field_pii(
 }
 
 ///|
-/// Run the full trajectlint audit suite on a collection of parsed trajectories.
-pub fn audit_trajectories(
+/// Internal audit entry point supporting Phase-2 provenance hints (async calls & parallel groups)
+/// while keeping the public `AuditConfig` / `ToolCall` / `Turn` types 100% source-compatible.
+fn audit_trajectories_with_options(
   trajectories : Array[Trajectory],
-  config~ : AuditConfig = AuditConfig::default(),
+  config : AuditConfig,
+  async_calls_by_traj : Map[Int32, Map[String, Bool]],
+  parallel_groups_by_traj : Map[Int32, Map[String, String]],
+  allow_parallel_calls : Bool,
 ) -> AuditReport {
   let findings : Array[Finding] = []
   let global_call_ids : Map[String, String] = Map([])
@@ -103,6 +107,15 @@ pub fn audit_trajectories(
 
   for ti = 0; ti < trajectories.length(); ti = ti + 1 {
     let traj = trajectories[ti]
+    let traj_async : Map[String, Bool] = match async_calls_by_traj.get(ti) {
+      Some(m) => m
+      None => Map([])
+    }
+    let traj_pgroups : Map[String, String] = match
+      parallel_groups_by_traj.get(ti) {
+      Some(m) => m
+      None => Map([])
+    }
     let traj_call_ids : Map[String, Bool] = Map([])
     let seen_content_hashes : Map[String, Int32] = Map([])
     let traj_domains : Map[String, Bool] = Map([])
@@ -112,7 +125,8 @@ pub fn audit_trajectories(
     let mut prev_turn_index = 0
     let mut has_partial_call = false
     let failed_calls : Array[(String, Int64?)] = []
-    let success_calls : Array[(String, Int64?)] = []
+    // O(C) index replacing previous O(F * S) nested recovery scan
+    let max_success_start_by_url : Map[String, Int64] = Map([])
     let mut valid_user_turns = 0
     let mut all_event_turns = traj.turns.length() > 0
     let mut any_tool_calls = false
@@ -260,11 +274,20 @@ pub fn audit_trajectories(
 
       // Audit each tool call in this turn
       let mut prev_call_end : Int64? = None
+      let mut prev_call_group = ""
       for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
         let tc = turn.tool_calls[ci]
         total_calls = total_calls + 1
         // Never embed raw tc.call_id into location or message (prevents identifier echoing)
         let cloc = loc + ".call[" + (ci + 1).to_string() + "]"
+        let is_async = match traj_async.get(tc.call_id) {
+          Some(true) => true
+          _ => false
+        }
+        let cur_group = match traj_pgroups.get(tc.call_id) {
+          Some(g) => g
+          None => ""
+        }
 
         // R02: Global unique call_id
         match global_call_ids.get(tc.call_id) {
@@ -309,7 +332,7 @@ pub fn audit_trajectories(
             }
             match turn_ms {
               Some(a_ms) =>
-                if e_ms > a_ms {
+                if !is_async && e_ms > a_ms {
                   findings.push({
                     rule_id: "R01-AFTER-ASSISTANT",
                     severity: P0Critical,
@@ -320,20 +343,25 @@ pub fn audit_trajectories(
                 }
               None => ()
             }
-            match prev_call_end {
-              Some(pe) =>
-                if s_ms < pe {
-                  findings.push({
-                    rule_id: "R01-CALL-OVERLAP",
-                    severity: P1Warning,
-                    trajectory_id: traj.id,
-                    location: cloc + ".started_at",
-                    message: "Sequential tool calls overlap in timestamps within the same turn",
-                  })
-                }
-              None => ()
+            let same_parallel_group = cur_group != "" &&
+              cur_group == prev_call_group
+            if !is_async {
+              match prev_call_end {
+                Some(pe) =>
+                  if !allow_parallel_calls && !same_parallel_group && s_ms < pe {
+                    findings.push({
+                      rule_id: "R01-CALL-OVERLAP",
+                      severity: P1Warning,
+                      trajectory_id: traj.id,
+                      location: cloc + ".started_at",
+                      message: "Sequential tool calls overlap in timestamps within the same turn",
+                    })
+                  }
+                None => ()
+              }
+              prev_call_end = Some(e_ms)
+              prev_call_group = cur_group
             }
-            prev_call_end = Some(e_ms)
           }
           _ =>
             findings.push({
@@ -427,11 +455,19 @@ pub fn audit_trajectories(
               })
             }
             if is_valid_doc {
-              let succ_start : Int64? = match start_res {
-                Ok(ms) => Some(ms)
-                Err(_) => None
+              match start_res {
+                Ok(s_ms) =>
+                  if tc.url != "" {
+                    match max_success_start_by_url.get(tc.url) {
+                      Some(prev_max) =>
+                        if s_ms > prev_max {
+                          max_success_start_by_url.set(tc.url, s_ms)
+                        }
+                      None => max_success_start_by_url.set(tc.url, s_ms)
+                    }
+                  }
+                Err(_) => ()
               }
-              success_calls.push((tc.url, succ_start))
               let fp = content_fingerprint(tc.content)
               match seen_content_hashes.get(fp) {
                 Some(_) =>
@@ -540,7 +576,7 @@ pub fn audit_trajectories(
       }
     }
 
-    // R05: Task-level overall_status consistency
+    // R05: Task-level overall_status consistency (O(C) via per-URL max_success_start_ms)
     // A failed call is considered recovered ONLY if a later valid success call targets
     // the exact same non-empty URL with started_at >= failed.finished_at.
     let mut has_unrecovered_failure = has_partial_call
@@ -548,20 +584,9 @@ pub fn audit_trajectories(
       let (f_url, f_end_opt) = failed_calls[fi]
       let mut recovered = false
       if f_url != "" {
-        match f_end_opt {
-          Some(f_end) =>
-            for si = 0; si < success_calls.length(); si = si + 1 {
-              let (s_url, s_start_opt) = success_calls[si]
-              match s_start_opt {
-                Some(s_start) =>
-                  if s_url == f_url && s_start >= f_end {
-                    recovered = true
-                    break
-                  }
-                None => ()
-              }
-            }
-          None => ()
+        match (f_end_opt, max_success_start_by_url.get(f_url)) {
+          (Some(f_end), Some(s_max)) => if s_max >= f_end { recovered = true }
+          _ => ()
         }
       }
       if !recovered {
@@ -639,6 +664,15 @@ pub fn audit_trajectories(
     valid_content_bytes,
     findings: active_findings,
   }
+}
+
+///|
+/// Run the full trajectlint audit suite on a collection of parsed trajectories.
+pub fn audit_trajectories(
+  trajectories : Array[Trajectory],
+  config~ : AuditConfig = AuditConfig::default(),
+) -> AuditReport {
+  audit_trajectories_with_options(trajectories, config, Map([]), Map([]), false)
 }
 
 ///|

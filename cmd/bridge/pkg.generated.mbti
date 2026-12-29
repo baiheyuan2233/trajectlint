@@ -4,6 +4,8 @@ package "baiheyuan2233/trajectlint/cmd/bridge"
 // Values
 pub fn audit(String) -> String
 
+pub fn audit_provenance(String, Bool) -> String
+
 pub fn redact(String) -> String
 
 // Errors

@@ -121,3 +121,10 @@ node review/followup-13.mjs
 | 技术贡献与攻关 | 25 | RFC 8259 键名解码（含代理对）、递归 JSON 值解析、精确占位符、回答级证据追溯与三态真值设计 | 需补充自研解析与外部库组合的定量取舍说明 |
 | 生态增量 | 25 | `integration/` 联合消费示例；明确与 `TraceCheck` 非重叠边界 | 未发布 Mooncakes；暂无独立第三方项目真实采用与反馈 |
 | 开发与验证能力 | 25 | TDD 失败-修复-复验全记录；CI 门禁解析结构化 JSON 结果并验磁盘文件；文档/版本/定位规则一致 | 缺少独立盲测数据与远端 GitHub Actions 绿色运行记录 |
+
+### Phase 2 复核 · 2026-12-29 · 回答级证据追溯上线（本地提交前快照）
+
+- **Phase 1 远端 CI**：提交 `6513085` 已推送至 GitHub，Run [`52547797937`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52547797937) 中 `ubuntu-latest` 与 `windows-latest` 已全部 15/15 步骤成功，`macos-latest` 核查状态详见最终汇报。
+- **Phase 2 实现状态**：纯 MoonBit `provenance.mbt` 已实现并行增量数据模型（`ToolCall`/`Turn`/`Trajectory`/`AuditConfig`/`AuditReport` 零改动，`integration/consumer/main.mbt` 零修改通过 `js` 与 `wasm-gc`）、`R05-STATUS-CONFLICT` 优化至 $O(C)$、跨轮未来证据拦截（`R08-FUTURE-EVIDENCE`）、异步生命周期、合法并行、显式 `retry_of` DAG 环检测与记忆化恢复、隐式有序回退、严格模式 `P0` 三态阻断、报告零回显与 `cli.mjs --provenance` / `--provenance-strict`。
+- **测试与基准**：MoonBit **57/57**（6 目标）、CLI **10/10**、`scripts/verify_external.mjs` **12/12 PASS**（91/93 外部回归）；`scripts/bench_provenance.mjs` 实测 100/1,000/5,000 条严格模式分别 `69.93 / 505.64 / 2,122.55 ms`。
+- **仍未完成**：Mooncakes 正式发布（按决策暂缓）、独立第三方项目真实采用与真实连续日志盲测、Native Windows MinGW 验证。
