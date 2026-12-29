@@ -143,3 +143,26 @@ test "ProvenanceStreamSession bounds findings without swallowing P0 counts or HO
     Err(e) => fail(e)
   }
 }
+
+///|
+test "B2 exact call_id scanner handles JSON escapes and forced hash-bucket collisions" {
+  let l1 = "{\"id\":\"t1\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"{\\\"call_id\\\":\\\"decoy\\\"}\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"a\\u005fb\",\"tool_name\":\"http_fetch\",\"url\":\"https://x.invalid/1\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"x\"}]}]}"
+  let l2 = "{\"id\":\"t2\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"hi\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"a_b\",\"tool_name\":\"http_fetch\",\"url\":\"https://x.invalid/2\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"y\"}]}]}"
+  let l3 = "{\"id\":\"t3\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"hi\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"a_c\",\"tool_name\":\"http_fetch\",\"url\":\"https://x.invalid/3\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"z\"}]}]}"
+  let dups = @trajectlint.b2_find_duplicate_call_ids_jsonl(
+    l1 + "\n" + l2 + "\n" + l3,
+  )
+  assert_eq(dups.length(), 1)
+  assert_eq(dups[0], "a_b")
+  let ids1 : Array[String] = []
+  @trajectlint.scan_line_call_ids(l1, ids1)
+  assert_eq(ids1.length(), 1)
+  assert_eq(ids1[0], "a_b")
+  // Forced collision test using whitebox-free ExactBucketSet behavior via duplicate check
+  let b1 = "{\"id\":\"c1\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"\",\"tool_calls\":[{\"call_id\":\"Ea\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"\"}]}]}"
+  let b2 = "{\"id\":\"c2\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"\",\"tool_calls\":[{\"call_id\":\"FB\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"\"}]}]}"
+  assert_eq(
+    @trajectlint.b2_find_duplicate_call_ids_jsonl(b1 + "\n" + b2).length(),
+    0,
+  )
+}

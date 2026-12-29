@@ -6,6 +6,10 @@ pub fn audit(String) -> String
 
 pub fn audit_provenance(String, Bool) -> String
 
+pub fn b2_scan_dup_ids(String) -> String
+
+pub fn b2_stream_begin(String, Bool) -> Int32
+
 pub fn redact(String) -> String
 
 pub fn stream_abort(Int32) -> Unit

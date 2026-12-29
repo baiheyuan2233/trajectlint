@@ -14,6 +14,12 @@ pub fn audit_provenance_trajectories(Array[ProvenanceTrajectory], config? : Prov
 
 pub fn audit_trajectories(Array[Trajectory], config? : AuditConfig) -> AuditReport
 
+pub fn b2_find_duplicate_call_ids_jsonl(String) -> Array[String]
+
+pub fn b2_parse_dup_ids_json(String) -> Result[Array[String], String]
+
+pub fn b2_scan_dup_ids_json(String) -> String
+
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
 
 pub fn content_fingerprint(String) -> String
@@ -59,6 +65,8 @@ pub fn render_markdown(AuditReport) -> String
 pub fn render_provenance_json(ProvenanceAuditReport) -> String
 
 pub fn render_provenance_markdown(ProvenanceAuditReport) -> String
+
+pub fn scan_line_call_ids(String, Array[String]) -> Unit
 
 pub fn utf8_byte_len(String) -> Int32
 
@@ -225,6 +233,9 @@ pub struct ProvenanceStreamSession {
   mut failed_citations : Int32
   mut clock_skew_tolerated_count : Int32
   mut truncated_findings : Int32
+  known_dup_mode : Bool
+  known_dup_set : Map[String, Bool]
+  seen_in_b2 : Map[String, Bool]
   call_id_to_idx : Map[String, Int32]
   traj_ids : Array[String]
   call_owner_traj : Array[Int32]
@@ -245,6 +256,7 @@ pub fn ProvenanceStreamSession::feed_jsonl(Self, String) -> Result[Unit, String]
 pub fn ProvenanceStreamSession::finish(Self) -> Result[ProvenanceAuditReport, String]
 pub fn ProvenanceStreamSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_base(config? : AuditConfig, max_findings? : Int32) -> Self
+pub fn ProvenanceStreamSession::new_with_known_dups(Array[String], config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::truncated_findings_count(Self) -> Int32
 
 #derive(Eq, @debug.Debug)

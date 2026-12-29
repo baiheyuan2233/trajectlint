@@ -108,3 +108,30 @@ pub fn stream_abort(handle : Int32) -> Unit {
     None => ()
   }
 }
+
+///|
+#export_name("b2_scan_dup_ids")
+pub fn b2_scan_dup_ids(input : String) -> String {
+  @lib.b2_scan_dup_ids_json(input)
+}
+
+///|
+#export_name("b2_stream_begin")
+pub fn b2_stream_begin(dup_json : String, strict : Bool) -> Int32 {
+  let dups = match @lib.b2_parse_dup_ids_json(dup_json) {
+    Ok(arr) => arr
+    Err(_) => return -1
+  }
+  let h = stream_next_handle.val
+  stream_next_handle.val = h + 1
+  let cfg = if strict {
+    @lib.ProvenanceConfig::strict()
+  } else {
+    @lib.ProvenanceConfig::default()
+  }
+  stream_sessions.set(
+    h,
+    (@lib.ProvenanceStreamSession::new_with_known_dups(dups, config=cfg), false),
+  )
+  h
+}

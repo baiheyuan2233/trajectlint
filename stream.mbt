@@ -40,6 +40,10 @@ pub struct ProvenanceStreamSession {
   mut failed_citations : Int32
   mut clock_skew_tolerated_count : Int32
   mut truncated_findings : Int32
+  // B2 two-pass mode: when `known_dup_set` is present, skip recording first-owner edges completely!
+  known_dup_mode : Bool
+  known_dup_set : Map[String, Bool]
+  seen_in_b2 : Map[String, Bool]
   // Single compact integer index (B1)
   call_id_to_idx : Map[String, Int32]
   traj_ids : Array[String]
@@ -89,6 +93,9 @@ pub fn ProvenanceStreamSession::new(
     failed_citations: 0,
     clock_skew_tolerated_count: 0,
     truncated_findings: 0,
+    known_dup_mode: false,
+    known_dup_set: Map([]),
+    seen_in_b2: Map([]),
     call_id_to_idx: Map([]),
     traj_ids: [],
     call_owner_traj: [],
@@ -122,6 +129,25 @@ pub fn ProvenanceStreamSession::new_base(
 }
 
 ///|
+/// Create a B2 Pass-2 streaming session with an exact pre-scanned duplicate `call_id` set.
+/// Skips all `traj_ids`, `call_owner_traj`, and `edge_*` allocations!
+pub fn ProvenanceStreamSession::new_with_known_dups(
+  known_dups : Array[String],
+  config~ : ProvenanceConfig = ProvenanceConfig::strict(),
+  max_findings~ : Int32 = 2000,
+) -> ProvenanceStreamSession {
+  let kd : Map[String, Bool] = Map([])
+  for i = 0; i < known_dups.length(); i = i + 1 {
+    kd.set(known_dups[i], true)
+  }
+  {
+    ..ProvenanceStreamSession::new(config~, max_findings~),
+    known_dup_mode: true,
+    known_dup_set: kd,
+  }
+}
+
+///|
 pub fn ProvenanceStreamSession::truncated_findings_count(
   self : ProvenanceStreamSession,
 ) -> Int32 {
@@ -142,6 +168,8 @@ fn ProvenanceStreamSession::release_indexes(
   self : ProvenanceStreamSession,
 ) -> Unit {
   self.pending_parts.clear()
+  self.known_dup_set.clear()
+  self.seen_in_b2.clear()
   self.call_id_to_idx.clear()
   self.traj_ids.clear()
   self.call_owner_traj.clear()
@@ -351,88 +379,129 @@ fn ProvenanceStreamSession::process_line(
   }
   let traj = pt.trajectory
   let prov = pt.provenance
-  let traj_idx = self.traj_ids.length()
-  self.traj_ids.push(traj.id)
+  let traj_idx = if self.known_dup_mode {
+    0
+  } else {
+    let idx = self.traj_ids.length()
+    self.traj_ids.push(traj.id)
+    idx
+  }
 
   let amap : Map[String, Bool] = Map([])
   let pmap : Map[String, String] = Map([])
-  for mi = 0; mi < prov.call_meta.length(); mi = mi + 1 {
-    let cm = prov.call_meta[mi]
-    if cm.execution_mode is Async {
-      amap.set(cm.call_id, true)
-    }
-    if cm.parallel_group != "" {
-      pmap.set(cm.call_id, cm.parallel_group)
+  if prov.call_meta.length() > 0 {
+    for mi = 0; mi < prov.call_meta.length(); mi = mi + 1 {
+      let cm = prov.call_meta[mi]
+      if cm.execution_mode is Async {
+        amap.set(cm.call_id, true)
+      }
+      if cm.parallel_group != "" {
+        pmap.set(cm.call_id, cm.parallel_group)
+      }
     }
   }
 
   let base_findings : Array[Finding] = []
-  let (c, d, b) = audit_single_trajectory_base(
-    traj,
-    self.config.base,
-    amap,
-    pmap,
-    self.config.allow_parallel_calls,
-    fn(cid) {
-      match self.call_id_to_idx.get(cid) {
-        Some(idx) => {
-          self.call_flags[idx] = self.call_flags[idx] | 1
-          if self.call_owner_traj[idx] != traj_idx &&
-            (self.call_flags[idx] & 2) == 0 {
-            self.revoke_edges(idx)
-          }
+  let local_cid_idx : Map[String, Int32] = Map([])
+  let (c, d, b) = if self.known_dup_mode {
+    audit_single_trajectory_base(
+      traj,
+      self.config.base,
+      amap,
+      pmap,
+      self.config.allow_parallel_calls,
+      fn(cid) {
+        if self.seen_in_b2.contains(cid) {
           true
-        }
-        None => {
-          let new_idx = self.call_owner_traj.length()
-          self.call_id_to_idx.set(cid, new_idx)
-          self.call_owner_traj.push(traj_idx)
-          self.call_flags.push(0)
-          self.call_edge_head.push(-1)
+        } else {
+          self.seen_in_b2.set(cid, true)
           false
         }
-      }
-    },
-    base_findings,
-  )
+      },
+      base_findings,
+    )
+  } else {
+    audit_single_trajectory_base(
+      traj,
+      self.config.base,
+      amap,
+      pmap,
+      self.config.allow_parallel_calls,
+      fn(cid) {
+        match self.call_id_to_idx.get(cid) {
+          Some(idx) => {
+            local_cid_idx.set(cid, idx)
+            self.call_flags[idx] = self.call_flags[idx] | 1
+            if self.call_owner_traj[idx] != traj_idx &&
+              (self.call_flags[idx] & 2) == 0 {
+              self.revoke_edges(idx)
+            }
+            true
+          }
+          None => {
+            let new_idx = self.call_owner_traj.length()
+            self.call_id_to_idx.set(cid, new_idx)
+            local_cid_idx.set(cid, new_idx)
+            self.call_owner_traj.push(traj_idx)
+            self.call_flags.push(0)
+            self.call_edge_head.push(-1)
+            false
+          }
+        }
+      },
+      base_findings,
+    )
+  }
   self.total_trajectories = self.total_trajectories + 1
   self.total_calls = self.total_calls + c
   self.unique_valid_docs = self.unique_valid_docs + d
   self.valid_content_bytes = self.valid_content_bytes + b
 
-  let sc = audit_single_trajectory_provenance(
-    pt,
-    self.config,
-    base_findings,
-    fn(cid) {
-      match self.call_id_to_idx.get(cid) {
-        Some(idx) => (self.call_flags[idx] & 1) != 0
-        None => false
-      }
-    },
-    None,
-    fn(f) { self.push_finding(f) },
-    fn(cid, tp, cp, kp, kind_with_skew, main_fidx, skew_fidx) {
-      match self.call_id_to_idx.get(cid) {
-        Some(idx) =>
-          if self.call_owner_traj[idx] == traj_idx &&
-            (self.call_flags[idx] & 1) == 0 {
-            let e_idx = self.edge_next.length()
-            self.edge_next.push(self.call_edge_head[idx])
-            self.edge_turn_pos.push(tp)
-            self.edge_cit_pos.push(cp)
-            self.edge_call_pos.push(kp)
-            self.edge_kind.push(kind_with_skew)
-            self.edge_fidx.push(main_fidx)
-            if skew_fidx != -1 {
-              self.edge_skew_fidx.set(e_idx, skew_fidx)
+  let sc = if self.known_dup_mode {
+    audit_single_trajectory_provenance(
+      pt,
+      self.config,
+      base_findings,
+      fn(cid) { self.known_dup_set.contains(cid) },
+      None,
+      fn(f) { self.push_finding(f) },
+      fn(_cid, _tp, _cp, _kp, _kind, _mf, _sf) { () },
+    )
+  } else {
+    audit_single_trajectory_provenance(
+      pt,
+      self.config,
+      base_findings,
+      fn(cid) {
+        match local_cid_idx.get(cid) {
+          Some(idx) => (self.call_flags[idx] & 1) != 0
+          None => false
+        }
+      },
+      None,
+      fn(f) { self.push_finding(f) },
+      fn(cid, tp, cp, kp, kind_with_skew, main_fidx, skew_fidx) {
+        match local_cid_idx.get(cid) {
+          Some(idx) =>
+            if self.call_owner_traj[idx] == traj_idx &&
+              (self.call_flags[idx] & 1) == 0 {
+              let e_idx = self.edge_next.length()
+              self.edge_next.push(self.call_edge_head[idx])
+              self.edge_turn_pos.push(tp)
+              self.edge_cit_pos.push(cp)
+              self.edge_call_pos.push(kp)
+              self.edge_kind.push(kind_with_skew)
+              self.edge_fidx.push(main_fidx)
+              if skew_fidx != -1 {
+                self.edge_skew_fidx.set(e_idx, skew_fidx)
+              }
+              self.call_edge_head[idx] = e_idx
             }
-            self.call_edge_head[idx] = e_idx
-          }
-        None => ()
-      }
-    },
-  )
+          None => ()
+        }
+      },
+    )
+  }
 
   self.total_assistant_turns = self.total_assistant_turns +
     sc.total_assistant_turns
