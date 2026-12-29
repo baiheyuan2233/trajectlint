@@ -229,127 +229,125 @@ pub fn parse_provenance_trajectory_json(
   input : String,
 ) -> Result[ProvenanceTrajectory, String] {
   let clean_input = strip_bom(input)
-  let trajectory = match parse_trajectory_json(clean_input) {
-    Ok(t) => t
-    Err(e) => return Err(e)
-  }
   let parsed = @json.parse(clean_input) catch {
     e => return Err("JSON parse error: " + e.to_string())
   }
+  let m = match parsed {
+    Object(obj) => obj
+    _ => return Err("trajectory root must be a JSON object")
+  }
+  let trajectory = match parse_trajectory_from_json_obj(m) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
   let call_meta : Array[CallProvenanceMeta] = []
   let turn_meta : Array[TurnProvenanceMeta] = []
-  match parsed {
-    Object(m) =>
-      match m.get("turns") {
-        Some(Array(turns_arr)) =>
-          for k = 0; k < turns_arr.length(); k = k + 1 {
-            match turns_arr[k] {
-              Object(tm) => {
-                let turn_index = trajectory.turns[k].turn_index
-                let citations : Array[AnswerCitation] = []
-                match tm.get("citations") {
-                  Some(Array(carr)) =>
-                    for j = 0; j < carr.length(); j = j + 1 {
-                      match parse_citation_obj(carr[j]) {
-                        Ok(c) => citations.push(c)
-                        Err(e) =>
-                          return Err("turn[" + (k + 1).to_string() + "] " + e)
-                      }
-                    }
-                  Some(_) =>
-                    return Err(
-                      "turn[" +
-                      (k + 1).to_string() +
-                      "] field 'citations' must be a JSON array",
-                    )
-                  None => ()
+  match m.get("turns") {
+    Some(Array(turns_arr)) =>
+      for k = 0; k < turns_arr.length(); k = k + 1 {
+        match turns_arr[k] {
+          Object(tm) => {
+            let turn_index = trajectory.turns[k].turn_index
+            let citations : Array[AnswerCitation] = []
+            match tm.get("citations") {
+              Some(Array(carr)) =>
+                for j = 0; j < carr.length(); j = j + 1 {
+                  match parse_citation_obj(carr[j]) {
+                    Ok(c) => citations.push(c)
+                    Err(e) =>
+                      return Err("turn[" + (k + 1).to_string() + "] " + e)
+                  }
                 }
-                match tm.get("cited_call_ids") {
-                  Some(Array(ids_arr)) =>
-                    for j = 0; j < ids_arr.length(); j = j + 1 {
-                      match ids_arr[j] {
-                        String(cid) =>
-                          citations.push({
-                            claim_id: "",
-                            call_ids: [cid],
-                            role: Supporting,
-                          })
-                        _ =>
-                          return Err(
-                            "turn[" +
-                            (k + 1).to_string() +
-                            "] field 'cited_call_ids' must contain only JSON strings",
-                          )
-                      }
-                    }
-                  Some(_) =>
-                    return Err(
-                      "turn[" +
-                      (k + 1).to_string() +
-                      "] field 'cited_call_ids' must be a JSON array",
-                    )
-                  None => ()
+              Some(_) =>
+                return Err(
+                  "turn[" +
+                  (k + 1).to_string() +
+                  "] field 'citations' must be a JSON array",
+                )
+              None => ()
+            }
+            match tm.get("cited_call_ids") {
+              Some(Array(ids_arr)) =>
+                for j = 0; j < ids_arr.length(); j = j + 1 {
+                  match ids_arr[j] {
+                    String(cid) =>
+                      citations.push({
+                        claim_id: "",
+                        call_ids: [cid],
+                        role: Supporting,
+                      })
+                    _ =>
+                      return Err(
+                        "turn[" +
+                        (k + 1).to_string() +
+                        "] field 'cited_call_ids' must contain only JSON strings",
+                      )
+                  }
                 }
-                if citations.length() > 0 {
-                  turn_meta.push({ turn_index, citations, })
-                }
-                match tm.get("tool_calls") {
-                  Some(Array(tc_arr)) =>
-                    for ci = 0; ci < tc_arr.length(); ci = ci + 1 {
-                      match tc_arr[ci] {
-                        Object(cm) => {
-                          let cid = trajectory.turns[k].tool_calls[ci].call_id
-                          let execution_mode = match cm.get("execution_mode") {
-                            Some(_) =>
-                              match
-                                get_str_strict(cm, "execution_mode", "sync") {
-                                Ok(mode_str) =>
-                                  match parse_execution_mode(mode_str) {
-                                    Ok(em) => em
-                                    Err(e) => return Err("tool_call: " + e)
-                                  }
-                                Err(e) => return Err("tool_call " + e)
+              Some(_) =>
+                return Err(
+                  "turn[" +
+                  (k + 1).to_string() +
+                  "] field 'cited_call_ids' must be a JSON array",
+                )
+              None => ()
+            }
+            if citations.length() > 0 {
+              turn_meta.push({ turn_index, citations, })
+            }
+            match tm.get("tool_calls") {
+              Some(Array(tc_arr)) =>
+                for ci = 0; ci < tc_arr.length(); ci = ci + 1 {
+                  match tc_arr[ci] {
+                    Object(cm) => {
+                      let cid = trajectory.turns[k].tool_calls[ci].call_id
+                      let execution_mode = match cm.get("execution_mode") {
+                        Some(_) =>
+                          match get_str_strict(cm, "execution_mode", "sync") {
+                            Ok(mode_str) =>
+                              match parse_execution_mode(mode_str) {
+                                Ok(em) => em
+                                Err(e) => return Err("tool_call: " + e)
                               }
-                            None => Unspecified
-                          }
-                          let delivered_at = match
-                            get_str_strict(cm, "delivered_at", "") {
-                            Ok(v) => v
                             Err(e) => return Err("tool_call " + e)
                           }
-                          let retry_of = match
-                            get_str_strict(cm, "retry_of", "") {
-                            Ok(v) => v
-                            Err(e) => return Err("tool_call " + e)
-                          }
-                          let parallel_group = match
-                            get_str_strict(cm, "parallel_group", "") {
-                            Ok(v) => v
-                            Err(e) => return Err("tool_call " + e)
-                          }
-                          if !(execution_mode is Unspecified) ||
-                            delivered_at != "" ||
-                            retry_of != "" ||
-                            parallel_group != "" {
-                            call_meta.push({
-                              call_id: cid,
-                              execution_mode,
-                              delivered_at,
-                              retry_of,
-                              parallel_group,
-                            })
-                          }
-                        }
-                        _ => ()
+                        None => Unspecified
+                      }
+                      let delivered_at = match
+                        get_str_strict(cm, "delivered_at", "") {
+                        Ok(v) => v
+                        Err(e) => return Err("tool_call " + e)
+                      }
+                      let retry_of = match get_str_strict(cm, "retry_of", "") {
+                        Ok(v) => v
+                        Err(e) => return Err("tool_call " + e)
+                      }
+                      let parallel_group = match
+                        get_str_strict(cm, "parallel_group", "") {
+                        Ok(v) => v
+                        Err(e) => return Err("tool_call " + e)
+                      }
+                      if !(execution_mode is Unspecified) ||
+                        delivered_at != "" ||
+                        retry_of != "" ||
+                        parallel_group != "" {
+                        call_meta.push({
+                          call_id: cid,
+                          execution_mode,
+                          delivered_at,
+                          retry_of,
+                          parallel_group,
+                        })
                       }
                     }
-                  _ => ()
+                    _ => ()
+                  }
                 }
-              }
               _ => ()
             }
           }
-        _ => ()
+          _ => ()
+        }
       }
     _ => ()
   }
@@ -365,16 +363,17 @@ pub fn parse_provenance_jsonl(
   jsonl : String,
 ) -> Result[Array[ProvenanceTrajectory], String] {
   let clean_jsonl = strip_bom(jsonl)
-  let lines = clean_jsonl.split("\n").collect()
   let out : Array[ProvenanceTrajectory] = []
-  for i = 0; i < lines.length(); i = i + 1 {
-    let trimmed = lines[i].trim().to_owned()
+  let mut line_no = 0
+  for line in clean_jsonl.split("\n") {
+    line_no = line_no + 1
+    let trimmed = line.trim().to_owned()
     if trimmed == "" {
       continue
     }
     match parse_provenance_trajectory_json(trimmed) {
       Ok(pt) => out.push(pt)
-      Err(e) => return Err("line " + (i + 1).to_string() + ": " + e)
+      Err(e) => return Err("line " + line_no.to_string() + ": " + e)
     }
   }
   Ok(out)

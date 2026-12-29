@@ -223,6 +223,43 @@ fn strip_bom(s : String) -> String {
 }
 
 ///|
+/// Internal helper: construct a `Trajectory` from an already-parsed JSON object map.
+/// Eliminates duplicate `@json.parse` calls inside `parse_provenance_trajectory_json`.
+fn parse_trajectory_from_json_obj(
+  m : Map[String, Json],
+) -> Result[Trajectory, String] {
+  let id = get_str(m, "id", get_str(m, "trajectory_id", ""))
+  if id.trim().to_owned() == "" {
+    return Err("trajectory missing required 'id' or 'trajectory_id'")
+  }
+  let turns : Array[Turn] = []
+  match m.get("turns") {
+    Some(Array(arr)) =>
+      for i = 0; i < arr.length(); i = i + 1 {
+        match parse_turn(arr[i], i) {
+          Ok(t) => turns.push(t)
+          Err(e) => return Err("trajectory " + id + ": " + e)
+        }
+      }
+    _ => return Err("trajectory " + id + " missing 'turns' array")
+  }
+  let overall_status = match get_str_strict(m, "overall_status", "success") {
+    Ok(v) => v
+    Err(e) => return Err("trajectory: " + e)
+  }
+  let unresolved_items = match get_str_array_strict(m, "unresolved_items") {
+    Ok(v) => v
+    Err(e) => return Err("trajectory: " + e)
+  }
+  let referenced_call_ids = match
+    get_str_array_strict(m, "referenced_call_ids") {
+    Ok(v) => v
+    Err(e) => return Err("trajectory: " + e)
+  }
+  Ok({ id, overall_status, turns, unresolved_items, referenced_call_ids, })
+}
+
+///|
 /// Parse a single Trajectory JSON string (strips optional leading UTF-8 BOM).
 pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
   let clean_input = strip_bom(input)
@@ -230,38 +267,7 @@ pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
     e => return Err("JSON parse error: " + e.to_string())
   }
   match parsed {
-    Object(m) => {
-      let id = get_str(m, "id", get_str(m, "trajectory_id", ""))
-      if id.trim().to_owned() == "" {
-        return Err("trajectory missing required 'id' or 'trajectory_id'")
-      }
-      let turns : Array[Turn] = []
-      match m.get("turns") {
-        Some(Array(arr)) =>
-          for i = 0; i < arr.length(); i = i + 1 {
-            match parse_turn(arr[i], i) {
-              Ok(t) => turns.push(t)
-              Err(e) => return Err("trajectory " + id + ": " + e)
-            }
-          }
-        _ => return Err("trajectory " + id + " missing 'turns' array")
-      }
-      let overall_status = match
-        get_str_strict(m, "overall_status", "success") {
-        Ok(v) => v
-        Err(e) => return Err("trajectory: " + e)
-      }
-      let unresolved_items = match get_str_array_strict(m, "unresolved_items") {
-        Ok(v) => v
-        Err(e) => return Err("trajectory: " + e)
-      }
-      let referenced_call_ids = match
-        get_str_array_strict(m, "referenced_call_ids") {
-        Ok(v) => v
-        Err(e) => return Err("trajectory: " + e)
-      }
-      Ok({ id, overall_status, turns, unresolved_items, referenced_call_ids, })
-    }
+    Object(m) => parse_trajectory_from_json_obj(m)
     _ => Err("trajectory root must be a JSON object")
   }
 }
@@ -270,16 +276,17 @@ pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
 /// Parse a multi-line JSONL dataset (strips optional leading UTF-8 BOM; blank lines ignored).
 pub fn parse_jsonl(jsonl : String) -> Result[Array[Trajectory], String] {
   let clean_jsonl = strip_bom(jsonl)
-  let lines = clean_jsonl.split("\n").collect()
   let out : Array[Trajectory] = []
-  for i = 0; i < lines.length(); i = i + 1 {
-    let trimmed = lines[i].trim().to_owned()
+  let mut line_no = 0
+  for line in clean_jsonl.split("\n") {
+    line_no = line_no + 1
+    let trimmed = line.trim().to_owned()
     if trimmed == "" {
       continue
     }
     match parse_trajectory_json(trimmed) {
       Ok(traj) => out.push(traj)
-      Err(e) => return Err("line " + (i + 1).to_string() + ": " + e)
+      Err(e) => return Err("line " + line_no.to_string() + ": " + e)
     }
   }
   Ok(out)

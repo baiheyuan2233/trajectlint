@@ -112,6 +112,27 @@ const sha256 = createHash('sha256').update(zipBytes).digest('hex')
 const tmpDir = mkdtempSync(join(tmpdir(), 'trajectlint-pkg-check-'))
 try {
   unzipArchive(zipPath, tmpDir)
+  // Per-file SHA256 verification (equivalent to review-fc266b7/zipcheck.py)
+  const fileHashes = {}
+  const hashMismatches = []
+  for (const rel of listedFiles) {
+    const unpackedFile = join(tmpDir, rel)
+    const srcFile = resolve(rel)
+    if (!existsSync(unpackedFile) || !existsSync(srcFile)) {
+      hashMismatches.push(rel)
+      continue
+    }
+    const hUnpacked = createHash('sha256').update(readFileSync(unpackedFile)).digest('hex')
+    const hSrc = createHash('sha256').update(readFileSync(srcFile)).digest('hex')
+    fileHashes[rel] = hUnpacked
+    if (hUnpacked !== hSrc) hashMismatches.push(rel)
+  }
+  const canonicalContentSha = createHash('sha256')
+    .update(JSON.stringify(Object.fromEntries(Object.entries(fileHashes).sort())))
+    .digest('hex')
+  if (hashMismatches.length > 0) {
+    throw new Error(`Archive file SHA256 mismatch: ${hashMismatches.join(', ')}`)
+  }
   // Standalone check & test outside any parent moon.work
   run('moon', ['check', '--deny-warn'], tmpDir)
   run('moon', ['test', '--target', 'wasm-gc'], tmpDir)
@@ -121,7 +142,9 @@ try {
     archive: `_build/publish/${pkgName}-${version}.zip`,
     size_bytes: zipBytes.length,
     sha256,
+    canonical_content_sha256: canonicalContentSha,
     file_count: listedFiles.length,
+    file_hash_mismatches: hashMismatches.length,
     required_checked: REQUIRED_PATHS.length,
     forbidden_found: forbiddenFound.length,
     standalone_checks: ['moon check --deny-warn', 'moon test --target wasm-gc', 'moon test --target js'],

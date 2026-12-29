@@ -17,7 +17,8 @@ fn is_valid_overall_status(s : String) -> Bool {
 }
 
 ///|
-/// Run all 4 privacy/secret detectors uniformly on any text field, never echoing raw values.
+/// Run all 4 privacy/secret detectors uniformly on any text field using a single shared `Array[Char]`,
+/// never echoing raw values.
 fn scan_field_pii(
   findings : Array[Finding],
   traj_id : String,
@@ -27,7 +28,8 @@ fn scan_field_pii(
   if text == "" {
     return
   }
-  let ips = find_ipv4_leaks(text)
+  let chars = text.to_array()
+  let ips = find_ipv4_spans(chars)
   for i = 0; i < ips.length(); i = i + 1 {
     findings.push({
       rule_id: "R06-PII-IP",
@@ -37,7 +39,7 @@ fn scan_field_pii(
       message: "Unredacted IPv4 address detected",
     })
   }
-  let emails = find_email_leaks(text)
+  let emails = find_email_spans(chars, default_allowed_email_domains())
   for i = 0; i < emails.length(); i = i + 1 {
     findings.push({
       rule_id: "R06-PII-EMAIL",
@@ -47,7 +49,7 @@ fn scan_field_pii(
       message: "Private email address detected",
     })
   }
-  let paths = find_local_path_leaks(text)
+  let paths = find_local_path_spans(chars)
   for i = 0; i < paths.length(); i = i + 1 {
     findings.push({
       rule_id: "R06-PII-PATH",
@@ -57,7 +59,7 @@ fn scan_field_pii(
       message: "Local filesystem path detected",
     })
   }
-  let secret_res = scan_secrets_unified(text.to_array())
+  let secret_res = scan_secrets_unified(chars)
   for i = 0; i < secret_res.spans.length(); i = i + 1 {
     findings.push({
       rule_id: "R06-SECRET",

@@ -173,24 +173,23 @@ pub(all) struct ProvenanceConfig {
 
 ### 5.1 真实规模化与内存基准（`node scripts/bench_provenance.mjs --profile both --runs 5`）
 
-测试环境：Windows x64、AMD Ryzen 9 8945HX（32 逻辑核）、Node.js v24.22.2、`moon 0.1.20261218 (6ec65ea 2026-12-18)`、`strict_provenance: true`。**每个规模均在独立新 Node 子进程内执行**（预热 1 次、计时 5 次取中位数，每次校验 `verdict === 'GO'` 与精确 `verified_citations`），避免小规模污染大规模峰值 RSS。
+测试环境：Windows x64、AMD Ryzen 9 8945HX（32 逻辑核）、Node.js v24.22.2、`moon 0.1.20261218 (6ec65ea 2026-12-18)`、`strict_provenance: true`。**每个规模均在独立新 Node 子进程内执行**（预热 1 次、计时 5 次取中位数，每次校验 `verdict === 'GO'` 与精确 `verified_citations`）。本轮已实施单次 `@json.parse`、共享 `Array[Char]` 与非 `collect()` 流式按行切片三项内部优化：
 
 | 模式 | 形态 | 轨迹数 | 工具调用/引用数 | 输入字节 | 中位耗时 | 吞吐 (MiB/s) | 速率 (traj/s) | 进程峰值 RSS (KiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `js-release-bridge` | batch | 100 | 600 | 278,329 | 38.31 ms | 6.93 | 2,610 | 85,636 |
-| `js-release-bridge` | batch | 1,000 | 6,000 | 2,810,029 | 319.15 ms | 8.40 | 3,133 | 239,132 |
-| `js-release-bridge` | batch | 5,000 | 30,000 | 14,170,029 | 1,572.51 ms | 8.59 | 3,180 | 309,440 |
-| `js-release-bridge` | batch | 10,000 | 60,000 | 28,370,029 | 3,112.61 ms | 8.69 | 3,213 | 592,540 |
-| `js-release-bridge` | single-long | 1 | 2,000 | 1,331,232 | 153.45 ms | 8.27 | 7 | 230,268 |
-| `js-debug-bridge` | batch | 100 | 600 | 278,329 | 42.74 ms | 6.21 | 2,340 | 86,652 |
-| `js-debug-bridge` | batch | 1,000 | 6,000 | 2,810,029 | 391.61 ms | 6.84 | 2,554 | 230,212 |
-| `js-debug-bridge` | batch | 5,000 | 30,000 | 14,170,029 | 1,827.11 ms | 7.40 | 2,737 | 317,520 |
-| `js-debug-bridge` | batch | 10,000 | 60,000 | 28,370,029 | 3,620.42 ms | 7.47 | 2,762 | 595,200 |
-| `js-debug-bridge` | single-long | 1 | 2,000 | 1,331,232 | 166.76 ms | 7.61 | 6 | 232,324 |
-| `debug-cli-e2e` | batch-cli | 100 | 600 | 278,329 | 208.56 ms | 1.27 | 479 | —（子进程未单测） |
-| `debug-cli-e2e` | batch-cli | 1,000 | 6,000 | 2,810,029 | 832.91 ms | 3.22 | 1,201 | —（子进程未单测） |
+| `js-release-bridge` | batch | 100 | 600 | 278,329 | 41.76 ms | 6.36 | 2,395 | 85,484 |
+| `js-release-bridge` | batch | 1,000 | 6,000 | 2,810,029 | 305.58 ms | 8.77 | 3,272 | 235,584 |
+| `js-release-bridge` | batch | 5,000 | 30,000 | 14,170,029 | 1,569.81 ms | 8.61 | 3,185 | 318,940 |
+| `js-release-bridge` | batch | 10,000 | 60,000 | 28,370,029 | 2,888.48 ms | 9.37 | 3,462 | 599,548 |
+| `js-release-bridge` | single-long | 1 | 2,000 | 1,331,232 | 147.40 ms | 8.61 | 7 | 220,256 |
+| `js-release-bridge` | longfield (160 KiB) | 16 | 16 | 2,632,051 | 798.67 ms | 3.14 | 20 | 316,792 |
+| `js-debug-bridge` | batch | 10,000 | 60,000 | 28,370,029 | 3,393.51 ms | 7.97 | 2,947 | 601,072 |
+| `js-debug-bridge` | longfield (160 KiB) | 16 | 16 | 2,632,051 | 946.94 ms | 2.65 | 17 | 322,640 |
+| `debug-cli-e2e` | batch-cli | 100 | 600 | 278,329 | 205.05 ms | 1.29 | 488 | —（子进程未单测） |
+| `debug-cli-e2e` | batch-cli | 1,000 | 6,000 | 2,810,029 | 817.66 ms | 3.28 | 1,223 | —（子进程未单测） |
 
-*(注：1,000 → 10,000 条 10× 规模增长在 release 下耗时增长 9.75×，debug 下增长 9.24×，呈近线性扩展。该结果仅反映上述机器、JS 桥接与合成多轮/单长轨迹分布，不代表生产真实日志性能。)*
+- **优化前后对照（10,000 条 `js-release-bridge`）**：耗时 `3,112.61 ms` → **`2,888.48 ms`**（吞吐 `8.69` → **`9.37 MiB/s`**，提速约 **7.8%**）；进程峰值 RSS `592,540 KiB` → **`599,548 KiB`**（+1.2% 波动，**未达成降低 ≥20% 的实验目标**）。原因是 `audit_provenance_jsonl` 仍一次性将全部 10,000 条反序列化后的 `ProvenanceTrajectory`（含全部 60,000 个正文字符串与报告明细）驻留 V8 堆中；进一步降峰需要按行流式审计并释放单条轨迹对象。
+- *(注：仅反映上述硬件、JS 桥接与合成分布，桥吞吐不可直接等同于 CLI 吞吐。)*
 
 ### 5.2 剩余已知限制
 

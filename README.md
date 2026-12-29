@@ -160,10 +160,12 @@ node scripts/eval_pipeline.mjs
   - `review/spacing84.mjs`：**6/6**（修复前 `84dd55b` 为 4/6；已关闭 `password= 527` 与 `api_key= DemoValue8432`，保留行尾空值与空示例）
   - `review/policy-email.mjs`：**15/15**（关闭 `ietf.org`/`w3.org` 默认豁免与原样落盘；覆盖大写、子域名、仿冒域名、全字段与组织 URL 保留）
 - **Moon Trace 离线适配器与冻结评测管线** (`node scripts/eval_pipeline.mjs`)：
-  - **Group A（真实库格式 / 合成输入，32 条轨迹 / 64 Span）**：`structure=GO`, `privacy=HOLD`（检出 32 处输入 IPv4；32 处 `review@example.org` 透明单列计数），`false_cross_trace_dups=0`，`root_end_delta_ms={0:4, 1:28}`，`answer_provenance=unavailable (not_applicable=true)`。
-  - **Group B（确定性注入变体与对照）**：`verify_external` **13/13**、Moon Trace 变体 **8/8**、显式 sidecar 对照 **4/4**，`go_written_residual=0, report_echo=0`。
-  - **Group C（许可明确的公开真实日志）**：`0` 条随仓打包（支持 `--external-jsonl <path>` 离线只读评测）。
-  - **Group D（独立第三方采用）**：`0`。
+  - **Group A（真实库格式 / 合成输入，32 条轨迹 / 64 Span）**：`structure=GO`, `privacy=HOLD`（检出 32 处输入 IPv4；32 处 `review@example.org` 透明单列计数），`scoped_mapping={unique_scoped_ids:64, scoped_id_collisions:0, cross_trace_local_id_reuses:2, reverse_mapping_verified:true}`，`root_end_delta_ms={0:4, 1:28}`，`action="read_only_audit"`，`publishable=false`，`answer_provenance=unavailable (not_applicable=true)`。
+  - **Group B（确定性注入变体与对照）**：`verify_external` **13/13**（8 组套件共 **108** 行，实际观测 `observed_residual_count=0, observed_echo_count=0`）、Moon Trace 变体 **9/9**、独立 sidecar **4/4**、真实 Trace+Sidecar 配对对照 **6/6**、`verify_moon_trace_cases.mjs` **24/24**。
+  - **Group C（公开许可真实日志 — [`OpenHands/openhands-feedback`](https://huggingface.co/datasets/OpenHands/openhands-feedback/blob/main/README.md)，MIT，修订 `facf45600d625510b98222ec584a8c9ac59272a2`，`train 0..31`，仅存聚合统计零原始数据）**：32 行 / 1,902 事件 / 3,763 非空字符串（87,402,892 字节；`canonical_sha256=aff51a5d9358292c62f3674b578e8b5fdc7092caf23aee130ba9745bbc598a4a`）；`16 KiB / 160 KiB / 6 MiB` 依次命中 **68 / 100 / 136** 个字符串（跳过 **99 / 53 / 0**，`non_idempotent=0`），`with_timezone=0 / with_citations=0 / with_delivery=0 -> answer_provenance=unavailable`。**自然规则命中 ≠ 已人工确认泄漏（`human_confirmed_leaks=0`）**；另支持 `--external-jsonl <path>` 逐行混合格式只读评测（含 `--require-external-coverage` 门禁）。
+  - **Group D（独立第三方维护者采用）**：`0`。
+  - **双 60 秒答辩演示**：[`scripts/demo_60s.mjs`](scripts/demo_60s.mjs)（本地合成对照）、[`integration/demo_60s/`](integration/demo_60s/main.mbt)（真实三库纯 MoonBit 对照）与 [`scripts/demo_60s_real_world.mjs`](scripts/demo_60s_real_world.mjs)（OpenHands 聚合覆盖边界 + 真实 Trace+Sidecar 配对错引拦截）。
+- **核心包边界**：`integration/moon_trace` 与 `integration/openhands` 均为独立子模块，**不在**核心 Mooncakes 归档内；核心 `moon.mod` 保持零外部依赖。
 - **Native 后端**：本机 Windows 无 MSVC（MinGW 编译 MoonBit Windows 运行时报错 `#error "Currently only MSVC is supported on Windows"`），WSL `Ubuntu-22.04` 未安装 `moon`；Linux Native 验证已加入独立 GitHub Actions 任务 `native-ubuntu`。
 - **三库联合消费** (`integration/consumer`)：`valid` 放行，`late`、`missing`、`wrong_step`、`both` 均按预期拦截（`js` 与 `wasm-gc` 双后端通过）。
 

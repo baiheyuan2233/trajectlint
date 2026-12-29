@@ -79,16 +79,49 @@ function generateSingleLong(calls) {
   return JSON.stringify({id: 'bench_single_long', overall_status: 'success', unresolved_items: [], referenced_call_ids: refs, turns})
 }
 
+function generateLongFieldBatch(trajectories, bodyBytes) {
+  const lines = []
+  const pad = 'Synthetic log line mimicking real agent observation output without secrets. '
+  const reps = Math.ceil(bodyBytes / pad.length)
+  for (let i = 0; i < trajectories; i++) {
+    const base = i * 20
+    const cid = `lf_${i}_c1`
+    const body = (`Obs #${i}: ` + pad.repeat(reps)).slice(0, bodyBytes)
+    lines.push(JSON.stringify({
+      id: `bench_lf_${i}`,
+      overall_status: 'success',
+      unresolved_items: [],
+      referenced_call_ids: [cid],
+      turns: [
+        {turn_index: 1, role: 'user', timestamp: makeTimestamp(base), content: 'Inspect large synthetic observation.'},
+        {
+          turn_index: 2, role: 'assistant', timestamp: makeTimestamp(base + 5 + (i % 3)),
+          content: 'Reviewed synthetic observation cleanly.',
+          citations: [{claim_id: `lf_cl_${i}`, call_ids: [cid], role: 'supporting'}],
+          tool_calls: [
+            {call_id: cid, tool_name: 'http_fetch', url: `https://lf.invalid/${i}`, status: 'success', started_at: makeTimestamp(base + 1), finished_at: makeTimestamp(base + 2), http_status: 200, content: body},
+          ],
+        },
+      ],
+    }))
+  }
+  return lines.join('\n')
+}
+
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b)
   return sorted[Math.floor(sorted.length / 2)]
 }
 
 async function runWorker(profile, kind, scale, runs) {
-  const payload = kind === 'long' ? generateSingleLong(scale) : generateBatch(scale)
+  const payload = kind === 'long'
+    ? generateSingleLong(scale)
+    : kind === 'longfield'
+      ? generateLongFieldBatch(scale, 163840)
+      : generateBatch(scale)
   const expectedTraj = kind === 'long' ? 1 : scale
-  const expectedCalls = kind === 'long' ? scale : scale * 6
-  const expectedCits = kind === 'long' ? scale : scale * 6
+  const expectedCalls = kind === 'long' ? scale : kind === 'longfield' ? scale : scale * 6
+  const expectedCits = expectedCalls
   const bytes = Buffer.byteLength(payload, 'utf8')
 
   if (kind === 'cli') {
@@ -184,7 +217,7 @@ if (args[0] === '--worker') {
   const moonVer = spawnSync('moon', ['version'], {encoding: 'utf8'})
   const results = []
   for (const profile of profiles) {
-    for (const [kind, scale] of [['batch', 100], ['batch', 1000], ['batch', 5000], ['batch', 10000], ['long', 2000]]) {
+    for (const [kind, scale] of [['batch', 100], ['batch', 1000], ['batch', 5000], ['batch', 10000], ['long', 2000], ['longfield', 16]]) {
       const r = spawnSync(process.execPath, [process.argv[1], '--worker', profile, kind, String(scale), String(runs)], {encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})
       if (r.status !== 0) throw new Error(`worker failed (${profile} ${kind} ${scale}): ${r.stderr}`)
       results.push(JSON.parse(r.stdout.trim()))
