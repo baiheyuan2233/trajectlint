@@ -19,29 +19,25 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 | **已实现并已验证 (`v0.2.0`)** | 统一结构化隐私扫描、脱敏与不确定边界阻断 | 递归 RFC 8259 JSON 值解析（含 `\uXXXX` 键名解码、数字/混合数组/嵌套对象）、完整占位符精确匹配、敏感键短值保护、Header/Query/PEM/Bearer、全盘符及 POSIX 路径、IPv4/Email、截断/未闭合容器保守 `HOLD` |
 | **已实现并已验证 (`v0.2.0`)** | JS Bridge、Node CLI、OTLP 单 span 投影与外部回归 CI | 仅在最终 `GO` 时以 `wx`/`0o600` 写出新文件；CI 显式构建 JS 桥并运行 `node scripts/verify_external.mjs` 检查 `pass`/`residual`/`echo` 与落盘文件 |
 | **已实现并已验证 (`v0.2.0`)** | 三库联合消费集成示例 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 联合运行 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0`（5 条合成对照场景） |
-| **已实现并已验证 (`Phase 2`)** | **Answer-level Evidence Provenance（回答级证据追溯）** | 纯 MoonBit [`provenance.mbt`](provenance.mbt) + `cli.mjs --provenance` / `--provenance-strict`：拦截跨轮未来证据引用（`R08-FUTURE-EVIDENCE`）、异步生命周期（`delivered_at`）、合法并行（`parallel_group`）、显式 `retry_of` 恢复/环检测、时钟偏差容忍及严格模式 `P0` 三态阻断；旧公共类型 100% 源码兼容（`integration/consumer/main.mbt` 零改动通过） |
+| **已实现并已验证 (`Phase 2`)** | **Answer-level Evidence Provenance（回答级证据追溯）** | 纯 MoonBit [`provenance.mbt`](provenance.mbt) + `cli.mjs --provenance` / `--provenance-strict`：拦截跨轮未来证据引用（`R08-FUTURE-EVIDENCE`）、统一交付时间校验（违规引用不计入 `verified_citations`）、合法并行（`parallel_group`）、显式 `retry_of` 恢复/错序/跨目标/环检测、时钟偏差容忍及严格模式 `P0` 三态阻断；旧 `v0.2.0` 核心 API 保持不变（`integration/consumer/main.mbt` 零改动通过），Phase 2 增量 API 迁移说明见下文 |
+| **规划/调研完成（未获外部采用）** | **60 秒对照演示与生态调研** | [`scripts/demo_60s.mjs`](scripts/demo_60s.mjs) 与 [`docs/ecosystem-adoption-plan.md`](docs/ecosystem-adoption-plan.md)（调研公开仓库与接入协议；**尚无可核实的第三方独立采用记录**） |
 | **待完成（外部发布动作）** | **Mooncakes.io 正式发布** | 本地 `moon package --list` 已通过；因本机尚未执行 `moon login`，`baiheyuan2233/trajectlint@0.2.0` **尚未发布到 mooncakes.io** |
 
 ---
 
-## 安装与消费
+## 安装与消费（区分 MoonBit 库与 Node CLI）
 
 当前仓库 `baiheyuan2233/trajectlint@0.2.0` **尚未发布到 Mooncakes 注册表**（需维护者完成 `moon login && moon publish`）。
 
-- **当前可用方式（本地 workspace）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)，在 `moon.work` 中引用本地检出的仓库目录，即可直接导入：
-  ```moonbit
-  let report = @trajectlint.audit_jsonl(jsonl_text)
-  match report {
-    Ok(r) => println(@trajectlint.render_markdown(r))
-    Err(e) => println("Parse error: " + e)
-  }
-
-  let safe = @trajectlint.redact_sensitive(raw_log)
-  ```
-- **发布后预期方式（尚未验证，待发布后在空目录复测）**：
-  ```sh
-  moon add baiheyuan2233/trajectlint@0.2.0
-  ```
+- **MoonBit 核心库（发布前本地 workspace 方式）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)。发布归档通过 [`.moonignore`](.moonignore) 排除了 `integration/`、`review/`、`scripts/`、`docs/` 等开发目录，确保安装包自身不携带嵌套模块或本地工作区依赖。
+- **Node CLI（从仓库检出目录运行）**：`cli.mjs` 与 `cmd/bridge` 位于仓库中（不在 Mooncakes 纯库归档内），在仓库根目录运行 `moon build --target js` 后通过 `node cli.mjs ...` 使用。
+- **兼容性与迁移说明**：
+  - `v0.2.0` 核心 API（`ToolCall`、`Turn`、`Trajectory`、`AuditConfig`、`AuditReport`、`audit_jsonl`、`audit_trajectories`、`redact_sensitive`）保持不变，`integration/consumer/main.mbt` 无需改动即可编译运行。
+  - Phase 2 直接调用方（`e77b927 -> 28dfc2e+`）存在三处新增枚举/字段变更，旧代码对 `CallExecutionMode` 做穷尽匹配或构造 `AnswerProvenanceSummary` 字面量时会触发编译错误（已独立复现 `Error [0011]` 与 `Error [4044]`）：
+    1. `CallExecutionMode` 新增 `Unspecified`（省略 JSON `execution_mode` 字段时使用）；
+    2. `UnverifiableReason` 新增 `AmbiguousDuplicateCallId`；
+    3. `AnswerProvenanceSummary` 新增 `not_applicable : Bool`。
+  - 最小新接口消费参考见 [`provenance_test.mbt`](provenance_test.mbt) 中的 `minimal new-API provenance consumer` 用例。
 
 ---
 
@@ -75,9 +71,8 @@ node cli.mjs examples/demo.jsonl --redact clean.jsonl
 node cli.mjs clean.jsonl
 node cli.mjs --otlp examples/otlp.json
 
-# 核心卖点对照演示：同一条跨轮未来证据轨迹
-node cli.mjs examples/future_evidence.jsonl                     # 默认轨迹级检查 -> GO (100)
-node cli.mjs --provenance-strict examples/future_evidence.jsonl # 严格回答级追溯 -> HOLD (R08-FUTURE-EVIDENCE)
+# 核心卖点 60 秒可复现对照演示（自检隐私、步骤、默认 GO、严格 HOLD、修正后 GO）
+node scripts/demo_60s.mjs
 ```
 
 - 默认每行一条 JSON 轨迹（UTF-8，自动剥离可选开头 BOM），要求 `id` 或 `trajectory_id` 以及 `turns` 数组。字段示例见 [`examples/demo.jsonl`](examples/demo.jsonl)。
@@ -122,8 +117,9 @@ moon run . --target wasm-gc
 
 ### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-- **MoonBit 核心测试**：**57/57** 通过（含 6 组新增 Phase 2 `provenance_test.mbt` 核心测试；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
-- **Node CLI 集成测试** (`cli.test.mjs`)：**10/10** 通过（含 `--provenance-strict` 跨轮未来证据阻断不落盘及零回显测试）。
+- **MoonBit 核心测试**：**63/63** 通过（含 9 组 `provenance_test.mbt` 回归与新接口最小消费测试；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **Node CLI 集成测试** (`cli.test.mjs`)：**11/11** 通过（含 `review-28dfc2e` 新增 12 例时间边界/时区/生命周期/批次/空 ID 断言及 `--provenance-strict` 跨轮未来证据阻断）。
+- **60 秒对照演示** (`node scripts/demo_60s.mjs`)：5 个节点全部断言通过（隐私干净 + 步骤一致 + 默认 `GO` + 严格 `HOLD` 捕获 `R08-FUTURE-EVIDENCE` + 修正对照 `GO`）。
 - **规模化基准** (`node scripts/bench_provenance.mjs`, `js-debug-bridge`, `strict_provenance: true`)：100 条 `69.93 ms`（3.80 MiB/s）、1,000 条 `505.64 ms`（5.30 MiB/s）、5,000 条 `2,122.55 ms`（6.37 MiB/s，含 30,000 调用与 30,000 引用）。
 - **内置合成基准** (`evaluate.mjs`)：
   - 开发集 `--dev`（17 阳性 / 17 阴性）：`miss=0, residual=0, damage=0`
@@ -153,7 +149,7 @@ moon run . --target wasm-gc
 | `R04-TRUNCATED` | **P0** | 硬截断标记（`[...truncated...]`） |
 | `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | UTF-8 精确字节校验、导航/SPA 噪声及单轨迹内正文 FNV-1a 去重 |
 | `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | HTTP 状态码范围及 `success` 与非 2xx/3xx 冲突 |
-| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | 失败证据摘要非空及任务状态一致性（仅当失败调用之后存在同非空 URL 且 `started_at >= failed.finished_at` 的有效 `success` 调用且 `unresolved_items` 为空时视为已恢复） |
+| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1（默认）/ P0（严格）** | 失败证据摘要非空及任务状态一致性：默认 `audit_trajectories` 匹配 `(tool_name, url)` 与 `started_at >= failed.finished_at`（未恢复报 `P1Warning`）；严格 `--provenance-strict` 进一步要求有效交付时间 `<= last_assistant_ms + skew`，未恢复升为 `P0Critical` 强制 `HOLD` |
 | `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | 全字段统一 4 类检测（`turn.content`、`url`、`content`、`error_snippet`、`unresolved_items`）：统一解析入口 `scan_secrets_unified`；RFC 8259 键名解码（含 `\uXXXX` 与代理对）与递归 JSON 值解析（字符串/数字/混合数组/嵌套对象，未闭合或畸形触发 `HOLD`）；仅放行完整占位符，拦截 `[REDACTED]...` 部分遮蔽；显式敏感键短值保护（保留 `api_key= ` 空示例）；全盘符与 POSIX `/Users/`/`/home/`/`/root/` 保留句末标点；URL 内 IPv4（含 `request=https://...` 日志前缀）与非 URL `Product/x.y.z.w` / `RFC <num> x.y.z.w` 区分；报告零回显 |
 | `R06-COACHING` | **P1** | 脚本化凑轮引导语检测 |
 | `R07-LOW-DIVERSITY` | **P1** | 可选最小唯一来源域名多样性检查（`AuditConfig.min_unique_domains`） |
@@ -187,6 +183,9 @@ moon run . --target wasm-gc
 - `docs/answer-level-evidence-provenance.md` — Phase 2 回答级证据追溯设计规范、复杂度分析与实测基准
 - `provenance.mbt` / `provenance_test.mbt` — Phase 2 纯 MoonBit 回答级证据追溯实现与测试
 - `scripts/bench_provenance.mjs` — Phase 2 严格模式规模化吞吐基准脚本
+- `scripts/demo_60s.mjs` — 60 秒可复现对照演示脚本（隐私 + 步骤 + 默认 GO + 严格 HOLD + 修正 GO）
+- `docs/ecosystem-adoption-plan.md` — 公开仓库调研、`moon-trace` 映射方案与冻结本地实测协议
+- `.moonignore` — Mooncakes 发布归档排除规则（剔除嵌套 `integration/` 与开发脚本）
 - `HACKATHON.md` — 黑客松申报、验收与复核记录
 
 ---

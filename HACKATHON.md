@@ -127,4 +127,12 @@ node review/followup-13.mjs
 - **Phase 1 远端 CI**：提交 `6513085` 已推送至 GitHub，Run [`52547797937`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52547797937) 中 `ubuntu-latest` 与 `windows-latest` 已全部 15/15 步骤成功，`macos-latest` 核查状态详见最终汇报。
 - **Phase 2 实现状态**：纯 MoonBit `provenance.mbt` 已实现并行增量数据模型（`ToolCall`/`Turn`/`Trajectory`/`AuditConfig`/`AuditReport` 零改动，`integration/consumer/main.mbt` 零修改通过 `js` 与 `wasm-gc`）、`R05-STATUS-CONFLICT` 优化至 $O(C)$、跨轮未来证据拦截（`R08-FUTURE-EVIDENCE`）、异步生命周期、合法并行、显式 `retry_of` DAG 环检测与记忆化恢复、隐式有序回退、严格模式 `P0` 三态阻断、报告零回显与 `cli.mjs --provenance` / `--provenance-strict`。
 - **测试与基准**：MoonBit **57/57**（6 目标）、CLI **10/10**、`scripts/verify_external.mjs` **12/12 PASS**（91/93 外部回归）；`scripts/bench_provenance.mjs` 实测 100/1,000/5,000 条严格模式分别 `69.93 / 505.64 / 2,122.55 ms`。
-- **仍未完成**：Mooncakes 正式发布（按决策暂缓）、独立第三方项目真实采用与真实连续日志盲测、Native Windows MinGW 验证。
+- **仍未完成**：Mooncakes 正式发布（待登录/授权后执行）、独立第三方项目真实采用与真实连续日志盲测、Native Windows MinGW 验证。
+
+### 发布前复核 · 2026-12-30 · 响应 `review-28dfc2e`
+
+- **三态统计修复**：`provenance.mbt` 增加 `lifecycle_invalid`，修复 `explicit-sync-equal` 虽 `HOLD` 但计入 `verified_citations=2` 的缺陷，现为 `total=2, verified=1, unverifiable=0, failed=1, HOLD, disk=false`。
+- **回归扩展**：`review-28dfc2e` 新增 12 例已全部作为有断言 CLI 测试纳入 `cli.test.mjs`（**11/11**）并在 `provenance_test.mbt` 补充对应单测与最小新接口消费测试（MoonBit **63/63**）。
+- **兼容性与打包**：独立复现 `compat.mbt` 的 `Error [0011]` 与 `Error [4044]`，已删除 README 中“100% 源码兼容”表述并补充迁移说明；新增 `.moonignore` 排除嵌套 `integration/` 及开发脚本，发布归档解压至独立目录可自包含通过检查与测试。
+- **60 秒演示与生态调研**：新增 `scripts/demo_60s.mjs`（5 拍全部自检通过）与 `docs/ecosystem-adoption-plan.md`（公开仓调研与 `moon-trace` 离线适配协议；当前无外部采用记录）。
+- **Mooncakes 状态**：`moon view baiheyuan2233/trajectlint` 返回 404（版本空闲），本机 `moon whoami` 为 `Not logged in`，未执行 `moon publish`。

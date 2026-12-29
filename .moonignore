@@ -1,0 +1,15 @@
+_build/
+.mooncakes/
+.moonagent/
+.git/
+.github/
+.githooks/
+integration/
+review/
+scripts/
+docs/
+AGENTS.md
+HACKATHON.md
+evaluate.mjs
+cli.mjs
+cli.test.mjs

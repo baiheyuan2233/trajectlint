@@ -66,11 +66,10 @@ $$
 
 ## 3. 源码兼容与并行数据模型（回应 `review-84dd55b` #1）
 
-**关键修正**：仅让 JSON 字段可选只能保证*输入*兼容，**若直接给现有 `ToolCall` / `Turn` / `AuditConfig` / `AuditReport` 追加字段，会导致已有 MoonBit 消费工程的结构体字面量编译失败**（例如 `integration/consumer/main.mbt`）。
+**兼容性精确说明（依据 `review-28dfc2e` 实测校正）**：
 
-因此 Phase 2 采用**并行增量模型 + 零破坏公共 API**：
-
-- **`types.mbt` 中的 `ToolCall`、`Turn`、`Trajectory`、`AuditConfig`、`AuditReport` 保持 100% 不变**，确保 `integration/consumer/main.mbt` **无需修改一行源码**即可持续编译并通过测试。
+- **`v0.2.0` 核心 API 保持不变**：`types.mbt` 中的 `ToolCall`、`Turn`、`Trajectory`、`AuditConfig`、`AuditReport` 零改动，`integration/consumer/main.mbt` 无需修改即可编译通过。
+- **Phase 2 增量 API 迁移说明（`e77b927 -> 28dfc2e+`）**：新增 `CallExecutionMode::Unspecified`、`UnverifiableReason::AmbiguousDuplicateCallId`、`AnswerProvenanceSummary.not_applicable : Bool`；直接对 `CallExecutionMode` 穷尽匹配或构造 `AnswerProvenanceSummary` 字面量的调用方需同步更新（已独立复现 `Error [0011]` 与 `Error [4044]`）。
 - 所有回答级证据追溯类型与入口放在新模块 `provenance.mbt`：
 
 ```moonbit
@@ -169,6 +168,8 @@ pub(all) struct ProvenanceConfig {
 - `UnverifiableReason` 新增 `AmbiguousDuplicateCallId`：批内/轨迹内重复 `call_id` 的引用**不计入 `verified_citations`**。
 - `AnswerProvenanceSummary` 新增 `not_applicable : Bool`：无助手轮次时置 `true`，严格模式 `HOLD`，兼容模式发 `P2Info`。
 - `auditor.mbt` 中 `R04-DUP-CONTENT` 在 FNV-1a 指纹命中后再逐字符比对原文；`R05-STATUS-CONFLICT` 按 `(tool_name, url)` 联合匹配（基础模式仍维持 `P1Warning` 兼容）。
+
+`provenance.mbt` 中对 `delivered_at` 违规的调用同时置 `lifecycle_invalid = true`：Pass 2 仍照常检查未来证据冲突，但不再将该违规引用计入 `verified_citations`，而是计入 `failed_citations`（`Failed("R08-INVALID-ASYNC-LIFECYCLE")`），保证 `verified_citations + unverifiable_citations + failed_citations == total_citations`。
 
 ### 5.1 真实规模化基准（`node scripts/bench_provenance.mjs`）
 
