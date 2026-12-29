@@ -16,9 +16,11 @@ pub fn audit_trajectories(Array[Trajectory], config? : AuditConfig) -> AuditRepo
 
 pub fn b2_find_duplicate_call_ids_jsonl(String) -> Array[String]
 
-pub fn b2_parse_dup_ids_json(String) -> Result[Array[String], String]
+pub fn b2_parse_snapshot_token(String) -> Result[(Array[String], Int64, UInt64, UInt64), String]
 
 pub fn b2_scan_dup_ids_json(String) -> String
+
+pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
 
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
 
@@ -67,6 +69,8 @@ pub fn render_provenance_json(ProvenanceAuditReport) -> String
 pub fn render_provenance_markdown(ProvenanceAuditReport) -> String
 
 pub fn scan_line_call_ids(String, Array[String]) -> Unit
+
+pub fn scan_line_call_ids_checked(String, Array[String]) -> Result[Unit, String]
 
 pub fn utf8_byte_len(String) -> Int32
 
@@ -117,6 +121,30 @@ pub(all) struct AuditReport {
   valid_content_bytes : Int32
   findings : Array[Finding]
 }
+
+pub struct B2TwoPassSession {
+  config : ProvenanceConfig
+  max_findings : Int32
+  mut phase : Int32
+  mut failed_err : String?
+  mut p1_line_no : Int32
+  p1_pending : Array[String]
+  mut p1_pending_len : Int32
+  mut p1_bom_stripped : Bool
+  mut p1_len : Int64
+  mut p1_h1 : UInt64
+  mut p1_h2 : UInt64
+  seen_buckets : Map[UInt64, Array[String]]
+  dup_set : Map[String, Bool]
+  dup_list : Array[String]
+  mut pass2_sess : ProvenanceStreamSession?
+}
+pub fn B2TwoPassSession::abort(Self) -> Unit
+pub fn B2TwoPassSession::begin_pass2(Self) -> Result[Unit, String]
+pub fn B2TwoPassSession::feed_pass1(Self, String) -> Result[Unit, String]
+pub fn B2TwoPassSession::feed_pass2(Self, String) -> Result[Unit, String]
+pub fn B2TwoPassSession::finish(Self) -> Result[(ProvenanceAuditReport, Int32), String]
+pub fn B2TwoPassSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum CallExecutionMode {
@@ -236,6 +264,13 @@ pub struct ProvenanceStreamSession {
   known_dup_mode : Bool
   known_dup_set : Map[String, Bool]
   seen_in_b2 : Map[String, Bool]
+  expect_snapshot : Bool
+  exp_snap_len : Int64
+  exp_snap_h1 : UInt64
+  exp_snap_h2 : UInt64
+  mut cur_snap_len : Int64
+  mut cur_snap_h1 : UInt64
+  mut cur_snap_h2 : UInt64
   call_id_to_idx : Map[String, Int32]
   traj_ids : Array[String]
   call_owner_traj : Array[Int32]
@@ -257,6 +292,7 @@ pub fn ProvenanceStreamSession::finish(Self) -> Result[ProvenanceAuditReport, St
 pub fn ProvenanceStreamSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_base(config? : AuditConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_with_known_dups(Array[String], config? : ProvenanceConfig, max_findings? : Int32) -> Self
+pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(Array[String], Int64, UInt64, UInt64, config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::truncated_findings_count(Self) -> Int32
 
 #derive(Eq, @debug.Debug)

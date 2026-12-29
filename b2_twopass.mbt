@@ -1,9 +1,13 @@
 ///|
-/// Experiment B2: Two-pass exact duplicate `call_id` scanner and hash-bucket verification helper.
-/// Strictly handles RFC 8259 JSON string escapes (delegating escaped tokens to `@json.parse`)
-/// and tracks container depth (`root -> turns[] -> tool_calls[] -> call_obj`) so unrelated strings
-/// are never misinterpreted as `call_id`s.
-/// Bucket lookup ALWAYS verifies exact full-string equality on bucket hit.
+/// Experiment B2: Two-pass exact duplicate `call_id` scanner with:
+/// - Strict RFC 8259 duplicate structural key rejection (including escaped equivalent keys)
+/// - Dual 64-bit (128-bit) streaming snapshot digest + length verification across Pass 1 and Pass 2
+/// - Zero-`to_array()` UTF-16 code-unit scanning and zero-allocation skipping of body strings
+/// - Exact full-string equality check on hash-bucket hit (never trusts hash alone)
+/// - Incremental streaming `B2TwoPassSession` (zero whole-file `readFileSync`)
+
+///|
+let max_b2_line_units : Int32 = 16 * 1024 * 1024
 
 ///|
 priv struct ExactBucketSet {
@@ -25,7 +29,7 @@ fn ExactBucketSet::hash_with_seed(s : String, seed : UInt64) -> UInt64 {
 }
 
 ///|
-/// Insert `s` using hash bucket `hash_fn(s)`. Returns `true` iff `s` already existed (exact match).
+/// Insert `s` using hash bucket `h`. Returns `true` iff `s` already existed (exact match).
 fn ExactBucketSet::insert_with_hash(
   self : ExactBucketSet,
   s : String,
@@ -49,96 +53,268 @@ fn ExactBucketSet::insert_with_hash(
 }
 
 ///|
-/// Decode a raw JSON string literal starting at `quote_idx` (`chars[quote_idx] == '"'`).
-/// Returns `(decoded_value, next_index_after_closing_quote)`.
-fn read_json_string_exact(
-  chars : Array[Char],
-  quote_idx : Int32,
-) -> (String, Int32) {
-  let n = chars.length()
-  let mut p = quote_idx + 1
-  let mut has_escape = false
-  while p < n {
-    let c = chars[p]
-    if c == '\\' {
-      has_escape = true
-      p = p + 2
-    } else if c == '"' {
-      let buf = StringBuilder()
-      for k = quote_idx + 1; k < p; k = k + 1 {
-        buf.write_char(chars[k])
-      }
-      let raw_inner = buf.to_string()
-      if !has_escape {
-        return (raw_inner, p + 1)
-      }
-      let quoted = "\"" + raw_inner + "\""
-      let decoded = match (@json.parse(quoted) catch { _ => Json::null() }) {
-        String(v) => v
-        _ => raw_inner
-      }
-      return (decoded, p + 1)
-    } else {
-      p = p + 1
-    }
+/// Update dual 64-bit streaming snapshot digest (128-bit combined) over raw UTF-16 code units.
+fn snapshot_hash_update(
+  s : String,
+  len : Int64,
+  h1 : UInt64,
+  h2 : UInt64,
+) -> (Int64, UInt64, UInt64) {
+  let n = s.length()
+  let mut nh1 = h1
+  let mut nh2 = h2
+  for i = 0; i < n; i = i + 1 {
+    let cu = s.code_unit_at(i).to_int().to_uint64()
+    nh1 = (nh1 ^ cu) * 1099511628211UL
+    nh2 = (nh2 ^ (cu + 0x9E3779B97F4A7C15UL)) * 0xBF58476D1CE4E5B9UL
+    nh2 = nh2 ^ (nh2 >> 29)
   }
-  ("", n)
+  (len + n.to_int64(), nh1, nh2)
 }
 
 ///|
-fn skip_ws(chars : Array[Char], start : Int32) -> Int32 {
-  let n = chars.length()
-  let mut p = start
-  while p < n {
-    let c = chars[p]
-    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-      p = p + 1
+fn uint64_to_hex(v : UInt64) -> String {
+  let buf = StringBuilder()
+  for shift = 60; shift >= 0; shift = shift - 4 {
+    let nibble = ((v >> shift) & 0xFUL).to_int()
+    let ch = if nibble < 10 {
+      Int32::unsafe_to_char(48 + nibble)
     } else {
-      break
+      Int32::unsafe_to_char(87 + nibble)
     }
+    buf.write_char(ch)
+  }
+  buf.to_string()
+}
+
+///|
+fn hex_to_uint64(s : String) -> Result[UInt64, String] {
+  if s.length() != 16 {
+    return Err("invalid hex digest length")
+  }
+  let mut v : UInt64 = 0UL
+  for i = 0; i < 16; i = i + 1 {
+    let c = s.code_unit_at(i).to_int()
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else {
+      return Err("invalid hex character in digest")
+    }
+    v = (v << 4) | d.to_uint64()
+  }
+  Ok(v)
+}
+
+///|
+fn is_ws_cu(cu : Int32) -> Bool {
+  cu == 32 || cu == 9 || cu == 13 || cu == 10
+}
+
+///|
+fn skip_ws_cu(s : String, start : Int32) -> Int32 {
+  let n = s.length()
+  let mut p = start
+  while p < n && is_ws_cu(s.code_unit_at(p).to_int()) {
+    p = p + 1
   }
   p
 }
 
 ///|
+/// Skip a JSON string literal starting at `quote_idx` with ZERO heap allocation.
+/// Returns `(end_quote_idx, has_escape)` or `(-1, false)` if unterminated.
+fn scan_json_str_bounds(s : String, quote_idx : Int32) -> (Int32, Bool) {
+  let n = s.length()
+  let mut p = quote_idx + 1
+  let mut has_escape = false
+  while p < n {
+    let cu = s.code_unit_at(p).to_int()
+    if cu == 92 {
+      // '\\'
+      has_escape = true
+      p = p + 2
+    } else if cu == 34 {
+      // '"'
+      return (p, has_escape)
+    } else {
+      p = p + 1
+    }
+  }
+  (-1, false)
+}
+
+///|
+fn decode_json_str_span(
+  s : String,
+  quote_idx : Int32,
+  end_quote : Int32,
+  has_escape : Bool,
+) -> String {
+  if !has_escape {
+    return s[quote_idx + 1:end_quote].to_owned()
+  }
+  let quoted = s[quote_idx:end_quote + 1].to_owned()
+  match (@json.parse(quoted) catch { _ => Json::null() }) {
+    String(v) => v
+    _ => s[quote_idx + 1:end_quote].to_owned()
+  }
+}
+
+///|
+fn is_structural_key(k : String) -> Bool {
+  k == "turns" ||
+  k == "tool_calls" ||
+  k == "call_id" ||
+  k == "citations" ||
+  k == "cited_call_ids" ||
+  k == "execution_mode" ||
+  k == "delivered_at" ||
+  k == "retry_of" ||
+  k == "parallel_group" ||
+  k == "turn_index" ||
+  k == "role" ||
+  k == "timestamp" ||
+  k == "status" ||
+  k == "started_at" ||
+  k == "finished_at" ||
+  k == "overall_status"
+}
+
+///|
+fn contains_str(arr : Array[String], target : String) -> Bool {
+  for i = 0; i < arr.length(); i = i + 1 {
+    if arr[i] == target {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Reject duplicate structural JSON keys within the same object (including escaped
+/// equivalent keys such as `"call\u005fid"` and `"call_id"`).
+/// Distinct objects sharing the same key name and cross-row duplicates are permitted.
+pub fn check_no_duplicate_structural_keys(raw : String) -> Result[Unit, String] {
+  let n = raw.length()
+  // Stack entries: Some(seen_structural_keys) for objects, None for arrays
+  let stack : Array[Array[String]?] = []
+  let mut i = 0
+  while i < n {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu == 34 {
+      // '"'
+      let (end_q, has_esc) = scan_json_str_bounds(raw, i)
+      if end_q < 0 {
+        return Err("unterminated JSON string")
+      }
+      let after_ws = skip_ws_cu(raw, end_q + 1)
+      if after_ws < n && raw.code_unit_at(after_ws).to_int() == 58 {
+        // ':' -> object key!
+        // Fast check: unescaped key length must be in 4..14 for our structural keys
+        let raw_len = end_q - (i + 1)
+        if has_esc || (raw_len >= 4 && raw_len <= 14) {
+          let key = decode_json_str_span(raw, i, end_q, has_esc)
+          if is_structural_key(key) && stack.length() > 0 {
+            match stack[stack.length() - 1] {
+              Some(seen) =>
+                if contains_str(seen, key) {
+                  return Err("duplicate structural JSON key '" + key + "'")
+                } else {
+                  seen.push(key)
+                }
+              None => ()
+            }
+          }
+        }
+        i = after_ws + 1
+        continue
+      }
+      i = end_q + 1
+      continue
+    } else if cu == 123 {
+      // '{'
+      stack.push(Some([]))
+    } else if cu == 91 {
+      // '['
+      stack.push(None)
+    } else if cu == 125 || cu == 93 {
+      // '}' or ']'
+      if stack.length() > 0 {
+        let _ = stack.pop()
+      }
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+///|
 /// Pass-1 extraction of all `call_id` strings inside `root.turns[].tool_calls[].call_id`
 /// for a single JSONL trajectory line (zero AST/body allocation).
-pub fn scan_line_call_ids(line : String, out : Array[String]) -> Unit {
-  let chars = line.to_array()
-  let n = chars.length()
+/// Rejects duplicate structural keys identically to `parse_trajectory_json`.
+pub fn scan_line_call_ids_checked(
+  line : String,
+  out : Array[String],
+) -> Result[Unit, String] {
+  let n = line.length()
   // Container stack codes:
   // 0 = other object, 1 = root object, 2 = turns array, 3 = turn object,
   // 4 = tool_calls array, 5 = call object, 6 = other array
   let stack : Array[Int32] = []
+  let seen_stack : Array[Array[String]?] = []
   let mut expect_key_val_kind : Int32 = 0 // 0=none, 1=turns, 2=tool_calls, 3=call_id
   let mut i = 0
   while i < n {
-    let c = chars[i]
-    if c == '"' {
-      let (s, next_i) = read_json_string_exact(chars, i)
-      let after_ws = skip_ws(chars, next_i)
+    let cu = line.code_unit_at(i).to_int()
+    if cu == 34 {
+      let (end_q, has_esc) = scan_json_str_bounds(line, i)
+      if end_q < 0 {
+        return Err("unterminated JSON string")
+      }
+      let after_ws = skip_ws_cu(line, end_q + 1)
       let top = if stack.length() > 0 { stack[stack.length() - 1] } else { -1 }
-      if after_ws < n && chars[after_ws] == ':' {
-        expect_key_val_kind = if top == 1 && s == "turns" {
-          1
-        } else if top == 3 && s == "tool_calls" {
-          2
-        } else if top == 5 && s == "call_id" {
-          3
+      if after_ws < n && line.code_unit_at(after_ws).to_int() == 58 {
+        let raw_len = end_q - (i + 1)
+        if has_esc || (raw_len >= 4 && raw_len <= 14) {
+          let key = decode_json_str_span(line, i, end_q, has_esc)
+          if is_structural_key(key) && seen_stack.length() > 0 {
+            match seen_stack[seen_stack.length() - 1] {
+              Some(seen) =>
+                if contains_str(seen, key) {
+                  return Err("duplicate structural JSON key '" + key + "'")
+                } else {
+                  seen.push(key)
+                }
+              None => ()
+            }
+          }
+          expect_key_val_kind = if top == 1 && key == "turns" {
+            1
+          } else if top == 3 && key == "tool_calls" {
+            2
+          } else if top == 5 && key == "call_id" {
+            3
+          } else {
+            0
+          }
         } else {
-          0
+          expect_key_val_kind = 0
         }
         i = after_ws + 1
         continue
       } else {
         if expect_key_val_kind == 3 && top == 5 {
-          out.push(s)
+          out.push(decode_json_str_span(line, i, end_q, has_esc))
         }
         expect_key_val_kind = 0
-        i = next_i
+        i = end_q + 1
         continue
       }
-    } else if c == '{' {
+    } else if cu == 123 {
       let top = if stack.length() > 0 { stack[stack.length() - 1] } else { -1 }
       let kind = if top == -1 {
         1
@@ -150,8 +326,9 @@ pub fn scan_line_call_ids(line : String, out : Array[String]) -> Unit {
         0
       }
       stack.push(kind)
+      seen_stack.push(Some([]))
       expect_key_val_kind = 0
-    } else if c == '[' {
+    } else if cu == 91 {
       let top = if stack.length() > 0 { stack[stack.length() - 1] } else { -1 }
       let kind = if top == 1 && expect_key_val_kind == 1 {
         2
@@ -161,21 +338,30 @@ pub fn scan_line_call_ids(line : String, out : Array[String]) -> Unit {
         6
       }
       stack.push(kind)
+      seen_stack.push(None)
       expect_key_val_kind = 0
-    } else if c == '}' || c == ']' {
+    } else if cu == 125 || cu == 93 {
       if stack.length() > 0 {
         let _ = stack.pop()
+        let _ = seen_stack.pop()
       }
       expect_key_val_kind = 0
-    } else if c == ',' {
+    } else if cu == 44 {
       expect_key_val_kind = 0
     }
     i = i + 1
   }
+  Ok(())
 }
 
 ///|
-/// Pass-1 scanner returning exact duplicated `call_id`s across a JSONL stream chunk/buffer.
+/// Convenience wrapper (keeps existing signature for unit tests).
+pub fn scan_line_call_ids(line : String, out : Array[String]) -> Unit {
+  let _ = scan_line_call_ids_checked(line, out)
+}
+
+///|
+/// Pass-1 scanner returning exact duplicated `call_id`s across a JSONL buffer.
 pub fn b2_find_duplicate_call_ids_jsonl(jsonl : String) -> Array[String] {
   let seen = ExactBucketSet::new()
   let dup_set : Map[String, Bool] = Map([])
@@ -188,7 +374,10 @@ pub fn b2_find_duplicate_call_ids_jsonl(jsonl : String) -> Array[String] {
       continue
     }
     line_ids.clear()
-    scan_line_call_ids(trimmed, line_ids)
+    match scan_line_call_ids_checked(trimmed, line_ids) {
+      Ok(_) => ()
+      Err(_) => return []
+    }
     for k = 0; k < line_ids.length(); k = k + 1 {
       let cid = line_ids[k]
       let h = ExactBucketSet::hash_with_seed(cid, 0UL)
@@ -202,49 +391,410 @@ pub fn b2_find_duplicate_call_ids_jsonl(jsonl : String) -> Array[String] {
 }
 
 ///|
-/// Render exact duplicated `call_id` strings as a RFC 8259 JSON string array.
-pub fn b2_scan_dup_ids_json(jsonl : String) -> String {
-  let dups = b2_find_duplicate_call_ids_jsonl(jsonl)
-  let buf = StringBuilder()
-  buf.write_char('[')
-  for i = 0; i < dups.length(); i = i + 1 {
-    if i > 0 {
-      buf.write_char(',')
-    }
-    buf.write_char('"')
-    buf.write_string(escape_json_str(dups[i]))
-    buf.write_char('"')
+/// Incremental streaming two-pass B2 session with strict snapshot binding across Pass 1 and Pass 2.
+pub struct B2TwoPassSession {
+  config : ProvenanceConfig
+  max_findings : Int32
+  mut phase : Int32 // 1 = pass1, 2 = pass2, 3 = finished, -1 = failed/aborted
+  mut failed_err : String?
+  mut p1_line_no : Int32
+  p1_pending : Array[String]
+  mut p1_pending_len : Int32
+  mut p1_bom_stripped : Bool
+  mut p1_len : Int64
+  mut p1_h1 : UInt64
+  mut p1_h2 : UInt64
+  seen_buckets : Map[UInt64, Array[String]]
+  dup_set : Map[String, Bool]
+  dup_list : Array[String]
+  mut pass2_sess : ProvenanceStreamSession?
+}
+
+///|
+pub fn B2TwoPassSession::new(
+  config~ : ProvenanceConfig = ProvenanceConfig::strict(),
+  max_findings~ : Int32 = 2000,
+) -> B2TwoPassSession {
+  {
+    config,
+    max_findings,
+    phase: 1,
+    failed_err: None,
+    p1_line_no: 0,
+    p1_pending: [],
+    p1_pending_len: 0,
+    p1_bom_stripped: false,
+    p1_len: 0L,
+    p1_h1: 14695981039346656037UL,
+    p1_h2: 0x243F6A8885A308D3UL,
+    seen_buckets: Map([]),
+    dup_set: Map([]),
+    dup_list: [],
+    pass2_sess: None,
   }
-  buf.write_char(']')
+}
+
+///|
+fn B2TwoPassSession::poison(self : B2TwoPassSession, err : String) -> String {
+  self.phase = -1
+  self.failed_err = Some(err)
+  self.p1_pending.clear()
+  self.p1_pending_len = 0
+  self.seen_buckets.clear()
+  self.dup_set.clear()
+  self.dup_list.clear()
+  match self.pass2_sess {
+    Some(s) => s.abort()
+    None => ()
+  }
+  self.pass2_sess = None
+  err
+}
+
+///|
+pub fn B2TwoPassSession::abort(self : B2TwoPassSession) -> Unit {
+  if self.phase != 3 && self.phase != -1 {
+    let _ = self.poison("B2 session aborted")
+  }
+}
+
+///|
+fn B2TwoPassSession::process_p1_line(
+  self : B2TwoPassSession,
+  raw_line : String,
+) -> Result[Unit, String] {
+  self.p1_line_no = self.p1_line_no + 1
+  if raw_line.length() > max_b2_line_units {
+    return Err(
+      self.poison(
+        "line " + self.p1_line_no.to_string() + ": exceeds streaming limit",
+      ),
+    )
+  }
+  let trimmed = raw_line.trim().to_owned()
+  if trimmed == "" {
+    return Ok(())
+  }
+  let line_ids : Array[String] = []
+  match scan_line_call_ids_checked(trimmed, line_ids) {
+    Ok(_) => ()
+    Err(e) =>
+      return Err(self.poison("line " + self.p1_line_no.to_string() + ": " + e))
+  }
+  for k = 0; k < line_ids.length(); k = k + 1 {
+    let cid = line_ids[k]
+    let h = ExactBucketSet::hash_with_seed(cid, 0UL)
+    let mut is_dup = false
+    match self.seen_buckets.get(h) {
+      Some(arr) => {
+        for ai = 0; ai < arr.length(); ai = ai + 1 {
+          if arr[ai] == cid {
+            is_dup = true
+            break
+          }
+        }
+        if !is_dup {
+          arr.push(cid)
+        }
+      }
+      None => self.seen_buckets.set(h, [cid])
+    }
+    if is_dup && !self.dup_set.contains(cid) {
+      self.dup_set.set(cid, true)
+      self.dup_list.push(cid)
+    }
+  }
+  Ok(())
+}
+
+///|
+fn B2TwoPassSession::drain_p1_pending(
+  self : B2TwoPassSession,
+  suffix : String,
+) -> String {
+  if self.p1_pending.length() == 0 {
+    return suffix
+  }
+  let buf = StringBuilder()
+  for i = 0; i < self.p1_pending.length(); i = i + 1 {
+    buf.write_string(self.p1_pending[i])
+  }
+  buf.write_string(suffix)
+  self.p1_pending.clear()
+  self.p1_pending_len = 0
   buf.to_string()
 }
 
 ///|
-/// Parse a JSON string array produced by `b2_scan_dup_ids_json`.
-pub fn b2_parse_dup_ids_json(
-  dup_json : String,
-) -> Result[Array[String], String] {
-  let parsed = @json.parse(dup_json) catch { e => return Err(e.to_string()) }
-  let out : Array[String] = []
-  match parsed {
-    Array(arr) =>
+pub fn B2TwoPassSession::feed_pass1(
+  self : B2TwoPassSession,
+  chunk : String,
+) -> Result[Unit, String] {
+  if self.phase == -1 {
+    return Err(
+      match self.failed_err {
+        Some(e) => e
+        None => "B2 session failed"
+      },
+    )
+  }
+  if self.phase != 1 {
+    return Err(self.poison("B2 feed_pass1 called outside pass 1"))
+  }
+  if chunk == "" {
+    return Ok(())
+  }
+  let mut data = chunk
+  if !self.p1_bom_stripped {
+    data = strip_bom(data)
+    self.p1_bom_stripped = true
+    if data == "" {
+      return Ok(())
+    }
+  }
+  let (nl, nh1, nh2) = snapshot_hash_update(
+    data,
+    self.p1_len,
+    self.p1_h1,
+    self.p1_h2,
+  )
+  self.p1_len = nl
+  self.p1_h1 = nh1
+  self.p1_h2 = nh2
+
+  let mut first = true
+  let mut prev = ""
+  let mut has_prev = false
+  for part in data.split("\n") {
+    let s = part.to_owned()
+    if has_prev {
+      let line = if first {
+        first = false
+        self.drain_p1_pending(prev)
+      } else {
+        prev
+      }
+      match self.process_p1_line(line) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    prev = s
+    has_prev = true
+  }
+  if has_prev && prev != "" {
+    self.p1_pending_len = self.p1_pending_len + prev.length()
+    if self.p1_pending_len > max_b2_line_units {
+      return Err(
+        self.poison(
+          "line " +
+          (self.p1_line_no + 1).to_string() +
+          ": exceeds streaming limit",
+        ),
+      )
+    }
+    self.p1_pending.push(prev)
+  }
+  Ok(())
+}
+
+///|
+pub fn B2TwoPassSession::begin_pass2(
+  self : B2TwoPassSession,
+) -> Result[Unit, String] {
+  if self.phase == -1 {
+    return Err(
+      match self.failed_err {
+        Some(e) => e
+        None => "B2 session failed"
+      },
+    )
+  }
+  if self.phase != 1 {
+    return Err(self.poison("B2 begin_pass2 called outside pass 1"))
+  }
+  let tail = self.drain_p1_pending("")
+  if tail.trim().to_owned() != "" {
+    match self.process_p1_line(tail) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  // Eagerly release Pass-1 bucket set before starting Pass 2!
+  self.seen_buckets.clear()
+  self.dup_set.clear()
+  let p2 = ProvenanceStreamSession::new_with_known_dups_snapshot(
+    self.dup_list,
+    self.p1_len,
+    self.p1_h1,
+    self.p1_h2,
+    config=self.config,
+    max_findings=self.max_findings,
+  )
+  self.dup_list.clear()
+  self.pass2_sess = Some(p2)
+  self.phase = 2
+  Ok(())
+}
+
+///|
+pub fn B2TwoPassSession::feed_pass2(
+  self : B2TwoPassSession,
+  chunk : String,
+) -> Result[Unit, String] {
+  if self.phase == -1 {
+    return Err(
+      match self.failed_err {
+        Some(e) => e
+        None => "B2 session failed"
+      },
+    )
+  }
+  if self.phase != 2 {
+    return Err(self.poison("B2 feed_pass2 called outside pass 2"))
+  }
+  match self.pass2_sess {
+    Some(p2) =>
+      match p2.feed_jsonl(chunk) {
+        Ok(_) => Ok(())
+        Err(e) => Err(self.poison(e))
+      }
+    None => Err(self.poison("B2 missing pass 2 session"))
+  }
+}
+
+///|
+pub fn B2TwoPassSession::finish(
+  self : B2TwoPassSession,
+) -> Result[(ProvenanceAuditReport, Int32), String] {
+  if self.phase == -1 {
+    return Err(
+      match self.failed_err {
+        Some(e) => e
+        None => "B2 session failed"
+      },
+    )
+  }
+  if self.phase != 2 {
+    return Err(self.poison("B2 finish called outside pass 2"))
+  }
+  match self.pass2_sess {
+    Some(p2) => {
+      self.phase = 3
+      self.pass2_sess = None
+      match p2.finish() {
+        Ok(rep) => Ok((rep, p2.truncated_findings_count()))
+        Err(e) => Err(self.poison(e))
+      }
+    }
+    None => Err(self.poison("B2 missing pass 2 session"))
+  }
+}
+
+///|
+/// Sealed snapshot token JSON produced by Pass 1 for low-level `b2_scan_dup_ids` + `b2_stream_begin`.
+/// Returns `""` on duplicate structural keys or malformed lines.
+pub fn b2_scan_dup_ids_json(jsonl : String) -> String {
+  let sess = B2TwoPassSession::new()
+  match sess.feed_pass1(jsonl) {
+    Ok(_) => ()
+    Err(_) => return ""
+  }
+  let tail = sess.drain_p1_pending("")
+  if tail.trim().to_owned() != "" {
+    match sess.process_p1_line(tail) {
+      Ok(_) => ()
+      Err(_) => return ""
+    }
+  }
+  let buf = StringBuilder()
+  buf.write_string("{\"dups\":[")
+  for i = 0; i < sess.dup_list.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_char(',')
+    }
+    buf.write_char('"')
+    buf.write_string(escape_json_str(sess.dup_list[i]))
+    buf.write_char('"')
+  }
+  buf.write_string("],\"len\":")
+  buf.write_string(sess.p1_len.to_string())
+  buf.write_string(",\"h1\":\"")
+  buf.write_string(uint64_to_hex(sess.p1_h1))
+  buf.write_string("\",\"h2\":\"")
+  buf.write_string(uint64_to_hex(sess.p1_h2))
+  buf.write_string("\"}")
+  buf.to_string()
+}
+
+///|
+/// Parse a sealed snapshot token produced by `b2_scan_dup_ids_json`.
+/// Rejects bare arrays or tokens missing snapshot length/digests!
+pub fn b2_parse_snapshot_token(
+  token_json : String,
+) -> Result[(Array[String], Int64, UInt64, UInt64), String] {
+  let parsed = @json.parse(token_json) catch { e => return Err(e.to_string()) }
+  let obj = match parsed {
+    Object(m) => m
+    _ => return Err("B2 snapshot token must be a JSON object")
+  }
+  let dups : Array[String] = []
+  match obj.get("dups") {
+    Some(Array(arr)) =>
       for i = 0; i < arr.length(); i = i + 1 {
         match arr[i] {
-          String(s) => out.push(s)
-          _ => return Err("dup_json must contain only strings")
+          String(s) => dups.push(s)
+          _ => return Err("dups must contain only strings")
         }
       }
-    _ => return Err("dup_json must be a JSON array")
+    _ => return Err("snapshot token missing dups array")
   }
-  Ok(out)
+  let snap_len : Int64 = match obj.get("len") {
+    Some(Number(n, ..)) =>
+      if n < 0.0 {
+        return Err("snapshot len must be non-negative")
+      } else {
+        n.to_int64()
+      }
+    _ => return Err("snapshot token missing len")
+  }
+  let h1 = match obj.get("h1") {
+    Some(String(s)) =>
+      match hex_to_uint64(s) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    _ => return Err("snapshot token missing h1")
+  }
+  let h2 = match obj.get("h2") {
+    Some(String(s)) =>
+      match hex_to_uint64(s) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+    _ => return Err("snapshot token missing h2")
+  }
+  Ok((dups, snap_len, h1, h2))
 }
 
 ///|
 test "ExactBucketSet resolves forced hash-bucket collision via full string comparison" {
   let set = ExactBucketSet::new()
-  // Force both distinct strings into identical bucket 42UL
   assert_false(set.insert_with_hash("alpha_id", 42UL))
   assert_false(set.insert_with_hash("beta_id", 42UL))
   assert_true(set.insert_with_hash("alpha_id", 42UL))
   assert_true(set.insert_with_hash("beta_id", 42UL))
+}
+
+///|
+test "check_no_duplicate_structural_keys rejects shadow and escaped equivalent keys" {
+  let shadow = "{\"id\":\"t1\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"hi\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"x_1\",\"call_id\":\"x_2\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"x\"}]}]}"
+  assert_true(check_no_duplicate_structural_keys(shadow) is Err(_))
+  let esc_key = "{\"id\":\"t1\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"hi\"}],\"t\\u0075rns\":[]}"
+  assert_true(check_no_duplicate_structural_keys(esc_key) is Err(_))
+  let esc_cid = "{\"id\":\"t1\",\"turns\":[{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"a\",\"call\\u005fid\":\"b\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"x\"}]}]}"
+  assert_true(check_no_duplicate_structural_keys(esc_cid) is Err(_))
+  // Same key in different objects MUST be allowed
+  let two_calls = "{\"id\":\"t1\",\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"hi\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:02Z\",\"content\":\"ok\",\"tool_calls\":[{\"call_id\":\"a\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"x\"},{\"call_id\":\"b\",\"tool_name\":\"t\",\"url\":\"\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:02Z\",\"http_status\":200,\"content\":\"y\"}]}]}"
+  assert_true(check_no_duplicate_structural_keys(two_calls) is Ok(_))
 }

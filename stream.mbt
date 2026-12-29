@@ -44,6 +44,13 @@ pub struct ProvenanceStreamSession {
   known_dup_mode : Bool
   known_dup_set : Map[String, Bool]
   seen_in_b2 : Map[String, Bool]
+  expect_snapshot : Bool
+  exp_snap_len : Int64
+  exp_snap_h1 : UInt64
+  exp_snap_h2 : UInt64
+  mut cur_snap_len : Int64
+  mut cur_snap_h1 : UInt64
+  mut cur_snap_h2 : UInt64
   // Single compact integer index (B1)
   call_id_to_idx : Map[String, Int32]
   traj_ids : Array[String]
@@ -96,6 +103,13 @@ pub fn ProvenanceStreamSession::new(
     known_dup_mode: false,
     known_dup_set: Map([]),
     seen_in_b2: Map([]),
+    expect_snapshot: false,
+    exp_snap_len: 0L,
+    exp_snap_h1: 0UL,
+    exp_snap_h2: 0UL,
+    cur_snap_len: 0L,
+    cur_snap_h1: 14695981039346656037UL,
+    cur_snap_h2: 0x243F6A8885A308D3UL,
     call_id_to_idx: Map([]),
     traj_ids: [],
     call_owner_traj: [],
@@ -129,8 +143,35 @@ pub fn ProvenanceStreamSession::new_base(
 }
 
 ///|
-/// Create a B2 Pass-2 streaming session with an exact pre-scanned duplicate `call_id` set.
-/// Skips all `traj_ids`, `call_owner_traj`, and `edge_*` allocations!
+/// Create a B2 Pass-2 streaming session with an exact pre-scanned duplicate `call_id` set
+/// bound to a 128-bit raw input snapshot digest + length.
+/// `finish()` refuses to return ANY report or statistics if Pass-2 bytes differ from Pass 1.
+pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(
+  known_dups : Array[String],
+  exp_snap_len : Int64,
+  exp_snap_h1 : UInt64,
+  exp_snap_h2 : UInt64,
+  config~ : ProvenanceConfig = ProvenanceConfig::strict(),
+  max_findings~ : Int32 = 2000,
+) -> ProvenanceStreamSession {
+  let kd : Map[String, Bool] = Map([])
+  for i = 0; i < known_dups.length(); i = i + 1 {
+    kd.set(known_dups[i], true)
+  }
+  {
+    ..ProvenanceStreamSession::new(config~, max_findings~),
+    known_dup_mode: true,
+    known_dup_set: kd,
+    expect_snapshot: true,
+    exp_snap_len,
+    exp_snap_h1,
+    exp_snap_h2,
+  }
+}
+
+///|
+/// Create a B2 Pass-2 streaming session with an exact pre-scanned duplicate `call_id` set
+/// (trusted internal low-level constructor; prefer `B2TwoPassSession` for snapshot safety).
 pub fn ProvenanceStreamSession::new_with_known_dups(
   known_dups : Array[String],
   config~ : ProvenanceConfig = ProvenanceConfig::strict(),
@@ -411,7 +452,9 @@ fn ProvenanceStreamSession::process_line(
       pmap,
       self.config.allow_parallel_calls,
       fn(cid) {
-        if self.seen_in_b2.contains(cid) {
+        if !self.known_dup_set.contains(cid) {
+          false
+        } else if self.seen_in_b2.contains(cid) {
           true
         } else {
           self.seen_in_b2.set(cid, true)
@@ -561,6 +604,17 @@ pub fn ProvenanceStreamSession::feed_jsonl(
       return Ok(())
     }
   }
+  if self.expect_snapshot {
+    let (nl, nh1, nh2) = snapshot_hash_update(
+      data,
+      self.cur_snap_len,
+      self.cur_snap_h1,
+      self.cur_snap_h2,
+    )
+    self.cur_snap_len = nl
+    self.cur_snap_h1 = nh1
+    self.cur_snap_h2 = nh2
+  }
   let mut first = true
   let mut prev = ""
   let mut has_prev = false
@@ -606,6 +660,14 @@ pub fn ProvenanceStreamSession::finish(
       Ok(_) => ()
       Err(e) => return Err(e)
     }
+  }
+  if self.expect_snapshot &&
+    (
+      self.cur_snap_len != self.exp_snap_len ||
+      self.cur_snap_h1 != self.exp_snap_h1 ||
+      self.cur_snap_h2 != self.exp_snap_h2
+    ) {
+    return Err(self.poison("B2 pass 1 / pass 2 snapshot mismatch"))
   }
   self.finished = true
 

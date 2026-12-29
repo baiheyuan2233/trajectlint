@@ -117,9 +117,10 @@ pub fn b2_scan_dup_ids(input : String) -> String {
 
 ///|
 #export_name("b2_stream_begin")
-pub fn b2_stream_begin(dup_json : String, strict : Bool) -> Int32 {
-  let dups = match @lib.b2_parse_dup_ids_json(dup_json) {
-    Ok(arr) => arr
+pub fn b2_stream_begin(token_json : String, strict : Bool) -> Int32 {
+  let (dups, snap_len, h1, h2) = match
+    @lib.b2_parse_snapshot_token(token_json) {
+    Ok(v) => v
     Err(_) => return -1
   }
   let h = stream_next_handle.val
@@ -131,7 +132,107 @@ pub fn b2_stream_begin(dup_json : String, strict : Bool) -> Int32 {
   }
   stream_sessions.set(
     h,
-    (@lib.ProvenanceStreamSession::new_with_known_dups(dups, config=cfg), false),
+    (
+      @lib.ProvenanceStreamSession::new_with_known_dups_snapshot(
+        dups,
+        snap_len,
+        h1,
+        h2,
+        config=cfg,
+      ),
+      false,
+    ),
   )
   h
+}
+
+///|
+let b2_sessions : Map[Int32, @lib.B2TwoPassSession] = Map([])
+
+///|
+#export_name("b2_begin")
+pub fn b2_begin(strict : Bool) -> Int32 {
+  let h = stream_next_handle.val
+  stream_next_handle.val = h + 1
+  let cfg = if strict {
+    @lib.ProvenanceConfig::strict()
+  } else {
+    @lib.ProvenanceConfig::default()
+  }
+  b2_sessions.set(h, @lib.B2TwoPassSession::new(config=cfg))
+  h
+}
+
+///|
+#export_name("b2_feed_pass1")
+pub fn b2_feed_pass1(handle : Int32, chunk : String) -> String {
+  match b2_sessions.get(handle) {
+    Some(sess) =>
+      match sess.feed_pass1(chunk) {
+        Ok(_) => ""
+        Err(e) => e
+      }
+    None => "invalid b2 handle"
+  }
+}
+
+///|
+#export_name("b2_begin_pass2")
+pub fn b2_begin_pass2(handle : Int32) -> String {
+  match b2_sessions.get(handle) {
+    Some(sess) =>
+      match sess.begin_pass2() {
+        Ok(_) => ""
+        Err(e) => e
+      }
+    None => "invalid b2 handle"
+  }
+}
+
+///|
+#export_name("b2_feed_pass2")
+pub fn b2_feed_pass2(handle : Int32, chunk : String) -> String {
+  match b2_sessions.get(handle) {
+    Some(sess) =>
+      match sess.feed_pass2(chunk) {
+        Ok(_) => ""
+        Err(e) => e
+      }
+    None => "invalid b2 handle"
+  }
+}
+
+///|
+#export_name("b2_finish")
+pub fn b2_finish(handle : Int32) -> String {
+  match b2_sessions.get(handle) {
+    Some(sess) => {
+      b2_sessions.remove(handle)
+      match sess.finish() {
+        Ok((r, trunc)) => {
+          let base_json = @lib.render_provenance_json(r)
+          if trunc > 0 && base_json.has_suffix("}") {
+            let trimmed = base_json[:base_json.length() - 1].to_owned()
+            trimmed + ",\"truncated_findings\":" + trunc.to_string() + "}"
+          } else {
+            base_json
+          }
+        }
+        Err(_) => ""
+      }
+    }
+    None => ""
+  }
+}
+
+///|
+#export_name("b2_abort")
+pub fn b2_abort(handle : Int32) -> Unit {
+  match b2_sessions.get(handle) {
+    Some(sess) => {
+      sess.abort()
+      b2_sessions.remove(handle)
+    }
+    None => ()
+  }
 }

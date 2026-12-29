@@ -263,6 +263,10 @@ fn parse_trajectory_from_json_obj(
 /// Parse a single Trajectory JSON string (strips optional leading UTF-8 BOM).
 pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
   let clean_input = strip_bom(input)
+  match check_no_duplicate_structural_keys(clean_input) {
+    Ok(_) => ()
+    Err(e) => return Err("JSON parse error: " + e)
+  }
   let parsed = @json.parse(clean_input) catch {
     e => return Err("JSON parse error: " + e.to_string())
   }

@@ -229,6 +229,10 @@ pub fn parse_provenance_trajectory_json(
   input : String,
 ) -> Result[ProvenanceTrajectory, String] {
   let clean_input = strip_bom(input)
+  match check_no_duplicate_structural_keys(clean_input) {
+    Ok(_) => ()
+    Err(e) => return Err("JSON parse error: " + e)
+  }
   let parsed = @json.parse(clean_input) catch {
     e => return Err("JSON parse error: " + e.to_string())
   }
