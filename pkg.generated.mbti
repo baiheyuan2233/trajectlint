@@ -10,9 +10,15 @@ pub fn audit_jsonl(String, config? : AuditConfig) -> Result[AuditReport, String]
 
 pub fn audit_trajectories(Array[Trajectory], config? : AuditConfig) -> AuditReport
 
+pub fn compute_stats(Array[Trajectory]) -> DatasetStats
+
 pub fn content_fingerprint(String) -> String
 
+pub fn extract_host(String) -> String
+
 pub fn find_coaching_phrases(String) -> Array[String]
+
+pub fn find_email_leaks(String, allowed_domains? : Array[String]) -> Array[String]
 
 pub fn find_ipv4_leaks(String) -> Array[String]
 
@@ -34,6 +40,8 @@ pub fn parse_trajectory_json(String) -> Result[Trajectory, String]
 
 pub fn redact_sensitive(String) -> String
 
+pub fn render_json(AuditReport) -> String
+
 pub fn render_markdown(AuditReport) -> String
 
 pub fn utf8_byte_len(String) -> Int32
@@ -45,8 +53,10 @@ pub fn utf8_byte_len(String) -> Int32
 pub(all) struct AuditConfig {
   min_go_score : Int32
   min_valid_content_bytes : Int32
+  min_unique_domains : Int32
   check_coaching_phrases : Bool
   check_mechanical_intervals : Bool
+  ignored_rules : Array[String]
 }
 pub fn AuditConfig::default() -> Self
 
@@ -69,6 +79,19 @@ pub(all) enum CallStatus {
   Success
   Partial
   Failed
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DatasetStats {
+  trajectory_count : Int32
+  total_turns : Int32
+  effective_user_turns : Int32
+  success_calls : Int32
+  partial_calls : Int32
+  failed_calls : Int32
+  unique_domains : Int32
+  avg_call_latency_ms : Int64
+  max_call_latency_ms : Int64
 }
 
 #derive(Eq, @debug.Debug)

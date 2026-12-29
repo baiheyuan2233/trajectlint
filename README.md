@@ -34,8 +34,9 @@ AI labs and agent developers increasingly train and evaluate models on multi-tur
 | `R04-TRUNCATED` | **P0** | Hard content truncation markers (`[...truncated...]`) |
 | `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and 64-bit FNV-1a body deduplication |
 | `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment |
-| `R06-PII-IP` / `R06-PII-PATH` / `R06-SECRET` | **P0** | Context-aware IPv4 leak detection (preserves RFC sections & versions), local path & API key detection |
+| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` | **P0** | Context-aware IPv4 & private email leak detection (preserves RFC sections, versions & allowlisted doc domains), local path, Bearer & PEM key detection |
 | `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
+| `R07-LOW-DIVERSITY` | **P1** | Configurable minimum unique source domain diversity check (`AuditConfig.min_unique_domains`) |
 
 ---
 
@@ -82,10 +83,11 @@ let safe = @trajectlint.redact_sensitive(raw_log)
 - `timestamp.mbt` — Pure MoonBit RFC 3339 / ISO-8601 timestamp parser with proleptic Gregorian calendar math
 - `scanner.mbt` — Context-aware IPv4/path/secret scanner, smart redactor, UTF-8 byte counter, FNV-1a 64-bit fingerprint, and noise detectors
 - `parser.mbt` — Strict JSON & multi-line JSONL trajectory parser
-- `auditor.mbt` — Rule engine (`R01`–`R06`), 0–100 scoring, and `GO / HOLD` gating
-- `reporter.mbt` — Markdown audit report renderer
-- `cmd/main/main.mbt` — Executable 3-scenario verification demo
-- `trajectlint_test.mbt` — Unit & integration test suite
+- `auditor.mbt` — Rule engine (`R01`–`R07`), rule suppression (`ignored_rules`), 0–100 scoring, and `GO / HOLD` gating
+- `stats.mbt` — Dataset telemetry & latency aggregator (`DatasetStats`, `compute_stats`)
+- `reporter.mbt` — Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
+- `cmd/main/main.mbt` — Executable 4-scenario verification demo
+- `trajectlint_test.mbt` — 22-case multi-target unit & integration test suite (`wasm-gc` + `js`)
 
 ## License
 
