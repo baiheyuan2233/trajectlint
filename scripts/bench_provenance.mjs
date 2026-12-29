@@ -1,13 +1,14 @@
 import {spawnSync} from 'node:child_process'
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {createReadStream, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {createInterface} from 'node:readline'
 import os from 'node:os'
 import {join, resolve} from 'node:path'
 import {performance} from 'node:perf_hooks'
+import {pathToFileURL} from 'node:url'
 
-// Reproducible isolated-process scale & memory benchmark for Answer-level Evidence Provenance.
-// Usage:
-//   node scripts/bench_provenance.mjs [--profile debug|release|both] [--runs 5]
-//   (Each scale runs inside a fresh Node child process so maxRSS is never polluted by earlier scales.)
+// Reproducible isolated-process benchmark comparing full-batch vs streaming `ProvenanceStreamSession`.
+// Pre-generates the 10k JSONL fixture file in a separate setup step, runs 3 ALTERNATING rounds
+// of fresh child processes (1 warmup + 5 timed runs each), and measures actual CLI worker RSS.
 
 function makeTimestamp(baseSec) {
   return new Date(Date.UTC(2026, 11, 29, 0, 0, 0) + baseSec * 1000).toISOString()
@@ -17,16 +18,9 @@ function generateBatch(count) {
   const lines = []
   for (let i = 0; i < count; i++) {
     const base = i * 30
-    const cidOk = `c_${i}_ok`
-    const cidP1 = `c_${i}_p1`
-    const cidP2 = `c_${i}_p2`
-    const cidFail = `c_${i}_fail`
-    const cidRetry = `c_${i}_retry`
-    const cidAsync = `c_${i}_async`
-    const row = {
-      id: `bench_traj_${i}`,
-      overall_status: 'success',
-      unresolved_items: [],
+    const cidOk = `c_${i}_ok`, cidP1 = `c_${i}_p1`, cidP2 = `c_${i}_p2`, cidFail = `c_${i}_fail`, cidRetry = `c_${i}_retry`, cidAsync = `c_${i}_async`
+    lines.push(JSON.stringify({
+      id: `bench_traj_${i}`, overall_status: 'success', unresolved_items: [],
       referenced_call_ids: [cidOk, cidP1, cidP2, cidRetry, cidAsync],
       turns: [
         {turn_index: 1, role: 'user', timestamp: makeTimestamp(base), content: 'Fetch and compare synthetic docs.'},
@@ -52,196 +46,126 @@ function generateBatch(count) {
           ],
         },
       ],
-    }
-    lines.push(JSON.stringify(row))
-  }
-  return lines.join('\n')
-}
-
-function generateSingleLong(calls) {
-  const turns = []
-  const refs = []
-  let t = 0
-  for (let i = 0; i < calls; i++) {
-    const cid = `long_c_${i}`
-    refs.push(cid)
-    turns.push({turn_index: i * 2 + 1, role: 'user', timestamp: makeTimestamp(t), content: 'Fetch next synthetic doc.'})
-    turns.push({
-      turn_index: i * 2 + 2, role: 'assistant', timestamp: makeTimestamp(t + 4 + (i % 3)),
-      content: `Verified synthetic document number ${i}.`,
-      citations: [{claim_id: `long_cl_${i}`, call_ids: [cid], role: 'supporting'}],
-      tool_calls: [
-        {call_id: cid, tool_name: 'http_fetch', url: `https://long.invalid/${i}`, status: 'success', started_at: makeTimestamp(t + 1), finished_at: makeTimestamp(t + 2), http_status: 200, content: `Synthetic single-long-trajectory document #${i} body exceeding sixty-four UTF-8 bytes cleanly.`},
-      ],
-    })
-    t += 8
-  }
-  return JSON.stringify({id: 'bench_single_long', overall_status: 'success', unresolved_items: [], referenced_call_ids: refs, turns})
-}
-
-function generateLongFieldBatch(trajectories, bodyBytes) {
-  const lines = []
-  const pad = 'Synthetic log line mimicking real agent observation output without secrets. '
-  const reps = Math.ceil(bodyBytes / pad.length)
-  for (let i = 0; i < trajectories; i++) {
-    const base = i * 20
-    const cid = `lf_${i}_c1`
-    const body = (`Obs #${i}: ` + pad.repeat(reps)).slice(0, bodyBytes)
-    lines.push(JSON.stringify({
-      id: `bench_lf_${i}`,
-      overall_status: 'success',
-      unresolved_items: [],
-      referenced_call_ids: [cid],
-      turns: [
-        {turn_index: 1, role: 'user', timestamp: makeTimestamp(base), content: 'Inspect large synthetic observation.'},
-        {
-          turn_index: 2, role: 'assistant', timestamp: makeTimestamp(base + 5 + (i % 3)),
-          content: 'Reviewed synthetic observation cleanly.',
-          citations: [{claim_id: `lf_cl_${i}`, call_ids: [cid], role: 'supporting'}],
-          tool_calls: [
-            {call_id: cid, tool_name: 'http_fetch', url: `https://lf.invalid/${i}`, status: 'success', started_at: makeTimestamp(base + 1), finished_at: makeTimestamp(base + 2), http_status: 200, content: body},
-          ],
-        },
-      ],
     }))
   }
   return lines.join('\n')
 }
 
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b)
-  return sorted[Math.floor(sorted.length / 2)]
-}
+const median = arr => { const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length / 2)] }
 
-async function runWorker(profile, kind, scale, runs) {
-  const payload = kind === 'long'
-    ? generateSingleLong(scale)
-    : kind === 'longfield'
-      ? generateLongFieldBatch(scale, 163840)
-      : generateBatch(scale)
-  const expectedTraj = kind === 'long' ? 1 : scale
-  const expectedCalls = kind === 'long' ? scale : kind === 'longfield' ? scale : scale * 6
-  const expectedCits = expectedCalls
-  const bytes = Buffer.byteLength(payload, 'utf8')
-
-  if (kind === 'cli') {
-    const tmp = mkdtempSync(join(os.tmpdir(), 'tl-bench-cli-'))
-    const file = join(tmp, 'data.jsonl')
-    writeFileSync(file, payload, 'utf8')
-    try {
-      const checkRun = () => {
-        const t0 = performance.now()
-        const r = spawnSync(process.execPath, ['cli.mjs', '--provenance-strict', file], {encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})
-        const t1 = performance.now()
-        if (r.status !== 0) throw new Error(`cli failed exit=${r.status}: ${r.stderr}`)
-        const parsed = JSON.parse(r.stdout)
-        if (parsed.verdict !== 'GO' || parsed.provenance.verified_citations !== expectedCits) {
-          throw new Error(`cli unexpected verdict/count: ${JSON.stringify(parsed.provenance)}`)
-        }
-        return t1 - t0
-      }
-      checkRun() // warmup
-      const times = []
-      for (let i = 0; i < runs; i++) times.push(checkRun())
-      const medMs = Number(median(times).toFixed(2))
-      console.log(JSON.stringify({
-        profile: 'debug-cli-e2e',
-        kind: 'batch-cli',
-        trajectories: expectedTraj,
-        calls: expectedCalls,
-        citations: expectedCits,
-        bytes,
-        median_ms: medMs,
-        mib_per_s: Number(((bytes / (1024 * 1024)) / (medMs / 1000)).toFixed(2)),
-        traj_per_s: Number((expectedTraj / (medMs / 1000)).toFixed(0)),
-        runs_ms: times.map(x => Number(x.toFixed(2))),
-        verified_ok: true,
-        maxRSS_KiB: process.resourceUsage().maxRSS,
-      }))
-    } finally {
-      rmSync(tmp, {recursive: true, force: true})
-    }
-    return
-  }
-
+async function worker(mode, profile, filePath, runs) {
   const bridgeRel = profile === 'release'
     ? '_build/js/release/build/cmd/bridge/bridge.js'
     : '_build/js/debug/build/cmd/bridge/bridge.js'
-  const mod = await import(`file:///${resolve(bridgeRel).replace(/\\/g, '/')}`)
-  const auditProvenance = mod.audit_provenance
+  const mod = await import(pathToFileURL(resolve(bridgeRel)))
 
-  const invoke = () => {
-    const t0 = performance.now()
-    const out = auditProvenance(payload, true)
-    const t1 = performance.now()
-    if (!out) throw new Error('empty output from audit_provenance')
-    const parsed = JSON.parse(out)
-    if (parsed.verdict !== 'GO' || parsed.provenance.verified_citations !== expectedCits) {
-      throw new Error(`unexpected result: verdict=${parsed.verdict} verified=${parsed.provenance.verified_citations} expected=${expectedCits}`)
+  if (mode === 'full') {
+    const times = []
+    for (let j = 0; j <= runs; j++) {
+      const t0 = performance.now()
+      const payload = readFileSync(filePath, 'utf8')
+      const parsed = JSON.parse(mod.audit_provenance(payload, true))
+      if (parsed.verdict !== 'GO' || parsed.total_trajectories !== 10000 || parsed.provenance.verified_citations !== 60000) {
+        throw new Error(`unexpected full result: ${JSON.stringify(parsed.provenance)}`)
+      }
+      if (j > 0) times.push(Number((performance.now() - t0).toFixed(2)))
     }
-    return t1 - t0
+    console.log(JSON.stringify({mode, profile, runs_ms: times, median_ms: median(times), maxRSS_KiB: process.resourceUsage().maxRSS}))
+    return
   }
 
-  invoke() // warmup
-  const times = []
-  for (let i = 0; i < runs; i++) times.push(invoke())
-  const medMs = Number(median(times).toFixed(2))
-  const ru = process.resourceUsage()
-  console.log(JSON.stringify({
-    profile: `js-${profile}-bridge`,
-    kind,
-    trajectories: expectedTraj,
-    calls: expectedCalls,
-    citations: expectedCits,
-    bytes,
-    median_ms: medMs,
-    mib_per_s: Number(((bytes / (1024 * 1024)) / (medMs / 1000)).toFixed(2)),
-    traj_per_s: Number((expectedTraj / (medMs / 1000)).toFixed(0)),
-    runs_ms: times.map(x => Number(x.toFixed(2))),
-    verified_ok: true,
-    maxRSS_KiB: ru.maxRSS,
-    rss_MiB: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1)),
-  }))
+  if (mode === 'stream256') {
+    const times = []
+    for (let j = 0; j <= runs; j++) {
+      const t0 = performance.now()
+      const h = mod.stream_begin(true)
+      let batch = []
+      for await (const line of createInterface({input: createReadStream(filePath, 'utf8'), crlfDelay: Infinity})) {
+        batch.push(line)
+        if (batch.length === 256) {
+          const err = mod.stream_feed(h, batch.join('\n') + '\n')
+          if (err !== '') throw new Error(`stream_feed err: ${err}`)
+          batch = []
+        }
+      }
+      if (batch.length > 0) {
+        const err = mod.stream_feed(h, batch.join('\n'))
+        if (err !== '') throw new Error(`stream_feed err: ${err}`)
+      }
+      const parsed = JSON.parse(mod.stream_finish(h))
+      if (parsed.verdict !== 'GO' || parsed.total_trajectories !== 10000 || parsed.provenance.verified_citations !== 60000) {
+        throw new Error(`unexpected stream result: ${JSON.stringify(parsed.provenance)}`)
+      }
+      if (j > 0) times.push(Number((performance.now() - t0).toFixed(2)))
+    }
+    console.log(JSON.stringify({mode, profile, runs_ms: times, median_ms: median(times), maxRSS_KiB: process.resourceUsage().maxRSS}))
+    return
+  }
+
+  if (mode === 'cli-worker') {
+    // Runs CLI inside THIS worker process so maxRSS accurately reflects the real CLI worker!
+    const t0 = performance.now()
+    const modPath = pathToFileURL(resolve('cli.mjs')).href
+    process.argv = [process.execPath, 'cli.mjs', '--stream', '--provenance-strict', filePath]
+    const origLog = console.log
+    let out = ''
+    console.log = s => { out += s }
+    await import(modPath)
+    console.log = origLog
+    const parsed = JSON.parse(out)
+    if (parsed.verdict !== 'GO' || parsed.total_trajectories !== 10000) throw new Error('cli-worker failed')
+    console.log(JSON.stringify({mode: 'cli-stream-10k', elapsed_ms: Number((performance.now() - t0).toFixed(2)), maxRSS_KiB: process.resourceUsage().maxRSS}))
+  }
 }
 
 const args = process.argv.slice(2)
 if (args[0] === '--worker') {
-  await runWorker(args[1], args[2], Number(args[3]), Number(args[4]))
+  await worker(args[1], args[2], args[3], Number(args[4]))
 } else {
-  const profIdx = args.indexOf('--profile')
-  const profileArg = profIdx !== -1 ? args[profIdx + 1] : 'both'
   const runsIdx = args.indexOf('--runs')
   const runs = runsIdx !== -1 ? Number(args[runsIdx + 1]) : 5
-  const profiles = profileArg === 'both' ? ['debug', 'release'] : [profileArg]
-
-  const moonVer = spawnSync('moon', ['version'], {encoding: 'utf8'})
-  const results = []
-  for (const profile of profiles) {
-    for (const [kind, scale] of [['batch', 100], ['batch', 1000], ['batch', 5000], ['batch', 10000], ['long', 2000], ['longfield', 16]]) {
-      const r = spawnSync(process.execPath, [process.argv[1], '--worker', profile, kind, String(scale), String(runs)], {encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})
-      if (r.status !== 0) throw new Error(`worker failed (${profile} ${kind} ${scale}): ${r.stderr}`)
-      results.push(JSON.parse(r.stdout.trim()))
+  const dir = mkdtempSync(join(os.tmpdir(), 'tl-bench-10k-'))
+  try {
+    const file10k = join(dir, 'fixture10k.jsonl')
+    writeFileSync(file10k, generateBatch(10000), 'utf8')
+    const rounds = []
+    for (let r = 1; r <= 3; r++) {
+      const f = spawnSync(process.execPath, [process.argv[1], '--worker', 'full', 'release', file10k, String(runs)], {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024})
+      if (f.status !== 0) throw new Error(`full failed: ${f.stderr}`)
+      const s = spawnSync(process.execPath, [process.argv[1], '--worker', 'stream256', 'release', file10k, String(runs)], {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024})
+      if (s.status !== 0) throw new Error(`stream failed: ${s.stderr}`)
+      rounds.push({round: r, full: JSON.parse(f.stdout.trim()), stream256: JSON.parse(s.stdout.trim())})
     }
-  }
-  for (const scale of [100, 1000]) {
-    const r = spawnSync(process.execPath, [process.argv[1], '--worker', 'debug', 'cli', String(scale), String(runs)], {encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})
-    if (r.status !== 0) throw new Error(`cli worker failed (${scale}): ${r.stderr}`)
-    results.push(JSON.parse(r.stdout.trim()))
-  }
+    const cliW = spawnSync(process.execPath, [process.argv[1], '--worker', 'cli-worker', 'debug', file10k, '1'], {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024})
+    const cliRes = cliW.status === 0 ? JSON.parse(cliW.stdout.trim()) : {error: cliW.stderr}
 
-  console.log(JSON.stringify({
-    env: {
-      platform: os.platform(),
-      arch: os.arch(),
-      cpus: os.cpus().length,
-      cpu_model: os.cpus()[0]?.model ?? 'unknown',
-      node: process.version,
-      moon: (moonVer.stdout || '').trim() || 'unknown',
-      runs_per_scale: runs,
-      warmup_runs: 1,
-      isolated_process_per_scale: true,
-    },
-    strict_provenance: true,
-    results,
-  }, null, 2))
+    const fullRssMed = median(rounds.map(x => x.full.maxRSS_KiB))
+    const streamRssMed = median(rounds.map(x => x.stream256.maxRSS_KiB))
+    const fullMsMed = median(rounds.map(x => x.full.median_ms))
+    const streamMsMed = median(rounds.map(x => x.stream256.median_ms))
+    const rssDropPct = Number((((fullRssMed - streamRssMed) / fullRssMed) * 100).toFixed(2))
+    const timeDeltaPct = Number((((streamMsMed - fullMsMed) / fullMsMed) * 100).toFixed(2))
+
+    console.log(JSON.stringify({
+      env: {
+        platform: os.platform(), arch: os.arch(), cpus: os.cpus().length,
+        cpu_model: os.cpus()[0]?.model ?? 'unknown', node: process.version,
+        alternating_rounds: 3, warmup_runs: 1, timed_runs_per_round: runs,
+      },
+      summary: {
+        full_median_ms: fullMsMed,
+        stream256_median_ms: streamMsMed,
+        time_delta_pct: timeDeltaPct,
+        full_median_maxRSS_KiB: fullRssMed,
+        stream256_median_maxRSS_KiB: streamRssMed,
+        rss_reduction_pct: rssDropPct,
+        meets_rss_target_20pct: rssDropPct >= 20,
+        meets_time_target_10pct: timeDeltaPct <= 10,
+      },
+      cli_worker_10k: cliRes,
+      rounds,
+    }, null, 2))
+  } finally {
+    rmSync(dir, {recursive: true, force: true})
+  }
 }

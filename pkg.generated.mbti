@@ -200,6 +200,39 @@ pub(all) enum ProvenanceStatus {
   Failed(String)
 }
 
+pub struct ProvenanceStreamSession {
+  config : ProvenanceConfig
+  max_findings : Int32
+  mut line_no : Int32
+  mut pending_line : String
+  mut bom_stripped : Bool
+  mut total_trajectories : Int32
+  mut total_calls : Int32
+  mut unique_valid_docs : Int32
+  mut valid_content_bytes : Int32
+  mut p0_count : Int32
+  mut p1_count : Int32
+  mut p2_count : Int32
+  mut total_assistant_turns : Int32
+  mut turns_with_citations : Int32
+  mut turns_missing_citations : Int32
+  mut total_citations : Int32
+  mut verified_citations : Int32
+  mut unverifiable_citations : Int32
+  mut failed_citations : Int32
+  mut clock_skew_tolerated_count : Int32
+  mut truncated_findings : Int32
+  global_call_ids : Map[String, String]
+  dup_call_ids : Map[String, Bool]
+  first_verified_primary : Map[String, (String, String)]
+  first_verified_extra : Map[String, Array[(String, String)]]
+  findings : Array[Finding]
+}
+pub fn ProvenanceStreamSession::feed_jsonl(Self, String) -> Result[Unit, String]
+pub fn ProvenanceStreamSession::finish(Self) -> Result[ProvenanceAuditReport, String]
+pub fn ProvenanceStreamSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
+pub fn ProvenanceStreamSession::truncated_findings_count(Self) -> Int32
+
 #derive(Eq, @debug.Debug)
 pub(all) struct ProvenanceTrajectory {
   trajectory : Trajectory
