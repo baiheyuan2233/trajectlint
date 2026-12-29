@@ -51,3 +51,7 @@ You can browse and install extra skills here:
   scientific computations), prefer assertion tests. You can use
   `moon coverage analyze > uncovered.log` to see which parts of your code are
   not covered by tests.
+
+## MoonBit 黑客松项目标准
+
+处理参赛相关的开发、评审、验收或发布时，先读 [HACKATHON.md](HACKATHON.md)。按其章节分别核对官方申报与验收条件、历史季度自评和项目自定的隐私发布检查。报告候选 SHA、证据和未覆盖范围。申报书须本人撰写。

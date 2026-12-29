@@ -1,7 +1,7 @@
 ///|
 fn main {
   println("============================================================")
-  println("  TrajectLint v0.1.0 — Pure MoonBit Agent Trajectory QA")
+  println("  TrajectLint v0.2.0 — Pure MoonBit Agent Trajectory QA")
   println("============================================================\n")
 
   // Demo 1: Clean, compliant multi-turn trajectory (including RFC 9110 Section 5.3.2.1 & real 404)
@@ -29,7 +29,6 @@ fn main {
   // Demo 3: Context-aware redaction preserving RFC section numbers & versions
   let sample = "RFC 9110 Section 5.3.2.1 (Chrome/132.0.6793.0, editor@ietf.org) failed for 203.0.113.42 (alice@gmail.com) at C:\\Users\\dev\\logs"
   println("[Demo 3: Context-Aware Redaction]")
-  println("Before: " + sample)
   println("After : " + @lib.redact_sensitive(sample))
 
   // Demo 4: Structured JSON Report + Dataset Telemetry Stats

@@ -20,4 +20,4 @@ keywords = [
 
 preferred_target = "wasm-gc"
 
-description = "Pure MoonBit AI Agent Trajectory Linter, Causal Timestamp Verifier, and Context-Aware PII Redaction Auditor"
+description = "Pure MoonBit Agent Trajectory Causal Integrity & Privacy Audit Engine"

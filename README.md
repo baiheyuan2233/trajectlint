@@ -1,16 +1,73 @@
-# TrajectLint
+# TrajectLint (`v0.2.0`)
 
-**Pure MoonBit AI Agent Trajectory Linter, Causal Timestamp Verifier, and Context-Aware PII Redaction Auditor**  
-纯 MoonBit 实现的 **AI Agent 轨迹数据集质检、因果时序校验与上下文感知隐私脱敏审计引擎**。
+**Agent 轨迹因果完整性与隐私审计引擎**  
+**Pure MoonBit Agent Trajectory Causal Integrity & Privacy Audit Engine**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Language: MoonBit](https://img.shields.io/badge/Language-MoonBit-purple.svg)](https://www.moonbitlang.com/)
+[![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-green.svg)](moon.mod)
+
+TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。
 
 ---
 
-## 本地检查与复查
+## 状态总览：已实现 vs 规划中
 
-核心库使用 MoonBit，文件入口使用 Node.js 24。安装 MoonBit 后，在仓库根目录运行以下命令。示例数据均为合成数据。
+| 状态 | 能力范围 | 说明 |
+| :--- | :--- | :--- |
+| **已实现并已验证 (`v0.2.0`)** | `R00`–`R07` 轨迹级因果、引用、结构、状态恢复审计 | RFC 3339 时间戳解析、`user <= started_at <= finished_at <= assistant`、全局唯一 `call_id`、轨迹级 `referenced_call_ids` 存在性校验、同 URL 有序重试恢复 |
+| **已实现并已验证 (`v0.2.0`)** | 统一结构化隐私扫描、脱敏与不确定边界阻断 | 递归 RFC 8259 JSON 值解析（含 `\uXXXX` 键名解码、数字/混合数组/嵌套对象）、完整占位符精确匹配、敏感键短值保护、Header/Query/PEM/Bearer、全盘符及 POSIX 路径、IPv4/Email、截断/未闭合容器保守 `HOLD` |
+| **已实现并已验证 (`v0.2.0`)** | JS Bridge、Node CLI、OTLP 单 span 投影与外部回归 CI | 仅在最终 `GO` 时以 `wx`/`0o600` 写出新文件；CI 显式构建 JS 桥并运行 `node scripts/verify_external.mjs` 检查 `pass`/`residual`/`echo` 与落盘文件 |
+| **已实现并已验证 (`v0.2.0`)** | 三库联合消费集成示例 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 联合运行 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0`（5 条合成对照场景） |
+| **规划中（Phase 2，尚未实现）** | **Answer-level Evidence Provenance（回答级证据追溯）** | 详细技术设计见 [`docs/answer-level-evidence-provenance.md`](docs/answer-level-evidence-provenance.md)（逐条回答引用绑定、跨轮未来引用拦截、异步/并行/时钟偏差语义、三态“已验证 / 无法验证 / 失败”） |
+| **待完成（外部发布动作）** | **Mooncakes.io 正式发布** | 本地 `moon package --list` 已通过；因本机尚未执行 `moon login`，`baiheyuan2233/trajectlint@0.2.0` **尚未发布到 mooncakes.io** |
+
+---
+
+## 安装与消费
+
+当前仓库 `baiheyuan2233/trajectlint@0.2.0` **尚未发布到 Mooncakes 注册表**（需维护者完成 `moon login && moon publish`）。
+
+- **当前可用方式（本地 workspace）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)，在 `moon.work` 中引用本地检出的仓库目录，即可直接导入：
+  ```moonbit
+  let report = @trajectlint.audit_jsonl(jsonl_text)
+  match report {
+    Ok(r) => println(@trajectlint.render_markdown(r))
+    Err(e) => println("Parse error: " + e)
+  }
+
+  let safe = @trajectlint.redact_sensitive(raw_log)
+  ```
+- **发布后预期方式（尚未验证，待发布后在空目录复测）**：
+  ```sh
+  moon add baiheyuan2233/trajectlint@0.2.0
+  ```
+
+---
+
+## 报告定位规则与 API 返回契约
+
+请严格区分 **报告输出** 与 **内存结构体/辅助函数返回值**：
+
+1. **轨迹匿名引用**：
+   - `render_markdown` 与 `render_json` **绝不回显原始 `trajectory_id`**，而是输出 16 位小写十六进制 FNV-1a 指纹 `traj#<hex>`（JSON 字段名为 `trajectory_ref`）。
+   - 内存结构体 `Finding.trajectory_id` 保留原始轨迹 ID（仅当调用方自行使用结构体时可见）。
+2. **从 `1` 开始的序号定位（1-based）**：
+   - `Finding.location` 统一采用 **1-based** 序号，不嵌入原始 `role` 或 `call_id`：
+     - 轮次级：`turn[1]`、`turn[1].role`、`turn[1].turn_index`、`turn[1].timestamp`、`turn[1].content`、`turn[1].tool_calls`
+     - 调用级：`turn[2].call[2]`、`turn[2].call[2].call_id`、`turn[2].call[2].started_at`、`turn[2].call[2].finished_at`、`turn[2].call[2].http_status`、`turn[2].call[2].reported_bytes`、`turn[2].call[2].url`、`turn[2].call[2].content`、`turn[2].call[2].error_snippet`
+     - 轨迹级：`overall_status`、`turns`、`domains`、`unresolved_items[1]`、`referenced_call_ids[1]`
+     - 数据集级：`dataset`
+3. **底层辅助函数返回值（避免直接记录原始匹配值到日志）**：
+   - `find_ipv4_leaks`、`find_email_leaks`、`find_local_path_leaks`、`find_structured_secrets` **会返回原始匹配文本/键值**，调用方不得直接写入公开日志。
+   - `find_secret_leaks` 返回脱敏后的规则标签（如 `PEM_PRIVATE_KEY`、`structured:api_key`、`Bearer`、`sk-***`），不包含原始凭据值。
+   - `has_uncertain_redaction` 返回 `Bool`，与扫描和脱敏共享同一解析函数 `scan_secrets_unified`。
+
+---
+
+## 输入契约与 CLI 使用
+
+核心库为纯 MoonBit；文件读写与格式投影入口使用 Node.js 24（`cli.mjs`）。示例数据均为合成数据。
 
 ```sh
 moon build --target js
@@ -19,111 +76,120 @@ node cli.mjs clean.jsonl
 node cli.mjs --otlp examples/otlp.json
 ```
 
-第二行应返回首次 HOLD、复查 GO 和 written=true。它同时保留 Section 5.3.2.1 并替换后面的同值 IP。目标文件必须不存在。第四行包含模拟 IP，预期退出码为 1。用 - 代替输入文件名可从标准输入读取。文件整体载入内存，输入为 UTF-8。退出码 0 表示最终 GO，1 表示 HOLD，2 表示参数、文件或输入错误。以顶层 verdict 为准。原始报告中的非隐私 P0 会保留在 blockers 中，即使脱敏覆盖了截断标记，也不会写出文件。仅在最终 GO 时写出新文件。报告按从 0 开始的轨迹、轮次和调用序号定位，不回显原始 ID。
+- 默认每行一条 JSON 轨迹（UTF-8，自动剥离可选开头 BOM），要求 `id` 或 `trajectory_id` 以及 `turns` 数组。字段示例见 [`examples/demo.jsonl`](examples/demo.jsonl)。
+- CLI 拒绝未知字段、非安全整数、双字段冲突（同时存在 `content` 与 `extracted_full_text`）及含已识别敏感信息的标识符；整文件载入内存。
+- 用 `-` 代替输入文件可从 stdin 读取。目标输出文件必须不存在（`flag: 'wx', mode: 0o600`）。
+- 退出码：`0` = 最终 `GO`，`1` = `HOLD`，`2` = 参数/输入/IO 错误。请以顶层 `verdict` 与 `written` 为准。
+- 原始报告中所有非隐私 P0 阻断及 `R06-UNCERTAIN-BOUNDARY` 会保留在 `blockers` 中；只要存在阻断项，即使脱敏覆盖了文本，仍维持 `verdict: "HOLD"`、`written: false`。
+- **[OTLP JSON](https://opentelemetry.io/docs/specs/otlp/) 投影**：仅抽取 `resourceSpans → scopeSpans → spans` 中的字符串与起止时间，每个 span 独立生成一条仅含 `role: "event"` 的轨迹（毫秒精度）。不保留原 OTLP 结构，不检查资源/作用域元数据或父子调用关系。示例为手工构造，未在生产导出上验证。
+- 默认 `GO` 条件：`p0_count == 0` 且 `score >= 85`（`100 - 25*p0 - 7*p1 - 2*p2`，下限 `0`）。空数据集与空轮次均阻断。
 
-默认每行一条轨迹，要求 id 或 trajectory_id 以及 turns 数组。字段示例见 [demo.jsonl](examples/demo.jsonl)。CLI 拒绝未知字段及包含已识别敏感信息的标识符。MoonBit 直接调用只审计模型已解析的字段。检查消息、工具正文、错误片段、URL 与 unresolved_items。默认 GO 要求没有 P0 且得分至少 85。空输入和空轮次均阻断。分数只反映规则命中情况。
+---
 
-[OTLP JSON](https://opentelemetry.io/docs/specs/otlp/) 入口仅投影 resourceSpans → scopeSpans → spans 中的字符串和起止时间，每个 span 单独形成一条轨迹，时间精度为毫秒。输出为本项目 JSONL。不会保留原 OTLP 结构，不检查资源或作用域元数据、父子关系。示例为自行构造，未在生产导出文件上验证。
-
-### 评测与边界
+## 完整验证与复现命令
 
 ```sh
+# 1. 静态检查与多后端核心测试 (50 项)
+moon check --deny-warn
 moon test --target wasm-gc
+moon test --target wasm-gc --release
 moon test --target js
+moon test --target js --release
+moon test --target wasm
+moon test --target wasm --release
+
+# 2. 构建 JS bridge、内置演示与 Node CLI 集成测试 (8 项)
+moon build --target js
+moon run cmd/main --target js
 node --test cli.test.mjs
-node evaluate.mjs --dev
-node evaluate.mjs
+
+# 3. 外部回归脚本 + 基准 + 落盘残留检查 (读取 JSON pass/residual/echo)
+node scripts/verify_external.mjs
+
+# 4. Mooncakes 打包检查 (仅构建本地归档，不执行发布)
+moon package --list
+
+# 5. 三库联合消费集成验证
+cd integration/consumer
+moon check --target js --deny-warn
+moon run . --target js
+moon run . --target wasm-gc
 ```
 
-先构建 JS。开发集 34 条，首次测试有 2 条残留、2 条误伤，修订后开发集 17 个敏感标记均消失、17 条良性文本保持不变。对独立出现的 sk-learn 包名做了边界判断，带密钥后缀或作为 Bearer 值时仍拦截。第二批 32 条合成样本在修订后编写，未用于调参。每类 4 个敏感值、4 个良性片段。对照组为 evaluate.mjs 中的简单正则。miss 表示敏感输入完全未改，residual 表示指定测试串仍存在，damage 表示良性输入被改动。第二批结果如下。
+### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-|方法|漏检|测试串残留|良性误伤|
-|---|---:|---:|---:|
-|简单正则|4/16|4/16|9/16|
-|trajectlint|0/16|0/16|0/16|
+- **MoonBit 核心测试**：**50/50** 通过（`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **Node CLI 集成测试** (`cli.test.mjs`)：**8/8** 通过（含 `quarter14` 三项回归落盘零残留与转义键未闭合容器阻断）。
+- **内置合成基准** (`evaluate.mjs`)：
+  - 开发集 `--dev`（17 阳性 / 17 阴性）：`miss=0, residual=0, damage=0`
+  - 保留集（16 阳性 / 16 阴性）：`miss=0, residual=0, damage=0`（注：均由项目内编写，不代表独立外部准确率。）
+- **外部回归套件** (`node scripts/verify_external.mjs`)：**85/87** 符合预期（0 敏感残留、0 报告回显，2 项已声明保守误伤）：
+  - `review/boundary-23.mjs`：**21/23**（仅 `R02`、`R03` 两项保守政策误伤，`R04b` 保持通过）
+  - `review/check-0c2d594.mjs`：**14/14**
+  - `review/extra-47496d3.mjs`：**10/10**
+  - `review/new-13.mjs`：**13/13**
+  - `review/followup-13.mjs`：**13/13**
+  - `review/quarter14.mjs`：**14/14**（修复前 `d1bd81c` 为 11/14；本版已关闭 `partial-mask`、`escaped-key`、`short-pin`）
+- **Native 后端**：未验证（本机 MinGW 环境在编译 MoonBit Windows 运行时时要求 MSVC）。
+- **三库联合消费** (`integration/consumer`)：`valid` 放行，`late`、`missing`、`wrong_step`、`both` 均按预期拦截（`js` 与 `wasm-gc` 双后端通过）。
 
-样本由项目内编写，不代表外部评测。未知密钥、编码或拆分的内容、未加引号的含空格路径、IPv6 等可能漏检。复查沿用同一套规则，GO 不能作为匿名化证明。分享数据前仍需人工复核。find_ipv4_leaks 和 find_email_leaks 会返回原值，避免直接记录其结果。路径、密钥查询函数返回占位符，Finding.trajectory_id 改为序号标签。重复正文在每条轨迹内按字符串相等判断，跨轨迹分别计数。
+---
 
-## Rule Matrix / 核心规则矩阵
+## 核心规则矩阵 (`R00`–`R07`)
 
-| Rule ID | Severity | What It Verifies |
+| Rule ID | Severity | Checks |
 | :--- | :---: | :--- |
-| `R00-EMPTY-DATASET` / `R00-EMPTY-TURNS` / `R00-INVALID-ROLE` / `R00-NO-USER-TURN` / `R00-MISSING-USER-ANCHOR` / `R00-INVALID-OVERALL-STATUS` / `R00-INVALID-TURN-INDEX` | **P0** | Strict schema, canonical lowercase role (`user`/`assistant`/`system`/`tool`/`event`), user anchor, `overall_status`, and strictly increasing `turn_index` gates |
-| `R01-TS-FORMAT` / `R01-TURN-ORDER` / `R01-BEFORE-USER` / `R01-AFTER-ASSISTANT` | **P0** | Timestamp checks (UTC + offsets + leap years) and causal order `user <= started_at <= finished_at <= assistant` |
-| `R01-CALL-OVERLAP` | **P1** | Overlapping sequential tool call intervals within a turn |
-| `R02-DUP-CALL-ID` / `R02-ORPHAN-REF` | **P0** | Batch-wide uniqueness of `call_id` and provenance reference integrity |
-| `R03-MECHANICAL-INTERVAL` | **P1** | Zero-variance constant assistant response latency across ≥ 3 turns |
-| `R04-TRUNCATED` | **P0** | Hard content truncation markers (`[...truncated...]`) |
-| `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and per-trajectory body equality |
-| `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | Rejects out-of-range HTTP status codes or `status: "success"` paired with 4xx/5xx HTTP status |
-| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment (allows `success` only when every failed call is recovered by a later valid `success` call to the exact same URL with `started_at >= failed.finished_at` and `unresolved_items` is empty) |
-| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items`: unified secret pass sharing scanning, redaction, and uncertainty gating; recursive RFC 8259 JSON value parser under sensitive keys (strings, numbers replaced as valid JSON strings, mixed arrays, nested objects preserving distinct field names, conservative `HOLD` on unclosed strings/arrays/objects or malformed values); any Windows drive `[A-Za-z]:\Users\`, POSIX `/Users/`/`/home/`/`/root/` preserving trailing punctuation; Header/Query/PEM/Bearer secrets (fail-closed on arbitrary lowercase words followed by prose such as `Bearer <token> expired`, only exempting RFC 6750 protocol grammar nouns in sentence context); URL-path IPv4s caught even inside prefixed log tokens (`request=https://.../192.0.2.83`), `0.0.0.0` allowed while bare `0.x.y.z` flagged, non-URL `Product/x.y.z.w` & `RFC <num> x.y.z.w` preserved — without echoing raw identifiers |
-| `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
-| `R07-LOW-DIVERSITY` | **P1** | Configurable minimum unique source domain diversity check (`AuditConfig.min_unique_domains`) |
+| `R00-EMPTY-DATASET` / `R00-EMPTY-TURNS` / `R00-INVALID-ROLE` / `R00-NO-USER-TURN` / `R00-MISSING-USER-ANCHOR` / `R00-INVALID-OVERALL-STATUS` / `R00-INVALID-TURN-INDEX` | **P0** | 非空数据集/轮次、规范小写角色（`user`/`assistant`/`system`/`tool`/`event`）、用户时间锚点、`overall_status` 枚举、严格递增 `turn_index` |
+| `R01-TS-FORMAT` / `R01-CALL-TS-FORMAT` / `R01-TURN-ORDER` / `R01-CALL-INVERTED` / `R01-BEFORE-USER` / `R01-AFTER-ASSISTANT` | **P0** | RFC 3339 时间戳（含时区偏移与闰年）及 `user <= started_at <= finished_at <= assistant` 因果顺序 |
+| `R01-CALL-OVERLAP` | **P1** | 同轮顺序工具调用时间区间重叠 |
+| `R02-DUP-CALL-ID` / `R02-ORPHAN-REF` | **P0** | 批级全局唯一 `call_id` 与轨迹级引用存在性 |
+| `R03-MECHANICAL-INTERVAL` | **P1** | 连续 ≥ 3 轮回答延迟完全恒定（疑似合成时间戳） |
+| `R04-TRUNCATED` | **P0** | 硬截断标记（`[...truncated...]`） |
+| `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | UTF-8 精确字节校验、导航/SPA 噪声及单轨迹内正文 FNV-1a 去重 |
+| `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | HTTP 状态码范围及 `success` 与非 2xx/3xx 冲突 |
+| `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | 失败证据摘要非空及任务状态一致性（仅当失败调用之后存在同非空 URL 且 `started_at >= failed.finished_at` 的有效 `success` 调用且 `unresolved_items` 为空时视为已恢复） |
+| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` / `R06-UNCERTAIN-BOUNDARY` | **P0** | 全字段统一 4 类检测（`turn.content`、`url`、`content`、`error_snippet`、`unresolved_items`）：统一解析入口 `scan_secrets_unified`；RFC 8259 键名解码（含 `\uXXXX` 与代理对）与递归 JSON 值解析（字符串/数字/混合数组/嵌套对象，未闭合或畸形触发 `HOLD`）；仅放行完整占位符，拦截 `[REDACTED]...` 部分遮蔽；显式敏感键短值保护（保留 `api_key= ` 空示例）；全盘符与 POSIX `/Users/`/`/home/`/`/root/` 保留句末标点；URL 内 IPv4（含 `request=https://...` 日志前缀）与非 URL `Product/x.y.z.w` / `RFC <num> x.y.z.w` 区分；报告零回显 |
+| `R06-COACHING` | **P1** | 脚本化凑轮引导语检测 |
+| `R07-LOW-DIVERSITY` | **P1** | 可选最小唯一来源域名多样性检查（`AuditConfig.min_unique_domains`） |
 
 ---
 
-## Quick Start / 快速运行
+## 产品策略与已知剩余限制
 
-### Prerequisites
-Install the [MoonBit toolchain](https://www.moonbitlang.com/download/).
-
-### Run the Test Suite (Multi-Target)
-```bash
-moon test
-moon test --target js
-```
-
-### Run the Built-in CLI Demo
-```bash
-moon run cmd/main
-```
-
-Expected output demonstrates:
-1. **Demo 1**: Clean trajectory with `RFC 9110 Section 5.3.2.1` + synthetic `404` failure evidence → **`GO (PASS) 100/100`**
-2. **Demo 2**: Faulty trajectory with inverted timestamps, duplicate `call_id`, PII IP/path leaks, truncation, and coaching phrases → **`HOLD (BLOCKED) 0/100`** with line-item diagnostics
-3. **Demo 3**: Context-aware redaction turning `203.0.113.42` and `C:\Users\dev\logs` into `[REDACTED_IP]` / `[REDACTED_PATH]` while keeping `RFC 9110 Section 5.3.2.1` and `Chrome/132.0.6793.0` intact.
+1. **已声明保守误伤（不维护软件名白名单）**：
+   - `R02`（`OpenSSL 3.0.2.1 and Node.js 20.11.1.2`）：无 `v`/`version`/`release`/`build`/`Section`/`RFC <num>`/`/` 标记的空格分隔 `<Word> <a.b.c.d>` 与 `host 10.33.0.42` 词法等价，保持保守拦截。
+   - `R03`（`sk-learn.models`）：独立 `sk-learn` 与 `sk-learn/docs/intro` 已放行；点号后缀与 `privacy_test.mbt` 中要求拦截的 `sk-learn.foo` 词法等价，保持保守拦截。
+2. **已知未覆盖盲区**：
+   - 双重转义 JSON-in-JSON（如 `{\"api_key\":\"...\"}`）、Base64/Hex/URL 编码凭据或跨字段/跨轮次拆分的凭据。
+   - YAML/TOML/XML/INI 等非 JSON 结构格式，以及不在敏感键名列表中的自定义业务键名。
+   - 裸 IPv6 地址、无路径分隔符/扩展名的无引号多词本地路径、无前缀/无键名上下文的高熵随机字符串。
+   - 外层对象未闭合但敏感键自身值已闭合的情况（如 `{"api_key":"ok","other":"unclosed`）不会触发 `R06-UNCERTAIN-BOUNDARY`。
+   - **全部测试通过不等于形式化匿名化证明**：复查复用同一套规则，公开发布数据前仍需人工抽检。
 
 ---
 
-## Library Usage / 作为库调用
+## 项目结构
 
-```moonbit
-let report = @trajectlint.audit_jsonl(jsonl_text)
-match report {
-  Ok(r) => println(@trajectlint.render_markdown(r))
-  Err(e) => println("Parse error: " + e)
-}
-
-let safe = @trajectlint.redact_sensitive(raw_log)
-```
+- `types.mbt` / `timestamp.mbt` / `scanner.mbt` / `parser.mbt` / `auditor.mbt` / `stats.mbt` / `reporter.mbt` — 纯 MoonBit 核心库
+- `cmd/main/main.mbt` — 4 场景演示程序 (`TrajectLint v0.2.0`)
+- `cmd/bridge/bridge.mbt` — JS ESM 桥接导出 (`audit`, `redact`)
+- `cli.mjs` / `cli.test.mjs` — Node.js 24 CLI 与 8 项端到端测试
+- `evaluate.mjs` — 开发集与保留集基准脚本
+- `scripts/verify_external.mjs` — CI 外部回归、基准与落盘残留门禁脚本
+- `review/` — 6 组独立外部回归脚本（全部合成数据）
+- `integration/` — 三库联合消费工作区示例（`moon_scrub` + `mooneval` + 本地 `trajectlint`）
+- `docs/answer-level-evidence-provenance.md` — Phase 2 回答级证据追溯技术设计（**规划中，尚未实现**）
+- `HACKATHON.md` — 黑客松申报、验收与复核记录
 
 ---
 
-## Project Structure / 项目结构
+## 来源、许可与生态边界
 
-- `types.mbt` — Core types (`Trajectory`, `Turn`, `ToolCall`, `Finding`, `AuditReport`, `AuditConfig`)
-- `timestamp.mbt` — Pure MoonBit RFC 3339 / ISO-8601 timestamp parser with proleptic Gregorian calendar math
-- `scanner.mbt` — Context-aware IPv4/path/secret scanner, smart redactor, UTF-8 byte counter, FNV-1a 64-bit fingerprint, and noise detectors
-- `parser.mbt` — JSON & multi-line JSONL trajectory parser
-- `auditor.mbt` — Rule engine (`R00`–`R07`), rule suppression (`ignored_rules`), 0–100 scoring, and `GO / HOLD` gating
-- `stats.mbt` — Dataset telemetry & latency aggregator (`DatasetStats`, `compute_stats`)
-- `reporter.mbt` — Non-echoing Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
-- `cmd/main/main.mbt` — Executable 4-scenario verification demo
-- `trajectlint_test.mbt` & `privacy_test.mbt` — 47-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`, debug + release)
-- `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 7 end-to-end integration tests (including UTF-8 BOM stripping, recursive JSON redaction, and conservative uncertain-boundary gating)
-- `evaluate.mjs` — Development (17 pos / 17 neg) and holdout (16 pos / 16 neg) redaction benchmark script
-- `review/` — Integrated external regression suites (`boundary-23.mjs`, `check-0c2d594.mjs`, `extra-47496d3.mjs`, `new-13.mjs`, `followup-13.mjs`)
-
-### Product Policy & Known Remaining Limitations
-- **Space-separated `<Word> <a.b.c.d>` (e.g., `OpenSSL 3.0.2.1`)**: Without an explicit version/section marker (`v`, `version`, `release`, `build`, `Section`, `RFC <num>`, or non-URL `Product/a.b.c.d`), space-separated four-octet numbers are lexically indistinguishable from `host 10.33.0.42` or `from 192.0.2.122`. Rather than maintaining a brittle software-name allowlist, `trajectlint` conservatively flags bare `<Word> <a.b.c.d>` (`R02` in `review/boundary-23.mjs`).
-- **Dotted package attributes (`sk-learn.<attr>`)**: Standalone `sk-learn` and path-delimited `sk-learn/docs/intro` are preserved, whereas dotted suffixes like `sk-learn.foo` / `sk-learn.models` are conservatively flagged as potential prefixed credentials (`R03` in `review/boundary-23.mjs`, aligned with `privacy_test.mbt`).
-- **Known remaining blind spots**:
-  - Double-escaped JSON-inside-JSON strings, base64/hex/URL-encoded secrets, or secrets split across multiple fields/turns.
-  - Non-JSON structured formats (YAML, TOML, XML, INI multi-line values) and sensitive values under custom/non-canonical key names not in the sensitive-key list.
-  - Bare IPv6 addresses, unquoted multi-word local paths without path separators/extensions, and free-form high-entropy credentials without a known prefix or key/Bearer context.
-  - Unclosed JSON outer envelopes whose sensitive key value itself already closed cleanly (e.g. `{"api_key":"ok","other":"unclosed`) do not trigger `R06-UNCERTAIN-BOUNDARY` unless a sensitive key's own value is unclosed/malformed.
-  - **Passing tests is not a formal anonymization proof**: Automated suites cover known structural and lexical classes only and cannot guarantee zero leakage on arbitrary unseen inputs; human review remains required before publishing datasets.
+- **本仓库许可**：[Apache-2.0](LICENSE)（与 `moon.mod` 一致）。
+- **外部测试脚本 (`review/*.mjs`)**：来源于项目独立代码审阅过程（`0c2d594`、`47496d3`、`f642826`、`4ed25cd`、`d1bd81c`），仅含合成数据与虚构占位标记，原样纳入仓库回归，未修改测试预期。
+- **消费端外部依赖 (`integration/consumer/moon.mod`)**：仅声明依赖、未打包源码——[`123123213weqw/moon_scrub@0.5.2`](https://github.com/yyqdbngt/moon-scrub) 与 [`moonbitstack/mooneval@0.2.2`](https://github.com/moonbitstack/mooneval)，遵循各自开源许可。
+- **与同账号 [`TraceCheck`](https://github.com/baiheyuan2233/TraceCheck) 的边界**：`TraceCheck` 验证引文与离线快照之间的 UTF-8 字节半开区间逐字匹配；`trajectlint` 检查工具调用存在性、因果时序、失败恢复与发布前隐私风险。两者输入模型、判定对象与交付模块完全独立，不重复申报。
+- **关于外部采用**：目前尚无可核实的第三方独立维护项目采用记录。
 
 ## License
 

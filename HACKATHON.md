@@ -1,0 +1,123 @@
+# trajectlint · MoonBit 黑客松申报与验收标准
+
+适用范围为 2026 年 12 月新生态项目方向。2026-12-29 核对了[《MoonBit 黑客松大赛章程》](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd)（飞书页面标注 12 月 10 日修改）及[十二月赛事官网](https://moonbitlang.github.io/Hackathon2026/)。本页供项目内部核对，不能作为项目申报书提交。
+
+**判定方法**　分开报告申报准备、完成验收准备、季度自评和产品发布。每项记录「已核实 / 未满足 / 待核验 / 不适用」、证据、日期、提交 SHA 或发布版本。不适用须说明理由。必需项未满足或缺少证据时，不得宣称该阶段已准备完毕。主办方的审核结果以正式通知为准。产品输出的 GO 只针对被扫描的数据。
+
+## 1. 申报前
+
+依据[章程 §3–4](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#doxcnvWTvPQ5F1ZAClCUD98EoBd)、[§5.1 阶段一](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#doxcnVzdeyiFXRUjuZCelRf30fh)及官网参赛必读。
+
+- [ ] 确认赛道、参赛人和本期新增工作。个人或不超过 3 人的团队，由代表统一申报。§3.2 对项目数使用“原则上”表述，按当期问卷核对，勿拆项目凑数。
+- [ ] 在 [Mooncakes](https://mooncakes.io/) 或赛事助手查询重合项目。记录检索日期、词、相近包链接、维护情况与功能差异。若已有成熟同类，先考虑参与维护；按 §5.1 的严格口径，未排除重复前不声称生态空白。如确有必要另建，依 §4.1 说明理由并向赛方核实。
+- [ ] **申报书由参赛者本人撰写，Markdown 一页以内，至少 3 个完整预期场景。** 包含名称、简介、方向及通用性、场景、拟交付核心功能、原创或参考性质。移植须注明原项目名称、链接、许可证。准备公开仓库地址。逐个场景核对使用者、输入、动作、结果与失败边界，避免同一案例换名重复。
+- [ ] 说明现实需求、现有替代方案、为什么选此技术路径、交付范围及明确不做的内容。区分已实现、拟实现和未验证。章程允许 AI 辅助工程开发、测试及一般文档。申报书适用专门的人工撰写条款，AI 仅作事实核查和问题提示。作者能解释技术决策、AI 贡献与验证结果。
+- [ ] 按当期飞书问卷和赛事群通知核对模板、截止时间、报名回执及初审结果。加入赛事交流群，按官网要求将群昵称改为 GitHub ID。个人材料和通知邮件留在私有记录中。
+
+## 2. 申请完成支持的九项要求
+
+来源为[章程 §5.1 阶段三](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#doxcnhJF38hpDWBd4wNdweX6J5b)。右列为本项目的举证方法。每次提交验收前按最终 SHA 重查，不能沿用旧版结果。
+
+| 序号 | 官方要求摘要 | trajectlint 核对证据 |
+|---|---|---|
+| 1 | 主要实现语言为 MoonBit | 展示解析、扫描、审计、报告的 .mbt 实现，注明 Node CLI 和 JS 桥接职责 |
+| 2 | 公开 GitHub 仓库，历史清晰 | 无凭据检出目标 SHA，核对完整源文件、提交、Issues、PR 与更新记录 |
+| 3 | 源码结构清楚，完成声明的核心功能 | 对照申报承诺列出源码入口、输入输出、验证结果和偏差 |
+| 4 | README 可复现 | 从空目录按说明安装、构建、调用，核实目标、用法和运行示例 |
+| 5 | CI 覆盖检查、构建、测试 | 保存同一 SHA 的工作流及成功日志，确认确实生成 JS bridge 并测试对外入口 |
+| 6 | 至少一个可运行示例 | 用 examples/demo.jsonl 演示首次审计、脱敏、复查及文件写入条件 |
+| 7 | 测试覆盖核心路径 | 对照每项核心功能提供正常、错误和边界测试，检查实际输出 |
+| 8 | **发布至 mooncakes.io** | 记录包页、版本、对应提交，并在干净消费项目中安装调用。仓库地址不能证明已发布 |
+| 9 | OSI 认可许可及第三方合规 | 核对 LICENSE、moon.mod、第三方依赖、移植与参考声明，见下节 |
+
+## 3. 开源与诚信
+
+依据[§6 基础激励限制](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#NPxvdCw96okOpoxRqvCcRud8nx8)、[§7 提交要求](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#doxcns76oTzE8vI3q5F8Gohxgme)、[§9–10 违规与附则](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#doxcncBJhwEV1HN5MBv2Jy0a1We)。
+
+- 公开完整源码、README 和真实的开发历史。保留本期的增量证据。不得重复报送无新增价值的成果、虚构经历、拆分或制造空提交、隐瞒来源、抄袭或提交无法解释的机械生成内容。
+- 参考或移植须披露原项目名称、网址、许可和使用范围。核实外部脚本、依赖、生成代码、测试数据和示例来源与授权。不得混入未授权的私有或商业代码、恶意功能、后门或明显安全风险。
+- 参赛者阅读章程后自行报名，注意保留署名的展示及推广条款。核对贡献归属、参赛信息和必要的授权证明，公开材料不得包含真实凭据或私人轨迹。
+
+## 4. 季度评审参考
+
+[章程 §4.3](https://bxup9uklfcb.feishu.cn/wiki/Dx4Bwd6D1i3GfHkajQCcF7SznEd#C0PHdIt3uozTahxlJvnc7rmcnrg)明确标为 8、9、10 月。官网将 12 月归入 11 月至次年 1 月赛季度。以下仅沿用历史量表做内部自评，不能称为本季度已确认权重。每项给出证据和不足，缺证据不自动给分。新项目通过验收后纳入季度评选范围，不等于已入围或获奖。既有项目单独申报须由主要贡献者本人参加并证明本期增量。
+
+| 维度 | 历史分值 | 重点展示 |
+|---|---:|---|
+| 工程深度与实现强度 | 25 | 用非内置输入走完整流程，说明失败行为、范围变更和未完成项 |
+| 技术贡献与攻关 | 25 | 解释 MoonBit 数据建模、区间替换、上下文歧义、复杂度和方案取舍 |
+| 生态增量 | 25 | 提供相近包和可比外部基线、消费端复用实例、实测改进或独立用户反馈 |
+| 开发与验证能力 | 25 | 展示从真实失败到修复、跨版本回归、自动化验证、基准和 AI 结果复核的记录 |
+
+## 5. 项目自定的发布检查
+
+以下是本项目对隐私工具的额外要求。赛事没有规定这些命令、测试数量或本项目的 GO 分数。不要用单元测试通过率代替真实数据表现。
+
+1. 对候选提交做干净检出，记录工具版本与 SHA。运行下列命令，逐项记录退出码。对每个 review 脚本读取 JSON 中的 pass、written、residual、echo 及实际文件内容，不能只看脚本是否退出 0。
+2. 对四类敏感信息覆盖消息、工具正文、错误、URL 和未解决事项。无可靠边界时 HOLD 且不写出。敏感标记残留、报告回显、非隐私阻断被清除、嵌套 JSON 键名碰撞或结构损坏都阻断发布。保持既有输入文件不变。
+3. 单列误伤、漏检和可接受的政策差异。修复前后使用相同案例，禁止为过测更改标签。自建样本、调参集、独立验证和真实反馈分开报告。未验证的后端、OTLP 未审计范围及限制必须明示。
+4. 复核上轮 followup-13.mjs 的数字值、混合数组、未闭合容器、嵌套对象键名、日志 URL 与 Bearer 反例。脚本不在候选提交时标记证据缺失，不得当作已通过。主办方验收与隐私发布分别判定。
+
+```sh
+git rev-parse HEAD
+moon version
+node --version
+moon check --deny-warn
+moon build --target js
+moon test --target wasm-gc
+moon test --target js
+moon test --target wasm-gc --release
+moon test --target js --release
+node --test cli.test.mjs
+node evaluate.mjs --dev
+node evaluate.mjs
+node review/boundary-23.mjs
+node review/check-0c2d594.mjs
+node review/extra-47496d3.mjs
+node review/new-13.mjs
+node review/followup-13.mjs
+```
+
+## 6. 复核记录格式
+
+每次记录候选 SHA、包版本、核对日期、当期规则链接。按「阶段 / 条款 / 状态 / 证据位置 / 缺口与处理人」逐项填写。报名与验收日期以当期公告为准，不套用章程 §8 的旧月份。新通知明确变更时记录日期、链接和受影响条款，未确认的冲突保持待核验。
+
+### 初次核对 · 2026-12-29 · 4ed25cd
+
+以下为历史快照，后续版本须重查。申报书和私有材料不随仓库公开。
+
+| 阶段 | 状态 | 依据及下一步 |
+|---|---|---|
+| 申报 | 未满足 | 现有参考材料仅含一个完整场景，且测试数字过时。由作者本人核实并撰写。Mooncakes 查重记录待核验 |
+| 验收 1、2、6、7 | 待核验 | 公开仓库可干净检出，MoonBit 核心两后端各 45 项、CLI 6 项通过。另核对承诺范围及开发过程记录 |
+| 验收 3、4、5 | 待核验 | 对照最终承诺复跑 README。现有工作流有检查和测试，尚需目标 SHA 的构建日志及 CLI 验证证据 |
+| 验收 8、9 | 待核验 | 尚未核实已发布包及可安装版本。仓库标注 Apache-2.0，需逐项核对外部脚本与数据来源 |
+| 产品发布 | 未满足 | 目标提交只包含四组外部脚本。第五组在独立复测中 6/13 通过，存在测试值写出及嵌套结构破坏，修复后按同一组脚本复核 |
+
+### Phase 1 复核 · 2026-12-29 · v0.2.0（本地提交前快照）
+
+本轮基线提交为公开 `d1bd81c`；修复后最终 SHA 以本节之后 `git rev-parse HEAD` 与干净克隆复测报告为准。本表仅记录实测证据，不声称已达到官方获奖线（内部冲刺目标 90/100）。
+
+| 阶段 / 条款 | 状态 | 证据位置 | 缺口与处理人 |
+|---|---|---|---|
+| 申报准备 | 未满足 | 本仓库 `HACKATHON.md` §1、`README.md` | 正式一页 Markdown 申报书（含 ≥3 完整场景）、Mooncakes 查重与赛事群回执须由参赛者本人完成核验与撰写 |
+| 验收 1 主要语言 | 已核实 | 核心 `*.mbt` 零外部依赖；`cmd/bridge` 与 `cli.mjs` 负责 JS 桥与文件/OTLP 投影 | 无 |
+| 验收 2 公开仓库与历史 | 待核验 | 本地已保留真实 TDD 先红后绿及分步修复提交 | 推送至远端 GitHub 公开仓库及跨日期持续维护记录由维护者确认 |
+| 验收 3 核心功能与结构 | 已核实（Phase 1）/ 规划中（Phase 2） | `scanner.mbt` 关闭 `quarter14` 三项漏检（`partial-mask`、`escaped-key`、`short-pin`）；`docs/answer-level-evidence-provenance.md` 完成 Phase 2 设计 | Phase 2 回答级证据追溯代码尚未实现；对照最终正式申报书逐条复核 |
+| 验收 4 README 与复现 | 已核实 | `README.md`、`moon.mod`、`cmd/main/main.mbt` 统一为 `v0.2.0` 与 1-based 定位规则，明确区分已实现/规划中/未发布 | Mooncakes 发布后需补充空目录 `moon add` 复测命令与截图 |
+| 验收 5 CI 覆盖 | 已核实（本地等效）/ 待核验（远端运行） | `.github/workflows/stable_check.yml` 覆盖 3 目标 debug+release、显式 JS 桥构建、演示、`cli.test.mjs`、`scripts/verify_external.mjs`（读取 JSON `pass`/`residual`/`echo`）、`moon package --list` 及 `integration/consumer` | 待推送至 GitHub 获取远端矩阵绿色日志 |
+| 验收 6 可运行示例 | 已核实 | `moon run cmd/main --target js`、`examples/demo.jsonl` 落盘复查 `HOLD -> GO` 且保留 `Section 5.3.2.1` | OTLP 示例为手工构造，未在生产导出上验证 |
+| 验收 7 核心测试 | 已核实 | `wasm-gc`/`js`/`wasm`（debug + release）均 50/50；`cli.test.mjs` 8/8；`evaluate.mjs` dev/holdout 0 漏检/0 残留/0 误伤；外部 6 组 `review/*.mjs` 合计 85/87（仅 `R02`、`R03` 声明保守误伤，0 残留 0 回显） | Native Windows MinGW 运行时报错未验证；缺少独立真实连续日志盲测 |
+| 验收 8 Mooncakes 发布 | **未满足** | `moon package --list` 成功生成 `_build/publish/baiheyuan2233-trajectlint-0.2.0.zip`（86,681 B）；`moon whoami` 返回 `Not logged in`；`moon publish --dry-run` 报错需登录；`moon search baiheyuan2233` 未见 `trajectlint` | **需维护者本人执行 `moon login && moon publish` 后，在独立空目录删除 `moon.work` 执行 `moon add baiheyuan2233/trajectlint@0.2.0` 复测** |
+| 验收 9 开源与授权 | 已核实（本仓）/ 待核验（外部） | `LICENSE` 与 `moon.mod` 均为 `Apache-2.0`；`README.md` 声明 `review/*.mjs` 合成脚本来源、外部依赖 `moon_scrub@0.5.2`/`mooneval@0.2.2` 未打包源码及与 `TraceCheck` 边界 | 若后续引入真实外部日志评测，须先取得数据使用许可 |
+| 三库联合集成 | 已核实（本地 workspace） | `integration/` 在 `js` 与 `wasm-gc` 上跑通 5 场景（`valid` 放行，`late`/`missing`/`wrong_step`/`both` 拦截） | 当前通过 `integration/moon.work` 引用本地 `..`，不代表已从 Mooncakes 安装或存在第三方采用 |
+| 产品隐私门禁 | 已核实（当前回归集） | `quarter14.mjs` 由 `d1bd81c` 的 11/14 提升至 **14/14**，三项残留全部归零；未闭合转义键 JSON 保守 `HOLD` 不写出 | 双重转义 JSON、编码/拆分凭据、IPv6、非 JSON 结构格式、外层未闭合容器等盲区仍存在，测试通过不等于形式化匿名化证明 |
+
+### 历史季度评分框架自评（内部参考，非官方获奖线）
+
+| 维度 | 参考上限 | 当前重点证据 | 主要缺口 |
+|---|---:|---|---|
+| 工程深度与实现强度 | 25 | 统一扫描/脱敏/阻断管线、三项真实写出漏检闭环、`verify_external.mjs` 与三库联合门禁 | Phase 2 尚未编码；缺少大规模内存/性能压测 |
+| 技术贡献与攻关 | 25 | RFC 8259 键名解码（含代理对）、递归 JSON 值解析、精确占位符、回答级证据追溯与三态真值设计 | 需补充自研解析与外部库组合的定量取舍说明 |
+| 生态增量 | 25 | `integration/` 联合消费示例；明确与 `TraceCheck` 非重叠边界 | 未发布 Mooncakes；暂无独立第三方项目真实采用与反馈 |
+| 开发与验证能力 | 25 | TDD 失败-修复-复验全记录；CI 门禁解析结构化 JSON 结果并验磁盘文件；文档/版本/定位规则一致 | 缺少独立盲测数据与远端 GitHub Actions 绿色运行记录 |
