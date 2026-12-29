@@ -32,20 +32,38 @@ fn get_int_strict(
 }
 
 ///|
-/// Helper: extract an Array[String] field from a JSON object.
-fn get_str_array(obj : Map[String, Json], key : String) -> Array[String] {
+/// Helper: extract an optional String field, rejecting non-string JSON types when present.
+fn get_str_strict(
+  obj : Map[String, Json],
+  key : String,
+  default : String,
+) -> Result[String, String] {
+  match obj.get(key) {
+    Some(String(s)) => Ok(s)
+    Some(_) => Err("field '" + key + "' must be a JSON string")
+    None => Ok(default)
+  }
+}
+
+///|
+/// Helper: extract an optional Array[String] field, rejecting non-array or non-string items.
+fn get_str_array_strict(
+  obj : Map[String, Json],
+  key : String,
+) -> Result[Array[String], String] {
   let out : Array[String] = []
   match obj.get(key) {
     Some(Array(arr)) =>
       for i = 0; i < arr.length(); i = i + 1 {
         match arr[i] {
           String(s) => out.push(s)
-          _ => ()
+          _ => return Err("field '" + key + "' must contain only JSON strings")
         }
       }
-    _ => ()
+    Some(_) => return Err("field '" + key + "' must be a JSON array")
+    None => ()
   }
-  out
+  Ok(out)
 }
 
 ///|
@@ -73,50 +91,73 @@ fn parse_tool_call(j : Json) -> Result[ToolCall, String] {
           }
         Err(e) => return Err("tool_call " + e)
       }
-      let status_str = match require_str(m, "status") {
+      let status_str = match get_str_strict(m, "status", "success") {
         Ok(v) => v
-        Err(_) => "success"
+        Err(e) => return Err("tool_call " + e)
       }
       let status = match parse_call_status(status_str) {
         Ok(st) => st
-        Err(e) => return Err("tool_call " + call_id + ": " + e)
+        Err(e) => return Err("tool_call: " + e)
       }
       let started_at = match require_str(m, "started_at") {
         Ok(v) => v
-        Err(e) => return Err("tool_call " + call_id + " " + e)
+        Err(e) => return Err("tool_call " + e)
       }
       let finished_at = match require_str(m, "finished_at") {
         Ok(v) => v
-        Err(e) => return Err("tool_call " + call_id + " " + e)
+        Err(e) => return Err("tool_call " + e)
       }
-      let content = get_str(m, "content", get_str(m, "extracted_full_text", ""))
+      let content = match m.get("content") {
+        Some(_) =>
+          match get_str_strict(m, "content", "") {
+            Ok(v) => v
+            Err(e) => return Err("tool_call " + e)
+          }
+        None =>
+          match get_str_strict(m, "extracted_full_text", "") {
+            Ok(v) => v
+            Err(e) => return Err("tool_call " + e)
+          }
+      }
+      let tool_name = match get_str_strict(m, "tool_name", "http_fetch") {
+        Ok(v) => v
+        Err(e) => return Err("tool_call " + e)
+      }
+      let url = match get_str_strict(m, "url", "") {
+        Ok(v) => v
+        Err(e) => return Err("tool_call " + e)
+      }
+      let error_snippet = match get_str_strict(m, "error_snippet", "") {
+        Ok(v) => v
+        Err(e) => return Err("tool_call " + e)
+      }
       let http_status = match get_int_strict(m, "http_status", 200) {
         Ok(v) => v
-        Err(e) => return Err("tool_call " + call_id + " " + e)
+        Err(e) => return Err("tool_call " + e)
       }
       let default_bytes = utf8_byte_len(content)
       let reported_bytes = match m.get("reported_bytes") {
         Some(_) =>
           match get_int_strict(m, "reported_bytes", default_bytes) {
             Ok(v) => v
-            Err(e) => return Err("tool_call " + call_id + " " + e)
+            Err(e) => return Err("tool_call " + e)
           }
         None =>
           match get_int_strict(m, "extracted_text_bytes", default_bytes) {
             Ok(v) => v
-            Err(e) => return Err("tool_call " + call_id + " " + e)
+            Err(e) => return Err("tool_call " + e)
           }
       }
       Ok({
         call_id,
-        tool_name: get_str(m, "tool_name", "http_fetch"),
-        url: get_str(m, "url", ""),
+        tool_name,
+        url,
         status,
         started_at,
         finished_at,
         http_status,
         content,
-        error_snippet: get_str(m, "error_snippet", ""),
+        error_snippet,
         reported_bytes,
       })
     }
@@ -156,13 +197,11 @@ fn parse_turn(j : Json, idx : Int32) -> Result[Turn, String] {
           )
         None => ()
       }
-      Ok({
-        turn_index,
-        role,
-        timestamp,
-        content: get_str(m, "content", ""),
-        tool_calls: calls,
-      })
+      let content = match get_str_strict(m, "content", "") {
+        Ok(v) => v
+        Err(e) => return Err("turn[" + (idx + 1).to_string() + "] " + e)
+      }
+      Ok({ turn_index, role, timestamp, content, tool_calls: calls, })
     }
     _ => Err("turn must be a JSON object")
   }
@@ -191,13 +230,21 @@ pub fn parse_trajectory_json(input : String) -> Result[Trajectory, String] {
           }
         _ => return Err("trajectory " + id + " missing 'turns' array")
       }
-      Ok({
-        id,
-        overall_status: get_str(m, "overall_status", "success"),
-        turns,
-        unresolved_items: get_str_array(m, "unresolved_items"),
-        referenced_call_ids: get_str_array(m, "referenced_call_ids"),
-      })
+      let overall_status = match
+        get_str_strict(m, "overall_status", "success") {
+        Ok(v) => v
+        Err(e) => return Err("trajectory: " + e)
+      }
+      let unresolved_items = match get_str_array_strict(m, "unresolved_items") {
+        Ok(v) => v
+        Err(e) => return Err("trajectory: " + e)
+      }
+      let referenced_call_ids = match
+        get_str_array_strict(m, "referenced_call_ids") {
+        Ok(v) => v
+        Err(e) => return Err("trajectory: " + e)
+      }
+      Ok({ id, overall_status, turns, unresolved_items, referenced_call_ids, })
     }
     _ => Err("trajectory root must be a JSON object")
   }

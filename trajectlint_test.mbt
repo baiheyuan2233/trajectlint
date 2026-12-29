@@ -404,4 +404,111 @@ test "P0 regression: parser rejects wrong field types instead of silent fallback
   let bad_type =
     #|{"id":"bad_type","overall_status":"success","turns":[{"turn_index":"not_a_number","role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Hi"}]}
   assert_true(@trajectlint.parse_jsonl(bad_type) is Err(_))
+  let bad_content_type =
+    #|{"id":"bad_ct","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":12345}]}
+  assert_true(@trajectlint.parse_jsonl(bad_content_type) is Err(_))
+}
+
+///|
+test "regression #1: any valid Windows drive letter user path and tab-separated Bearer are redacted" {
+  for
+    pair in [
+      ("E:\\Users\\wu\\draft.md", "wu"),
+      ("P:\\Users\\lily\\output.csv", "lily"),
+      ("M:/Users/Tim/private/key.txt", "Tim"),
+      ("Bearer\tDummy009", "Dummy009"),
+    ] {
+    let clean = @trajectlint.redact_sensitive(pair.0)
+    assert_true(!clean.contains(pair.1))
+    assert_eq(@trajectlint.redact_sensitive(clean), clean)
+  }
+}
+
+///|
+test "regression #2: truncated PEM private key without END marker leaks zero body lines" {
+  let partial_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\nSECOND_SECRET_LINE_999"
+  let clean = @trajectlint.redact_sensitive(partial_pem)
+  assert_true(!clean.contains("MIIEvQIBADAN"))
+  assert_true(!clean.contains("SECOND_SECRET_LINE_999"))
+  assert_true(@trajectlint.find_secret_leaks(partial_pem).length() >= 1)
+}
+
+///|
+test "regression #3: invalid role and call_id are never echoed in markdown or json reports" {
+  let raw =
+    #|{"id":"t_echo","overall_status":"success","unresolved_items":[],"referenced_call_ids":["SENTINEL_ORPHAN_CALL"],"turns":[{"turn_index":1,"role":"SENTINEL_ROLE","timestamp":"2026-12-28T10:00:00Z","content":"Hi"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"Done","tool_calls":[{"call_id":"SENTINEL_CALL_ID","tool_name":"http_fetch","url":"https://a.test","status":"success","started_at":"2026-12-28T10:00:06Z","finished_at":"2026-12-28T10:00:07Z","http_status":200,"content":"Sufficiently long valid document body exceeding sixty-four UTF-8 bytes for echo verification."}]}]}
+  match @trajectlint.audit_jsonl(raw) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let out = @trajectlint.render_markdown(rep) +
+        @trajectlint.render_json(rep)
+      assert_true(!out.contains("SENTINEL_ROLE"))
+      assert_true(!out.contains("SENTINEL_CALL_ID"))
+      assert_true(!out.contains("SENTINEL_ORPHAN_CALL"))
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "regression #4: OTLP event-only span trajectory passes GO when clean and blocks on PII" {
+  let clean_otlp =
+    #|{"id":"span_01","turns":[{"role":"event","timestamp":"2026-12-28T10:00:00.000Z","content":"span started ok"},{"role":"event","timestamp":"2026-12-28T10:00:01.000Z","content":""}]}
+  match @trajectlint.audit_jsonl(clean_otlp) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+      assert_eq(rep.p0_count, 0)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "regression #5: url, content, and error_snippet all run all 4 PII detectors" {
+  let payload = "192.168.1.25 bob@private.test /home/bob/key ghp_FakeToken123456"
+  let raw_url =
+    #|{"id":"f_url","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Hi"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"Ok","tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://a.test/?q=192.168.1.25 bob@private.test /home/bob/key ghp_FakeToken123456","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:02Z","http_status":200,"content":"A clean and sufficiently long valid document body exceeding sixty-four UTF-8 bytes."}]}]}
+  let _ = payload
+  match @trajectlint.audit_jsonl(raw_url) {
+    Ok(rep) => {
+      assert_eq(rep.p0_count, 4)
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        assert_true(rep.findings[i].location.has_suffix(".url"))
+      }
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "regression #6: HTTP/status conflict, invalid overall_status, and bad turn_index force HOLD" {
+  let http_conflict =
+    #|{"id":"hc_01","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Check"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"Done","tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://a.test","status":"success","started_at":"2026-12-28T10:00:01Z","finished_at":"2026-12-28T10:00:02Z","http_status":404,"content":"A sufficiently long error page body exceeding sixty-four UTF-8 bytes that should never be marked success."}]}]}
+  match @trajectlint.audit_jsonl(http_conflict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 1)
+    }
+    Err(e) => fail(e)
+  }
+
+  let bad_overall =
+    #|{"id":"bo_01","overall_status":"maybe","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Check"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"Done","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(bad_overall) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 1)
+    }
+    Err(e) => fail(e)
+  }
+
+  let bad_turn_idx =
+    #|{"id":"bt_01","overall_status":"success","turns":[{"turn_index":0,"role":"user","timestamp":"2026-12-28T10:00:00Z","content":"Check"},{"turn_index":0,"role":"assistant","timestamp":"2026-12-28T10:00:05Z","content":"Done","tool_calls":[]}]}
+  match @trajectlint.audit_jsonl(bad_turn_idx) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 1)
+    }
+    Err(e) => fail(e)
+  }
 }

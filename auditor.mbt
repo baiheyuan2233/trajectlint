@@ -1,7 +1,72 @@
 ///|
 /// Helper: validate that a turn role is strictly one of the canonical lowercase roles.
+/// ("event" is permitted for OTLP span projections.)
 fn is_valid_role(role : String) -> Bool {
-  role == "user" || role == "assistant" || role == "system" || role == "tool"
+  role == "user" ||
+  role == "assistant" ||
+  role == "system" ||
+  role == "tool" ||
+  role == "event"
+}
+
+///|
+/// Helper: validate canonical overall_status values.
+fn is_valid_overall_status(s : String) -> Bool {
+  let lower = to_ascii_lower(s)
+  lower == "success" || lower == "partial" || lower == "failed"
+}
+
+///|
+/// Run all 4 privacy/secret detectors uniformly on any text field, never echoing raw values.
+fn scan_field_pii(
+  findings : Array[Finding],
+  traj_id : String,
+  field_loc : String,
+  text : String,
+) -> Unit {
+  if text == "" {
+    return
+  }
+  let ips = find_ipv4_leaks(text)
+  for i = 0; i < ips.length(); i = i + 1 {
+    findings.push({
+      rule_id: "R06-PII-IP",
+      severity: P0Critical,
+      trajectory_id: traj_id,
+      location: field_loc,
+      message: "Unredacted IPv4 address detected",
+    })
+  }
+  let emails = find_email_leaks(text)
+  for i = 0; i < emails.length(); i = i + 1 {
+    findings.push({
+      rule_id: "R06-PII-EMAIL",
+      severity: P0Critical,
+      trajectory_id: traj_id,
+      location: field_loc,
+      message: "Private email address detected",
+    })
+  }
+  let paths = find_local_path_leaks(text)
+  for i = 0; i < paths.length(); i = i + 1 {
+    findings.push({
+      rule_id: "R06-PII-PATH",
+      severity: P0Critical,
+      trajectory_id: traj_id,
+      location: field_loc,
+      message: "Local filesystem path detected",
+    })
+  }
+  let secrets = find_secret_leaks(text)
+  for i = 0; i < secrets.length(); i = i + 1 {
+    findings.push({
+      rule_id: "R06-SECRET",
+      severity: P0Critical,
+      trajectory_id: traj_id,
+      location: field_loc,
+      message: "Credential or secret token detected",
+    })
+  }
 }
 
 ///|
@@ -30,13 +95,27 @@ pub fn audit_trajectories(
   for ti = 0; ti < trajectories.length(); ti = ti + 1 {
     let traj = trajectories[ti]
     let traj_call_ids : Map[String, Bool] = Map([])
-    let seen_content_hashes : Map[String, String] = Map([])
+    let seen_content_hashes : Map[String, Int32] = Map([])
     let traj_domains : Map[String, Bool] = Map([])
     let response_deltas : Array[Int64] = []
     let mut last_user_ms : Int64? = None
     let mut prev_turn_ms : Int64? = None
+    let mut prev_turn_index = 0
     let mut has_failed_or_partial = false
     let mut valid_user_turns = 0
+    let mut all_event_turns = traj.turns.length() > 0
+    let mut any_tool_calls = false
+
+    // R00: Validate overall_status enum
+    if !is_valid_overall_status(traj.overall_status) {
+      findings.push({
+        rule_id: "R00-INVALID-OVERALL-STATUS",
+        severity: P0Critical,
+        trajectory_id: traj.id,
+        location: "overall_status",
+        message: "Invalid overall_status value (expected 'success', 'partial', or 'failed')",
+      })
+    }
 
     // R00: Trajectory must not have empty turns
     if traj.turns.length() == 0 {
@@ -49,33 +128,61 @@ pub fn audit_trajectories(
       })
     }
 
+    // Scan unresolved_items for PII leaks
+    for ui = 0; ui < traj.unresolved_items.length(); ui = ui + 1 {
+      scan_field_pii(
+        findings,
+        traj.id,
+        "unresolved_items[" + (ui + 1).to_string() + "]",
+        traj.unresolved_items[ui],
+      )
+    }
+
     for k = 0; k < traj.turns.length(); k = k + 1 {
       let turn = traj.turns[k]
-      let loc = "turn[" + turn.turn_index.to_string() + "](" + turn.role + ")"
+      // Never embed raw turn.role into location to avoid echoing sentinel/invalid roles
+      let loc = "turn[" + (k + 1).to_string() + "]"
 
-      // R00: Strict canonical lowercase role check (rejects "User", "Assistant", "bot", etc.)
+      // R00: Strict turn_index validation (>= 1 and strictly increasing)
+      if turn.turn_index < 1 || turn.turn_index <= prev_turn_index {
+        findings.push({
+          rule_id: "R00-INVALID-TURN-INDEX",
+          severity: P0Critical,
+          trajectory_id: traj.id,
+          location: loc + ".turn_index",
+          message: "turn_index must be >= 1 and strictly increasing",
+        })
+      }
+      prev_turn_index = turn.turn_index
+
+      if turn.role != "event" {
+        all_event_turns = false
+      }
+      if turn.tool_calls.length() > 0 {
+        any_tool_calls = true
+      }
+
+      // R00: Strict canonical lowercase role check (never echoes raw invalid role)
       if !is_valid_role(turn.role) {
         findings.push({
           rule_id: "R00-INVALID-ROLE",
           severity: P0Critical,
           trajectory_id: traj.id,
-          location: loc,
-          message: "Non-canonical or unknown role '" +
-          turn.role +
-          "' (expected lowercase 'user', 'assistant', 'system', or 'tool')",
+          location: loc + ".role",
+          message: "Non-canonical or unknown turn role (expected lowercase 'user', 'assistant', 'system', 'tool', or 'event')",
         })
       }
 
       // Parse turn timestamp
       let turn_ms : Int64? = match parse_iso8601_ms(turn.timestamp) {
         Ok(ms) => Some(ms)
-        Err(e) => {
+        Err(_) => {
           findings.push({
             rule_id: "R01-TS-FORMAT",
             severity: P0Critical,
             trajectory_id: traj.id,
-            location: loc,
-            message: "Invalid turn timestamp: " + e,
+            location: loc + ".timestamp",
+            message: "Invalid ISO-8601 turn timestamp",
           })
           None
         }
@@ -89,7 +196,7 @@ pub fn audit_trajectories(
               rule_id: "R01-TURN-ORDER",
               severity: P0Critical,
               trajectory_id: traj.id,
-              location: loc,
+              location: loc + ".timestamp",
               message: "Turn timestamp moved backwards relative to previous turn",
             })
           }
@@ -119,56 +226,15 @@ pub fn audit_trajectories(
               rule_id: "R06-COACHING",
               severity: P1Warning,
               trajectory_id: traj.id,
-              location: loc,
-              message: "Assistant message contains scripted turn-padding / coaching phrase: '" +
-              coached[ci] +
-              "'",
+              location: loc + ".content",
+              message: "Assistant message contains scripted turn-padding / coaching phrase",
             })
           }
         }
       }
 
-      // Scan turn content for PII / secret / path leaks (never echo raw sensitive values)
-      let turn_ips = find_ipv4_leaks(turn.content)
-      for pi = 0; pi < turn_ips.length(); pi = pi + 1 {
-        findings.push({
-          rule_id: "R06-PII-IP",
-          severity: P0Critical,
-          trajectory_id: traj.id,
-          location: loc,
-          message: "Potential unredacted IPv4 leak detected in message",
-        })
-      }
-      let turn_paths = find_local_path_leaks(turn.content)
-      for pi = 0; pi < turn_paths.length(); pi = pi + 1 {
-        findings.push({
-          rule_id: "R06-PII-PATH",
-          severity: P0Critical,
-          trajectory_id: traj.id,
-          location: loc,
-          message: "Local filesystem path leak detected in message",
-        })
-      }
-      let turn_secrets = find_secret_leaks(turn.content)
-      for pi = 0; pi < turn_secrets.length(); pi = pi + 1 {
-        findings.push({
-          rule_id: "R06-SECRET",
-          severity: P0Critical,
-          trajectory_id: traj.id,
-          location: loc,
-          message: "Potential API key / token leak detected in message",
-        })
-      }
-      let turn_emails = find_email_leaks(turn.content)
-      for pi = 0; pi < turn_emails.length(); pi = pi + 1 {
-        findings.push({
-          rule_id: "R06-PII-EMAIL",
-          severity: P0Critical,
-          trajectory_id: traj.id,
-          location: loc,
-          message: "Potential private email leak detected in message",
-        })
-      }
+      // Uniform 4-detector PII scan on turn.content
+      scan_field_pii(findings, traj.id, loc + ".content", turn.content)
 
       // R00: Tool calls require a preceding valid user timestamp anchor
       if turn.tool_calls.length() > 0 && last_user_ms is None {
@@ -176,7 +242,7 @@ pub fn audit_trajectories(
           rule_id: "R00-MISSING-USER-ANCHOR",
           severity: P0Critical,
           trajectory_id: traj.id,
-          location: loc,
+          location: loc + ".tool_calls",
           message: "Tool calls present without any preceding valid 'user' turn timestamp anchor",
         })
       }
@@ -186,21 +252,18 @@ pub fn audit_trajectories(
       for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
         let tc = turn.tool_calls[ci]
         total_calls = total_calls + 1
-        let cloc = loc + ".call[" + tc.call_id + "]"
+        // Never embed raw tc.call_id into location or message (prevents identifier echoing)
+        let cloc = loc + ".call[" + (ci + 1).to_string() + "]"
 
         // R02: Global unique call_id
         match global_call_ids.get(tc.call_id) {
-          Some(existing_traj) =>
+          Some(_) =>
             findings.push({
               rule_id: "R02-DUP-CALL-ID",
               severity: P0Critical,
               trajectory_id: traj.id,
-              location: cloc,
-              message: "Duplicate call_id '" +
-              tc.call_id +
-              "' already used in trajectory '" +
-              existing_traj +
-              "'",
+              location: cloc + ".call_id",
+              message: "Duplicate call_id detected across dataset",
             })
           None => global_call_ids.set(tc.call_id, traj.id)
         }
@@ -216,7 +279,7 @@ pub fn audit_trajectories(
                 rule_id: "R01-CALL-INVERTED",
                 severity: P0Critical,
                 trajectory_id: traj.id,
-                location: cloc,
+                location: cloc + ".finished_at",
                 message: "Tool finished_at is earlier than started_at",
               })
             }
@@ -227,7 +290,7 @@ pub fn audit_trajectories(
                     rule_id: "R01-BEFORE-USER",
                     severity: P0Critical,
                     trajectory_id: traj.id,
-                    location: cloc,
+                    location: cloc + ".started_at",
                     message: "Causal violation: tool started_at precedes user prompt timestamp",
                   })
                 }
@@ -240,7 +303,7 @@ pub fn audit_trajectories(
                     rule_id: "R01-AFTER-ASSISTANT",
                     severity: P0Critical,
                     trajectory_id: traj.id,
-                    location: cloc,
+                    location: cloc + ".finished_at",
                     message: "Causal violation: tool finished_at is later than assistant response timestamp",
                   })
                 }
@@ -253,7 +316,7 @@ pub fn audit_trajectories(
                     rule_id: "R01-CALL-OVERLAP",
                     severity: P1Warning,
                     trajectory_id: traj.id,
-                    location: cloc,
+                    location: cloc + ".started_at",
                     message: "Sequential tool calls overlap in timestamps within the same turn",
                   })
                 }
@@ -271,17 +334,39 @@ pub fn audit_trajectories(
             })
         }
 
-        // R04 & R05: Content quality, byte count, dedup, and failure evidence
+        // R05: HTTP status range & semantic conflict with CallStatus
+        if tc.http_status < 0 || tc.http_status > 599 {
+          findings.push({
+            rule_id: "R05-HTTP-STATUS-RANGE",
+            severity: P0Critical,
+            trajectory_id: traj.id,
+            location: cloc + ".http_status",
+            message: "http_status out of valid range (0 or 100..599)",
+          })
+        }
         match tc.status {
           Success => {
-            let actual_bytes = utf8_byte_len(tc.content)
             let mut is_valid_doc = true
+            if tc.http_status >= 400 ||
+              (tc.http_status > 0 && tc.http_status < 200) {
+              is_valid_doc = false
+              findings.push({
+                rule_id: "R05-HTTP-STATUS-CONFLICT",
+                severity: P0Critical,
+                trajectory_id: traj.id,
+                location: cloc + ".http_status",
+                message: "Tool call marked 'success' despite non-2xx/3xx HTTP status (" +
+                tc.http_status.to_string() +
+                ")",
+              })
+            }
+            let actual_bytes = utf8_byte_len(tc.content)
             if tc.reported_bytes != actual_bytes {
               findings.push({
                 rule_id: "R04-BYTE-MISMATCH",
                 severity: P1Warning,
                 trajectory_id: traj.id,
-                location: cloc,
+                location: cloc + ".reported_bytes",
                 message: "Reported bytes (" +
                 tc.reported_bytes.to_string() +
                 ") != actual UTF-8 bytes (" +
@@ -295,7 +380,7 @@ pub fn audit_trajectories(
                 rule_id: "R04-TINY-CONTENT",
                 severity: P1Warning,
                 trajectory_id: traj.id,
-                location: cloc,
+                location: cloc + ".content",
                 message: "Success call has suspiciously small body (" +
                 actual_bytes.to_string() +
                 " B); likely SPA shell or empty page",
@@ -307,7 +392,7 @@ pub fn audit_trajectories(
                 rule_id: "R04-TRUNCATED",
                 severity: P0Critical,
                 trajectory_id: traj.id,
-                location: cloc,
+                location: cloc + ".content",
                 message: "Extracted document contains hard truncation marker",
               })
             }
@@ -316,8 +401,8 @@ pub fn audit_trajectories(
                 rule_id: "R04-NAV-CHROME",
                 severity: P1Warning,
                 trajectory_id: traj.id,
-                location: cloc,
-                message: "Extracted body starts with navigation chrome (e.g. Skip to main content)",
+                location: cloc + ".content",
+                message: "Extracted body starts with navigation chrome",
               })
             }
             if is_spa_or_challenge_shell(tc.content) {
@@ -326,28 +411,25 @@ pub fn audit_trajectories(
                 rule_id: "R04-SPA-SHELL",
                 severity: P1Warning,
                 trajectory_id: traj.id,
-                location: cloc,
+                location: cloc + ".content",
                 message: "JS challenge or SPA shell mislabeled as 'success' instead of 'partial'",
               })
             }
-            // Only genuinely valid, non-truncated, non-SPA bodies count toward valid docs
             if is_valid_doc {
               let fp = content_fingerprint(tc.content)
               match seen_content_hashes.get(fp) {
-                Some(orig_id) =>
+                Some(_) =>
                   findings.push({
                     rule_id: "R04-DUP-CONTENT",
                     severity: P1Warning,
                     trajectory_id: traj.id,
-                    location: cloc,
-                    message: "Duplicate document body identical to earlier call '" +
-                    orig_id +
-                    "' (fingerprint " +
+                    location: cloc + ".content",
+                    message: "Duplicate document body identical to earlier call (fingerprint " +
                     fp +
                     ")",
                   })
                 None => {
-                  seen_content_hashes.set(fp, tc.call_id)
+                  seen_content_hashes.set(fp, ci + 1)
                   unique_valid_docs = unique_valid_docs + 1
                   valid_content_bytes = valid_content_bytes + actual_bytes
                   let host = extract_host(tc.url)
@@ -366,7 +448,7 @@ pub fn audit_trajectories(
                 rule_id: "R05-EMPTY-ERR-SNIPPET",
                 severity: P1Warning,
                 trajectory_id: traj.id,
-                location: cloc,
+                location: cloc + ".error_snippet",
                 message: "Failed call (HTTP " +
                 tc.http_status.to_string() +
                 ") has empty error_snippet; preserve sanitized error evidence",
@@ -375,72 +457,21 @@ pub fn audit_trajectories(
           }
         }
 
-        // R06: Comprehensive PII/secret scan across url, error_snippet, and content (never echo raw values)
-        let url_secrets = find_secret_leaks(tc.url)
-        for pi = 0; pi < url_secrets.length(); pi = pi + 1 {
-          findings.push({
-            rule_id: "R06-URL-SECRET",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: loc + ".call[" + (ci + 1).to_string() + "].url",
-            message: "Secret leaked in tool URL query/path",
-          })
-        }
-        let err_ips = find_ipv4_leaks(tc.error_snippet)
-        for pi = 0; pi < err_ips.length(); pi = pi + 1 {
-          findings.push({
-            rule_id: "R06-PII-ERR-IP",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: loc + ".call[" + (ci + 1).to_string() + "].error_snippet",
-            message: "Unredacted IPv4 leaked in error_snippet",
-          })
-        }
-        let err_paths = find_local_path_leaks(tc.error_snippet)
-        for pi = 0; pi < err_paths.length(); pi = pi + 1 {
-          findings.push({
-            rule_id: "R06-PII-ERR-PATH",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: loc + ".call[" + (ci + 1).to_string() + "].error_snippet",
-            message: "Local path leaked in error_snippet",
-          })
-        }
-        let err_secrets = find_secret_leaks(tc.error_snippet)
-        for pi = 0; pi < err_secrets.length(); pi = pi + 1 {
-          findings.push({
-            rule_id: "R06-ERR-SECRET",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: loc + ".call[" + (ci + 1).to_string() + "].error_snippet",
-            message: "Secret leaked in error_snippet",
-          })
-        }
-        let body_paths = find_local_path_leaks(tc.content)
-        for pi = 0; pi < body_paths.length(); pi = pi + 1 {
-          findings.push({
-            rule_id: "R06-PII-BODY-PATH",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: loc + ".call[" + (ci + 1).to_string() + "].content",
-            message: "Local path leaked in tool output",
-          })
-        }
-        let body_secrets = find_secret_leaks(tc.content)
-        for pi = 0; pi < body_secrets.length(); pi = pi + 1 {
-          findings.push({
-            rule_id: "R06-BODY-SECRET",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: loc + ".call[" + (ci + 1).to_string() + "].content",
-            message: "Secret token leaked in tool output",
-          })
-        }
+        // R06: Uniform 4-detector PII/secret scan across url, content, and error_snippet
+        scan_field_pii(findings, traj.id, cloc + ".url", tc.url)
+        scan_field_pii(findings, traj.id, cloc + ".content", tc.content)
+        scan_field_pii(
+          findings,
+          traj.id,
+          cloc + ".error_snippet",
+          tc.error_snippet,
+        )
       }
     }
 
-    // R00: Every trajectory must contain at least one substantive 'user' turn
-    if traj.turns.length() > 0 && valid_user_turns == 0 {
+    // R00: Non-OTLP trajectories must contain at least one substantive 'user' turn
+    let is_otlp_event_only = all_event_turns && !any_tool_calls
+    if traj.turns.length() > 0 && !is_otlp_event_only && valid_user_turns == 0 {
       findings.push({
         rule_id: "R00-NO-USER-TURN",
         severity: P0Critical,
@@ -450,7 +481,7 @@ pub fn audit_trajectories(
       })
     }
 
-    // R02: Check orphan provenance call_id references
+    // R02: Check orphan provenance call_id references (never echo raw reference ID)
     for ri = 0; ri < traj.referenced_call_ids.length(); ri = ri + 1 {
       let ref_id = traj.referenced_call_ids[ri]
       if !traj_call_ids.contains(ref_id) {
@@ -458,13 +489,13 @@ pub fn audit_trajectories(
           rule_id: "R02-ORPHAN-REF",
           severity: P0Critical,
           trajectory_id: traj.id,
-          location: "referenced_call_ids",
-          message: "Provenance references non-existent call_id '" + ref_id + "'",
+          location: "referenced_call_ids[" + (ri + 1).to_string() + "]",
+          message: "Provenance references non-existent call_id",
         })
       }
     }
 
-    // R03: Detect mechanical constant response intervals (synthetic script artifact)
+    // R03: Detect mechanical constant response intervals
     if config.check_mechanical_intervals && response_deltas.length() >= 3 {
       let first = response_deltas[0]
       let mut all_equal = true
@@ -502,7 +533,7 @@ pub fn audit_trajectories(
       })
     }
 
-    // R07: Minimum unique source domain diversity check (when configured > 0)
+    // R07: Minimum unique source domain diversity check
     if config.min_unique_domains > 0 &&
       traj_domains.length() < config.min_unique_domains {
       findings.push({
@@ -535,7 +566,6 @@ pub fn audit_trajectories(
     }
   }
 
-  // Score calculation: start at 100, -25 per P0, -7 per P1, -2 per P2, floor 0
   let mut p0 = 0
   let mut p1 = 0
   let mut p2 = 0

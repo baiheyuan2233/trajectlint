@@ -328,31 +328,37 @@ fn scan_full_path_end(
 fn find_local_path_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
   let n = chars.length()
   let hits : Array[(Int32, Int32, String)] = []
-  let prefixes : Array[Array[Char]] = [
-    "c:\\users\\".to_array(),
-    "d:\\users\\".to_array(),
-    "c:/users/".to_array(),
-    "d:/users/".to_array(),
+  let win_users_bs = ":\\users\\".to_array()
+  let win_users_fs = ":/users/".to_array()
+  let posix_prefixes : Array[Array[Char]] = [
     "/users/".to_array(),
     "/home/".to_array(),
   ]
   let mut i = 0
   while i < n {
     let mut matched_len = 0
-    for pi = 0; pi < prefixes.length(); pi = pi + 1 {
-      let p = prefixes[pi]
-      if p[0] == '/' &&
-        i > 0 &&
-        (
-          is_ascii_alnum(chars[i - 1]) ||
-          chars[i - 1] == '.' ||
-          chars[i - 1] == ':'
-        ) {
-        continue
-      }
-      if starts_with_ci_at(chars, i, p) {
-        matched_len = p.length()
-        break
+    if is_ascii_alpha(chars[i]) &&
+      (i == 0 || !is_ascii_alnum(chars[i - 1])) &&
+      (
+        starts_with_ci_at(chars, i + 1, win_users_bs) ||
+        starts_with_ci_at(chars, i + 1, win_users_fs)
+      ) {
+      matched_len = 9
+    } else {
+      for pi = 0; pi < posix_prefixes.length(); pi = pi + 1 {
+        let p = posix_prefixes[pi]
+        if i > 0 &&
+          (
+            is_ascii_alnum(chars[i - 1]) ||
+            chars[i - 1] == '.' ||
+            chars[i - 1] == ':'
+          ) {
+          continue
+        }
+        if starts_with_ci_at(chars, i, p) {
+          matched_len = p.length()
+          break
+        }
       }
     }
     if matched_len > 0 {
@@ -627,14 +633,14 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
         i = found_end
         continue
       } else {
-        // Partial PEM header without END still counts as a leak
+        // Truncated PEM private key without END marker: conservatively redact to end of text
         let mut q = i
         while q < n && chars[q] != '\n' {
           q = q + 1
         }
         if contains_ci(chars_slice(chars, i, q), "PRIVATE KEY-----") {
-          spans.push((i, q, "PEM_PRIVATE_KEY"))
-          i = q
+          spans.push((i, n, "PEM_PRIVATE_KEY_TRUNCATED"))
+          i = n
           continue
         }
       }
@@ -649,14 +655,19 @@ fn find_all_secret_spans(chars : Array[Char]) -> Array[(Int32, Int32, String)] {
     spans.push((s, e, "structured:" + k))
   }
 
-  // 3. Standalone "Bearer <token>" (outside already-captured spans)
-  let bearer_kw = "bearer ".to_array()
+  // 3. Standalone "Bearer <token>" (supports space or tab, outside already-captured spans)
+  let bearer_word = "bearer".to_array()
   i = 0
   while i < n {
     if (i == 0 || !is_ascii_alnum(chars[i - 1])) &&
-      starts_with_ci_at(chars, i, bearer_kw) {
-      let mut p = i + bearer_kw.length()
-      while p < n && chars[p] == ' ' {
+      starts_with_ci_at(chars, i, bearer_word) &&
+      i + bearer_word.length() < n &&
+      (
+        chars[i + bearer_word.length()] == ' ' ||
+        chars[i + bearer_word.length()] == '\t'
+      ) {
+      let mut p = i + bearer_word.length()
+      while p < n && (chars[p] == ' ' || chars[p] == '\t') {
         p = p + 1
       }
       let t_start = p

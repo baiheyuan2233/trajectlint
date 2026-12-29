@@ -48,14 +48,16 @@ node evaluate.mjs
 
 | Rule ID | Severity | What It Verifies |
 | :--- | :---: | :--- |
+| `R00-EMPTY-DATASET` / `R00-EMPTY-TURNS` / `R00-INVALID-ROLE` / `R00-NO-USER-TURN` / `R00-MISSING-USER-ANCHOR` / `R00-INVALID-OVERALL-STATUS` / `R00-INVALID-TURN-INDEX` | **P0** | Strict schema, canonical lowercase role (`user`/`assistant`/`system`/`tool`/`event`), user anchor, `overall_status`, and strictly increasing `turn_index` gates |
 | `R01-TS-FORMAT` / `R01-TURN-ORDER` / `R01-BEFORE-USER` / `R01-AFTER-ASSISTANT` | **P0** | Timestamp checks (UTC + offsets + leap years) and causal order `user <= started_at <= finished_at <= assistant` |
 | `R01-CALL-OVERLAP` | **P1** | Overlapping sequential tool call intervals within a turn |
 | `R02-DUP-CALL-ID` / `R02-ORPHAN-REF` | **P0** | Batch-wide uniqueness of `call_id` and provenance reference integrity |
 | `R03-MECHANICAL-INTERVAL` | **P1** | Zero-variance constant assistant response latency across ≥ 3 turns |
 | `R04-TRUNCATED` | **P0** | Hard content truncation markers (`[...truncated...]`) |
 | `R04-BYTE-MISMATCH` / `R04-TINY-CONTENT` / `R04-NAV-CHROME` / `R04-SPA-SHELL` / `R04-DUP-CONTENT` | **P1** | Exact UTF-8 byte verification, SPA/nav noise detection, and per-trajectory body equality |
+| `R05-HTTP-STATUS-RANGE` / `R05-HTTP-STATUS-CONFLICT` | **P0** | Rejects out-of-range HTTP status codes or `status: "success"` paired with 4xx/5xx HTTP status |
 | `R05-EMPTY-ERR-SNIPPET` / `R05-STATUS-CONFLICT` | **P1** | Non-empty sanitized failure snippets and task-level `overall_status` alignment |
-| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` | **P0** | Context-aware IPv4 & private email leak detection (preserves RFC sections, versions & allowlisted doc domains), local path, Bearer & PEM key detection |
+| `R06-PII-IP` / `R06-PII-EMAIL` / `R06-PII-PATH` / `R06-SECRET` | **P0** | Uniform 4-detector span-based scanner across `turn.content`, `url`, `content`, `error_snippet`, and `unresolved_items` (any Windows drive `[A-Za-z]:\Users\`, POSIX home paths, JSON/Header/Query/Bearer/PEM including truncated PEM, real IPv4, private emails) without echoing raw identifiers in reports |
 | `R06-COACHING` | **P1** | Scripted turn-padding / agent coaching phrase detection |
 | `R07-LOW-DIVERSITY` | **P1** | Configurable minimum unique source domain diversity check (`AuditConfig.min_unique_domains`) |
 
@@ -104,11 +106,13 @@ let safe = @trajectlint.redact_sensitive(raw_log)
 - `timestamp.mbt` — Pure MoonBit RFC 3339 / ISO-8601 timestamp parser with proleptic Gregorian calendar math
 - `scanner.mbt` — Context-aware IPv4/path/secret scanner, smart redactor, UTF-8 byte counter, FNV-1a 64-bit fingerprint, and noise detectors
 - `parser.mbt` — JSON & multi-line JSONL trajectory parser
-- `auditor.mbt` — Rule engine (`R01`–`R07`), rule suppression (`ignored_rules`), 0–100 scoring, and `GO / HOLD` gating
+- `auditor.mbt` — Rule engine (`R00`–`R07`), rule suppression (`ignored_rules`), 0–100 scoring, and `GO / HOLD` gating
 - `stats.mbt` — Dataset telemetry & latency aggregator (`DatasetStats`, `compute_stats`)
-- `reporter.mbt` — Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
+- `reporter.mbt` — Non-echoing Markdown & RFC 8259 JSON audit report renderers (`render_markdown`, `render_json`)
 - `cmd/main/main.mbt` — Executable 4-scenario verification demo
-- `trajectlint_test.mbt` — Original multi-target unit & integration test suite (`wasm-gc` + `js`)
+- `trajectlint_test.mbt` & `privacy_test.mbt` — 41-case multi-target unit, regression, and privacy-invariant test suite (`wasm-gc` + `js`)
+- `cmd/bridge/bridge.mbt` & `cli.mjs` / `cli.test.mjs` — JS bridge and Node.js CLI with 5 end-to-end integration tests
+- `evaluate.mjs` — Development (17 pos / 17 neg) and holdout (16 pos / 16 neg) redaction benchmark script
 
 ## License
 
