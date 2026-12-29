@@ -134,12 +134,26 @@ pub(all) struct MoonTraceBatchReport {
 ///|
 pub(all) struct PairedAuditReport {
   verdict : String // "GO" | "HOLD"
+  source_structure_verdict : String // "GO" | "HOLD"
+  source_privacy_verdict : String // "GO" | "HOLD"
+  pairing_verdict : String // "GO" | "HOLD"
+  content_verified : Bool
   verified_citations : Int32
   failed_citations : Int32
   unverifiable_citations : Int32
   total_citations : Int32
   bound_trace_idx : Int32
   findings : Array[MoonTraceFinding]
+}
+
+///|
+priv struct SpanBindingRecord {
+  expected_tool_name : String?
+  expected_end_time_ms : Int64?
+  delivered_at_ms : Int64?
+  allow_empty_output : Bool
+  expected_output_fingerprint : String?
+  invalid : Bool
 }
 
 ///|
@@ -1508,10 +1522,20 @@ pub fn audit_moon_trace_jsonl(
 /// Requires BOTH the real Moon Trace JSONL and an explicit sidecar JSON:
 /// `{ "trace_id": "...", "turns": [{ "turn_index": 2, "role": "assistant", "timestamp": "...", "citations": [{ "claim_id": "...", "span_ids": ["span_2"], "role": "supporting" }] }], "span_bindings": [{ "span_id": "span_2", "expected_tool_name": "tool.fetch", "expected_end_time_ms": 123, "delivered_at": "..." }] }`
 /// Never fabricates facts and never resolves a same-named `span_id` from a different trace.
+/// Strictly audits source Trace structure first, validates every turn/citation/span_id/binding,
+/// rejects duplicate bindings order-independently, never masks pre-finish delivery with max(),
+/// guarantees `verified + failed + unverifiable == total`, and refuses GO when verified == 0.
 pub fn audit_moon_trace_with_sidecar(
   trace_jsonl : String,
   sidecar_json : String,
 ) -> Result[PairedAuditReport, String] {
+  let src_audit = match audit_moon_trace_jsonl(trace_jsonl) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let src_struct_v = src_audit.structure_verdict
+  let src_priv_v = src_audit.privacy_verdict
+
   let lines = trace_jsonl.split("\n").collect()
   let traces : Array[MoonTraceRecord] = []
   let trace_counts : Map[String, Int32] = Map([])
@@ -1535,14 +1559,32 @@ pub fn audit_moon_trace_with_sidecar(
     _ => return Err("sidecar must be a JSON object")
   }
   let want_trace_id = match sc_obj.get("trace_id") {
-    Some(String(s)) => s
+    Some(String(s)) =>
+      if s.trim().to_owned() == "" {
+        return Err("sidecar trace_id must be non-blank")
+      } else {
+        s
+      }
     _ => return Err("sidecar missing string trace_id")
   }
+
   let findings : Array[MoonTraceFinding] = []
   let mut verified = 0
   let mut failed = 0
   let mut unverifiable = 0
   let mut total = 0
+  let mut content_verified_all = true
+  let mut saw_content_fp = false
+
+  if src_struct_v != "GO" {
+    findings.push({
+      rule_id: "PAIRED-SOURCE-TRACE-INVALID",
+      severity: "P0",
+      trace_idx: 0,
+      location: "trace",
+      message: "Source Moon Trace failed structural validation; pairing cannot grant GO",
+    })
+  }
 
   let match_count = match trace_counts.get(want_trace_id) {
     Some(c) => c
@@ -1558,6 +1600,10 @@ pub fn audit_moon_trace_with_sidecar(
     })
     return Ok({
       verdict: "HOLD",
+      source_structure_verdict: src_struct_v,
+      source_privacy_verdict: src_priv_v,
+      pairing_verdict: "HOLD",
+      content_verified: false,
       verified_citations: 0,
       failed_citations: 0,
       unverifiable_citations: 0,
@@ -1576,6 +1622,10 @@ pub fn audit_moon_trace_with_sidecar(
     })
     return Ok({
       verdict: "HOLD",
+      source_structure_verdict: src_struct_v,
+      source_privacy_verdict: src_priv_v,
+      pairing_verdict: "HOLD",
+      content_verified: false,
       verified_citations: 0,
       failed_citations: 0,
       unverifiable_citations: 0,
@@ -1615,74 +1665,239 @@ pub fn audit_moon_trace_with_sidecar(
     })
   }
 
-  // Optional explicit span_bindings: tool name, expected_end_time_ms, delivered_at
-  let bind_tool : Map[String, String] = Map([])
-  let bind_end_ms : Map[String, Int64] = Map([])
-  let bind_deliv_ms : Map[String, Int64] = Map([])
+  // Strict, order-independent indexing of span_bindings
+  let bindings : Map[String, SpanBindingRecord] = Map([])
+  let dup_binding_ids : Map[String, Bool] = Map([])
   match sc_obj.get("span_bindings") {
+    None | Some(Null) => ()
     Some(Array(arr)) =>
       for bi = 0; bi < arr.length(); bi = bi + 1 {
-        match arr[bi] {
-          Object(bo) => {
-            let sid = match bo.get("span_id") {
-              Some(String(s)) => s
-              _ => ""
-            }
-            if sid == "" {
-              continue
-            }
-            match bo.get("expected_tool_name") {
-              Some(String(tn)) => bind_tool.set(sid, tn)
-              _ => ()
-            }
-            let (exp_end, _) = parse_ms_field(bo, "expected_end_time_ms")
-            match exp_end {
-              Some(v) => bind_end_ms.set(sid, v)
-              None => ()
-            }
-            match bo.get("delivered_at") {
-              Some(String(ds)) =>
-                match @tl.parse_iso8601_ms(ds) {
-                  Ok(ms) => bind_deliv_ms.set(sid, ms)
-                  Err(_) =>
-                    findings.push({
-                      rule_id: "PAIRED-INVALID-DELIVERY",
-                      severity: "P0",
-                      trace_idx: bound.trace_idx,
-                      location: "span_bindings[" +
-                      (bi + 1).to_string() +
-                      "].delivered_at",
-                      message: "Invalid delivered_at timestamp in sidecar span binding",
-                    })
-                }
-              _ => ()
-            }
+        let bloc = "span_bindings[" + (bi + 1).to_string() + "]"
+        let bo = match arr[bi] {
+          Object(m) => m
+          _ => {
+            findings.push({
+              rule_id: "PAIRED-INVALID-BINDING",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: bloc,
+              message: "span_bindings entry must be a JSON object",
+            })
+            continue
           }
-          _ => ()
+        }
+        let sid = match bo.get("span_id") {
+          Some(String(s)) => s.trim().to_owned()
+          _ => ""
+        }
+        if sid == "" {
+          findings.push({
+            rule_id: "PAIRED-INVALID-BINDING",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: bloc + ".span_id",
+            message: "span_bindings entry missing non-blank string span_id",
+          })
+          continue
+        }
+        if !span_by_id.contains(sid) {
+          findings.push({
+            rule_id: "PAIRED-ORPHAN-BINDING",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: bloc + ".span_id",
+            message: "span_bindings references a span_id that does not exist in bound trace",
+          })
+        }
+        let mut entry_invalid = false
+        let expected_tool_name : String? = match bo.get("expected_tool_name") {
+          None | Some(Null) => None
+          Some(String(tn)) =>
+            if tn.trim().to_owned() == "" {
+              entry_invalid = true
+              findings.push({
+                rule_id: "PAIRED-INVALID-BINDING",
+                severity: "P0",
+                trace_idx: bound.trace_idx,
+                location: bloc + ".expected_tool_name",
+                message: "expected_tool_name must be a non-blank string",
+              })
+              None
+            } else {
+              Some(tn)
+            }
+          Some(_) => {
+            entry_invalid = true
+            findings.push({
+              rule_id: "PAIRED-INVALID-BINDING",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: bloc + ".expected_tool_name",
+              message: "expected_tool_name must be a string",
+            })
+            None
+          }
+        }
+        let (expected_end_time_ms, exp_end_bad) = parse_ms_field(
+          bo, "expected_end_time_ms",
+        )
+        if exp_end_bad {
+          entry_invalid = true
+          findings.push({
+            rule_id: "PAIRED-INVALID-EXPECTED-END",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: bloc + ".expected_end_time_ms",
+            message: "Invalid expected_end_time_ms in sidecar span binding",
+          })
+        }
+        let delivered_at_ms : Int64? = match bo.get("delivered_at") {
+          None | Some(Null) => None
+          Some(String(ds)) =>
+            match @tl.parse_iso8601_ms(ds) {
+              Ok(ms) => Some(ms)
+              Err(_) => {
+                entry_invalid = true
+                findings.push({
+                  rule_id: "PAIRED-INVALID-DELIVERY",
+                  severity: "P0",
+                  trace_idx: bound.trace_idx,
+                  location: bloc + ".delivered_at",
+                  message: "Invalid RFC 3339 delivered_at timestamp in sidecar span binding",
+                })
+                None
+              }
+            }
+          Some(_) => {
+            entry_invalid = true
+            findings.push({
+              rule_id: "PAIRED-INVALID-DELIVERY",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: bloc + ".delivered_at",
+              message: "delivered_at must be an RFC 3339 string, not a number or object",
+            })
+            None
+          }
+        }
+        let allow_empty_output = match bo.get("allow_empty_output") {
+          None | Some(Null) => false
+          Some(True) => true
+          Some(False) => false
+          Some(_) => {
+            entry_invalid = true
+            findings.push({
+              rule_id: "PAIRED-INVALID-BINDING",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: bloc + ".allow_empty_output",
+              message: "allow_empty_output must be a boolean",
+            })
+            false
+          }
+        }
+        let expected_output_fingerprint : String? = match
+          bo.get("expected_output_fingerprint") {
+          None | Some(Null) => None
+          Some(String(fp)) =>
+            if fp.trim().to_owned() == "" {
+              entry_invalid = true
+              None
+            } else {
+              Some(fp)
+            }
+          Some(_) => {
+            entry_invalid = true
+            findings.push({
+              rule_id: "PAIRED-INVALID-BINDING",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: bloc + ".expected_output_fingerprint",
+              message: "expected_output_fingerprint must be a string",
+            })
+            None
+          }
+        }
+        if bindings.contains(sid) {
+          dup_binding_ids.set(sid, true)
+          findings.push({
+            rule_id: "PAIRED-DUP-SPAN-BINDING",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: bloc + ".span_id",
+            message: "Duplicate span_bindings entry for same span_id (order-independent rejection)",
+          })
+        } else {
+          bindings.set(sid, {
+            expected_tool_name,
+            expected_end_time_ms,
+            delivered_at_ms,
+            allow_empty_output,
+            expected_output_fingerprint,
+            invalid: entry_invalid,
+          })
         }
       }
-    _ => ()
+    Some(_) =>
+      findings.push({
+        rule_id: "PAIRED-INVALID-BINDING",
+        severity: "P0",
+        trace_idx: bound.trace_idx,
+        location: "span_bindings",
+        message: "span_bindings must be an array",
+      })
   }
 
   let turns = match sc_obj.get("turns") {
     Some(Array(arr)) => arr
     _ => return Err("sidecar missing turns array")
   }
+  if turns.length() == 0 {
+    findings.push({
+      rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+      severity: "P0",
+      trace_idx: bound.trace_idx,
+      location: "turns",
+      message: "Sidecar turns array is empty",
+    })
+  }
   let mut assistant_turns = 0
   for ti = 0; ti < turns.length(); ti = ti + 1 {
+    let tloc = "turn[" + (ti + 1).to_string() + "]"
     let to = match turns[ti] {
       Object(m) => m
-      _ => continue
+      _ => {
+        findings.push({
+          rule_id: "PAIRED-INVALID-TURN",
+          severity: "P0",
+          trace_idx: bound.trace_idx,
+          location: tloc,
+          message: "Turn entry must be a JSON object",
+        })
+        continue
+      }
     }
     let role = match to.get("role") {
       Some(String(s)) => s
       _ => ""
     }
+    if role != "user" &&
+      role != "assistant" &&
+      role != "system" &&
+      role != "tool" {
+      findings.push({
+        rule_id: "PAIRED-INVALID-TURN-ROLE",
+        severity: "P0",
+        trace_idx: bound.trace_idx,
+        location: tloc + ".role",
+        message: "Invalid or non-canonical turn role (expected lowercase user, assistant, system, or tool)",
+      })
+      continue
+    }
     if role != "assistant" {
       continue
     }
     assistant_turns = assistant_turns + 1
-    let tloc = "turn[" + (ti + 1).to_string() + "]"
     let ans_ms : Int64? = match to.get("timestamp") {
       Some(String(ts)) =>
         match @tl.parse_iso8601_ms(ts) {
@@ -1693,41 +1908,101 @@ pub fn audit_moon_trace_with_sidecar(
     }
     let cits = match to.get("citations") {
       Some(Array(ca)) => ca
-      _ => []
+      _ => {
+        findings.push({
+          rule_id: "PAIRED-EMPTY-CITATION-SPANS",
+          severity: "P0",
+          trace_idx: bound.trace_idx,
+          location: tloc + ".citations",
+          message: "Assistant turn is missing citations array",
+        })
+        continue
+      }
     }
     if cits.length() == 0 {
       findings.push({
         rule_id: "R08-UNVERIFIABLE-EVIDENCE",
         severity: "P0",
         trace_idx: bound.trace_idx,
-        location: tloc,
-        message: "Assistant turn is missing explicit sidecar citations",
+        location: tloc + ".citations",
+        message: "Assistant turn has zero explicit sidecar citations",
       })
       continue
     }
     for ci = 0; ci < cits.length(); ci = ci + 1 {
+      let cit_loc = tloc + ".citations[" + (ci + 1).to_string() + "]"
       let co = match cits[ci] {
         Object(m) => m
-        _ => continue
+        _ => {
+          total = total + 1
+          failed = failed + 1
+          findings.push({
+            rule_id: "PAIRED-MALFORMED-CITATION",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: cit_loc,
+            message: "Citation entry must be a non-null JSON object",
+          })
+          continue
+        }
       }
-      let cit_role = match co.get("role") {
-        Some(String(r)) => r
-        _ => "supporting"
+      let mut cit_role_norm = "supporting"
+      let mut cit_role_invalid = false
+      match co.get("role") {
+        None => ()
+        Some(String(r)) => {
+          let lower = to_ascii_lower_local(r)
+          if lower == "supporting" || lower == "negative_evidence" {
+            cit_role_norm = lower
+          } else {
+            cit_role_invalid = true
+          }
+        }
+        Some(_) => cit_role_invalid = true
       }
       let span_ids = match co.get("span_ids") {
         Some(Array(sa)) => sa
-        _ => []
+        _ => {
+          total = total + 1
+          failed = failed + 1
+          findings.push({
+            rule_id: "PAIRED-EMPTY-CITATION-SPANS",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: cit_loc + ".span_ids",
+            message: "Citation is missing required span_ids array",
+          })
+          continue
+        }
+      }
+      if span_ids.length() == 0 {
+        total = total + 1
+        failed = failed + 1
+        findings.push({
+          rule_id: "PAIRED-EMPTY-CITATION-SPANS",
+          severity: "P0",
+          trace_idx: bound.trace_idx,
+          location: cit_loc + ".span_ids",
+          message: "Citation span_ids array must not be empty",
+        })
+        continue
       }
       for si = 0; si < span_ids.length(); si = si + 1 {
         total = total + 1
-        let cloc = tloc +
-          ".citations[" +
-          (ci + 1).to_string() +
-          "].span[" +
-          (si + 1).to_string() +
-          "]"
+        let cloc = cit_loc + ".span[" + (si + 1).to_string() + "]"
+        if cit_role_invalid {
+          failed = failed + 1
+          findings.push({
+            rule_id: "PAIRED-INVALID-ROLE",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: cloc,
+            message: "Unknown or invalid citation role (expected supporting or negative_evidence)",
+          })
+          continue
+        }
         let target_sid = match span_ids[si] {
-          String(s) => s
+          String(s) => s.trim().to_owned()
           _ => ""
         }
         if target_sid == "" || !span_by_id.contains(target_sid) {
@@ -1737,7 +2012,7 @@ pub fn audit_moon_trace_with_sidecar(
             severity: "P0",
             trace_idx: bound.trace_idx,
             location: cloc,
-            message: "Cited span_id does not exist inside bound trace (never falls back to other traces)",
+            message: "Cited span_id is blank or does not exist inside bound trace (never falls back to other traces)",
           })
           continue
         }
@@ -1752,70 +2027,161 @@ pub fn audit_moon_trace_with_sidecar(
           })
           continue
         }
-        let sp = match span_by_id.get(target_sid) {
-          Some(v) => v
-          None => continue
-        }
-        let mut ok = true
-        match bind_tool.get(target_sid) {
-          Some(expected_tool) =>
-            if sp.name != expected_tool {
-              ok = false
-              findings.push({
-                rule_id: "PAIRED-TOOL-MISMATCH",
-                severity: "P0",
-                trace_idx: bound.trace_idx,
-                location: cloc,
-                message: "Bound span name does not match expected tool name in sidecar",
-              })
-            }
-          None => ()
-        }
-        match bind_end_ms.get(target_sid) {
-          Some(exp_end) =>
-            match sp.end_time_ms {
-              Some(actual_end) =>
-                if actual_end != exp_end {
-                  ok = false
-                  findings.push({
-                    rule_id: "PAIRED-TIME-MISMATCH",
-                    severity: "P0",
-                    trace_idx: bound.trace_idx,
-                    location: cloc,
-                    message: "Bound span end_time_ms differs from sidecar expected_end_time_ms",
-                  })
-                }
-              None => {
-                ok = false
-                findings.push({
-                  rule_id: "PAIRED-INCOMPLETE-OR-FAILED-SPAN",
-                  severity: "P0",
-                  trace_idx: bound.trace_idx,
-                  location: cloc,
-                  message: "Bound span is missing end_time_ms",
-                })
-              }
-            }
-          None => ()
-        }
-        if cit_role == "supporting" && sp.status != "Ok" {
-          ok = false
+        if dup_binding_ids.contains(target_sid) {
+          failed = failed + 1
           findings.push({
-            rule_id: "PAIRED-INCOMPLETE-OR-FAILED-SPAN",
+            rule_id: "PAIRED-DUP-SPAN-BINDING",
             severity: "P0",
             trace_idx: bound.trace_idx,
             location: cloc,
-            message: "Supporting citation points to non-Ok Moon Trace span",
+            message: "Cited span_id has duplicate span_bindings entries (ambiguous binding)",
           })
+          continue
         }
+        if src_struct_v != "GO" {
+          failed = failed + 1
+          continue
+        }
+        let sp = match span_by_id.get(target_sid) {
+          Some(v) => v
+          None => {
+            failed = failed + 1
+            continue
+          }
+        }
+        let mut is_failed = false
+        let mut is_unverifiable = false
+
+        let binding_opt = bindings.get(target_sid)
+        match binding_opt {
+          Some(b) => {
+            if b.invalid {
+              is_failed = true
+            }
+            match b.expected_tool_name {
+              Some(expected_tool) =>
+                if sp.name != expected_tool {
+                  is_failed = true
+                  findings.push({
+                    rule_id: "PAIRED-TOOL-MISMATCH",
+                    severity: "P0",
+                    trace_idx: bound.trace_idx,
+                    location: cloc,
+                    message: "Bound span name does not match expected tool name in sidecar",
+                  })
+                }
+              None => ()
+            }
+            match b.expected_end_time_ms {
+              Some(exp_end) =>
+                match sp.end_time_ms {
+                  Some(actual_end) =>
+                    if actual_end != exp_end {
+                      is_failed = true
+                      findings.push({
+                        rule_id: "PAIRED-TIME-MISMATCH",
+                        severity: "P0",
+                        trace_idx: bound.trace_idx,
+                        location: cloc,
+                        message: "Bound span end_time_ms differs from sidecar expected_end_time_ms",
+                      })
+                    }
+                  None => {
+                    is_failed = true
+                    findings.push({
+                      rule_id: "PAIRED-INCOMPLETE-OR-FAILED-SPAN",
+                      severity: "P0",
+                      trace_idx: bound.trace_idx,
+                      location: cloc,
+                      message: "Bound span is missing end_time_ms",
+                    })
+                  }
+                }
+              None => ()
+            }
+            match b.expected_output_fingerprint {
+              Some(exp_fp) => {
+                saw_content_fp = true
+                let out_str = match sp.output_json {
+                  Some(String(s)) => s
+                  _ => ""
+                }
+                if @tl.content_fingerprint(out_str) != exp_fp {
+                  is_failed = true
+                  content_verified_all = false
+                  findings.push({
+                    rule_id: "PAIRED-CONTENT-MISMATCH",
+                    severity: "P0",
+                    trace_idx: bound.trace_idx,
+                    location: cloc,
+                    message: "Bound span output fingerprint differs from sidecar declaration",
+                  })
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
+
+        if cit_role_norm == "supporting" {
+          if sp.status != "Ok" {
+            is_failed = true
+            findings.push({
+              rule_id: "PAIRED-INCOMPLETE-OR-FAILED-SPAN",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: cloc,
+              message: "Supporting citation points to non-Ok Moon Trace span",
+            })
+          }
+          let allow_empty = match binding_opt {
+            Some(b) => b.allow_empty_output
+            None => false
+          }
+          let output_nonempty = match sp.output_json {
+            Some(String(s)) => s.trim().to_owned() != ""
+            Some(Null) | None => false
+            Some(_) => true
+          }
+          if !output_nonempty && !allow_empty {
+            is_failed = true
+            findings.push({
+              rule_id: "PAIRED-EMPTY-OUTPUT",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: cloc,
+              message: "Supporting citation span has empty output without allow_empty_output=true",
+            })
+          }
+        }
+
         match (ans_ms, sp.end_time_ms) {
           (Some(a_ms), Some(e_ms)) => {
-            let avail_ms = match bind_deliv_ms.get(target_sid) {
-              Some(d_ms) => if d_ms > e_ms { d_ms } else { e_ms }
-              None => e_ms
+            let mut avail_ms = e_ms
+            match binding_opt {
+              Some(b) =>
+                match b.delivered_at_ms {
+                  Some(d_ms) =>
+                    if d_ms < e_ms {
+                      // NEVER mask pre-finish delivery with max(d_ms, e_ms)!
+                      is_failed = true
+                      findings.push({
+                        rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
+                        severity: "P0",
+                        trace_idx: bound.trace_idx,
+                        location: cloc,
+                        message: "Sidecar delivered_at precedes bound span end_time_ms",
+                      })
+                    } else {
+                      avail_ms = d_ms
+                    }
+                  None => ()
+                }
+              None => ()
             }
             if avail_ms > a_ms {
-              ok = false
+              is_failed = true
               let delta = avail_ms - a_ms
               findings.push({
                 rule_id: "R08-FUTURE-EVIDENCE",
@@ -1829,8 +2195,7 @@ pub fn audit_moon_trace_with_sidecar(
             }
           }
           _ => {
-            ok = false
-            unverifiable = unverifiable + 1
+            is_unverifiable = true
             findings.push({
               rule_id: "R08-UNVERIFIABLE-EVIDENCE",
               severity: "P0",
@@ -1840,11 +2205,13 @@ pub fn audit_moon_trace_with_sidecar(
             })
           }
         }
-        if ok {
-          verified = verified + 1
-          // Avoid double-counting unverifiable if already added above
-        } else if ans_ms is Some(_) && sp.end_time_ms is Some(_) {
+
+        if is_failed {
           failed = failed + 1
+        } else if is_unverifiable {
+          unverifiable = unverifiable + 1
+        } else {
+          verified = verified + 1
         }
       }
     }
@@ -1858,19 +2225,36 @@ pub fn audit_moon_trace_with_sidecar(
       message: "Sidecar contains zero assistant turns",
     })
   }
-  let mut has_p0 = false
+  if verified == 0 {
+    findings.push({
+      rule_id: "PAIRED-NO-VERIFIED-EVIDENCE",
+      severity: "P0",
+      trace_idx: bound.trace_idx,
+      location: "citations",
+      message: "Pairing verified zero citations; GO is forbidden without verified evidence",
+    })
+  }
+
+  let mut has_pairing_p0 = false
   for i = 0; i < findings.length(); i = i + 1 {
-    if findings[i].severity == "P0" {
-      has_p0 = true
+    if findings[i].severity == "P0" &&
+      findings[i].rule_id != "PAIRED-SOURCE-TRACE-INVALID" {
+      has_pairing_p0 = true
       break
     }
   }
+  let pairing_v = if has_pairing_p0 || verified == 0 { "HOLD" } else { "GO" }
+  let overall_v = if src_struct_v == "GO" && pairing_v == "GO" {
+    "GO"
+  } else {
+    "HOLD"
+  }
   Ok({
-    verdict: if has_p0 {
-      "HOLD"
-    } else {
-      "GO"
-    },
+    verdict: overall_v,
+    source_structure_verdict: src_struct_v,
+    source_privacy_verdict: src_priv_v,
+    pairing_verdict: pairing_v,
+    content_verified: saw_content_fp && content_verified_all,
     verified_citations: verified,
     failed_citations: failed,
     unverifiable_citations: unverifiable,
@@ -1878,6 +2262,21 @@ pub fn audit_moon_trace_with_sidecar(
     bound_trace_idx: bound.trace_idx,
     findings,
   })
+}
+
+///|
+fn to_ascii_lower_local(s : String) -> String {
+  let b = StringBuilder()
+  let chars = s.to_array()
+  for i = 0; i < chars.length(); i = i + 1 {
+    let c = chars[i]
+    if c >= 'A' && c <= 'Z' {
+      b.write_char(Int32::unsafe_to_char(c.to_int() + 32))
+    } else {
+      b.write_char(c)
+    }
+  }
+  b.to_string()
 }
 
 ///|
@@ -1940,7 +2339,15 @@ fn render_findings_json(findings : Array[MoonTraceFinding]) -> String {
 pub fn render_paired_report_json(rep : PairedAuditReport) -> String {
   "{\"verdict\":\"" +
   rep.verdict +
-  "\",\"bound_trace_idx\":" +
+  "\",\"source_structure_verdict\":\"" +
+  rep.source_structure_verdict +
+  "\",\"source_privacy_verdict\":\"" +
+  rep.source_privacy_verdict +
+  "\",\"pairing_verdict\":\"" +
+  rep.pairing_verdict +
+  "\",\"content_verified\":" +
+  (if rep.content_verified { "true" } else { "false" }) +
+  ",\"bound_trace_idx\":" +
   rep.bound_trace_idx.to_string() +
   ",\"total_citations\":" +
   rep.total_citations.to_string() +
