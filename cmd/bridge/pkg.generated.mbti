@@ -12,6 +12,8 @@ pub fn stream_abort(Int32) -> Unit
 
 pub fn stream_begin(Bool) -> Int32
 
+pub fn stream_begin_base() -> Int32
+
 pub fn stream_feed(Int32, String) -> String
 
 pub fn stream_finish(Int32) -> String

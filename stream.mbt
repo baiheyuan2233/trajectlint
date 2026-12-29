@@ -1,20 +1,29 @@
 ///|
-/// Pure MoonBit incremental / streaming session for Answer-level Evidence Provenance auditing.
-/// Processes one JSONL trajectory at a time, immediately dropping its parsed AST and body strings
-/// while maintaining exact cross-trajectory invariants:
-/// - Global unique `call_id` detection (`R02-DUP-CALL-ID`)
-/// - Retroactive revocation of earlier `Verified` citations when a later trajectory reuses a `call_id`
-/// - Exact P0/P1/P2 counts, score, verdict, and `AnswerProvenanceSummary`
-/// - Exact 1-based global line numbers on parse errors
-/// - Bounded `findings` buffer (never silently drops P0/P1/P2 counts or verdict!)
+/// Pure MoonBit incremental / streaming session for Answer-level Evidence Provenance
+/// and base (R00-R07) auditing.
+///
+/// Design (B1 compact integer index):
+/// - Maintains a SINGLE `Map[String, Int32]` from full exact `call_id` to compact index `0..C-1`.
+/// - Stores each trajectory `id` once in `traj_ids`; citation edges live in flat `Int32` parallel arrays
+///   with lazy `location` string construction only upon retroactive duplicate revocation.
+/// - Reuses shared `audit_single_trajectory_base` and `audit_single_trajectory_provenance`
+///   so streaming semantics match full-batch identically across all rules, severities, and priorities.
+/// - Enforces strict state machine invariants:
+///   - Poisoned error state is irrecoverable (subsequent `feed_jsonl` / `finish` fail and never return GO).
+///   - `finish` is single-shot; `abort` is idempotent and releases all indexes eagerly.
+///   - Empty leading chunks do not consume BOM detection.
+///   - Long lines split across chunks accumulate in `pending_parts` without O(N^2) prefix copying.
 
 ///|
 pub struct ProvenanceStreamSession {
   config : ProvenanceConfig
+  base_only : Bool
   max_findings : Int32
   mut line_no : Int32
-  mut pending_line : String
+  pending_parts : Array[String]
   mut bom_stripped : Bool
+  mut failed_err : String?
+  mut finished : Bool
   mut total_trajectories : Int32
   mut total_calls : Int32
   mut unique_valid_docs : Int32
@@ -31,10 +40,22 @@ pub struct ProvenanceStreamSession {
   mut failed_citations : Int32
   mut clock_skew_tolerated_count : Int32
   mut truncated_findings : Int32
-  global_call_ids : Map[String, String]
-  dup_call_ids : Map[String, Bool]
-  first_verified_primary : Map[String, (String, String)]
-  first_verified_extra : Map[String, Array[(String, String)]]
+  // Single compact integer index (B1)
+  call_id_to_idx : Map[String, Int32]
+  traj_ids : Array[String]
+  call_owner_traj : Array[Int32]
+  call_flags : Array[Int32]
+  call_edge_head : Array[Int32]
+  // Flat parallel edge arrays (zero String allocation on clean citations)
+  edge_next : Array[Int32]
+  edge_turn_pos : Array[Int32]
+  edge_cit_pos : Array[Int32]
+  edge_call_pos : Array[Int32]
+  edge_kind : Array[Int32]
+  edge_fidx : Array[Int32]
+  // Sparse maps (empty on typical clean inputs)
+  edge_skew_fidx : Map[Int32, Int32]
+  findings_removed : Map[Int32, Bool]
   findings : Array[Finding]
 }
 
@@ -45,10 +66,13 @@ pub fn ProvenanceStreamSession::new(
 ) -> ProvenanceStreamSession {
   {
     config,
+    base_only: false,
     max_findings,
     line_no: 0,
-    pending_line: "",
+    pending_parts: [],
     bom_stripped: false,
+    failed_err: None,
+    finished: false,
     total_trajectories: 0,
     total_calls: 0,
     unique_valid_docs: 0,
@@ -65,11 +89,35 @@ pub fn ProvenanceStreamSession::new(
     failed_citations: 0,
     clock_skew_tolerated_count: 0,
     truncated_findings: 0,
-    global_call_ids: Map([]),
-    dup_call_ids: Map([]),
-    first_verified_primary: Map([]),
-    first_verified_extra: Map([]),
+    call_id_to_idx: Map([]),
+    traj_ids: [],
+    call_owner_traj: [],
+    call_flags: [],
+    call_edge_head: [],
+    edge_next: [],
+    edge_turn_pos: [],
+    edge_cit_pos: [],
+    edge_call_pos: [],
+    edge_kind: [],
+    edge_fidx: [],
+    edge_skew_fidx: Map([]),
+    findings_removed: Map([]),
     findings: [],
+  }
+}
+
+///|
+/// Create a streaming session for base (R00-R07) audit mode matching `audit_jsonl`.
+pub fn ProvenanceStreamSession::new_base(
+  config~ : AuditConfig = AuditConfig::default(),
+  max_findings~ : Int32 = 2000,
+) -> ProvenanceStreamSession {
+  {
+    ..ProvenanceStreamSession::new(
+      config={ ..ProvenanceConfig::default(), base: config, },
+      max_findings~,
+    ),
+    base_only: true,
   }
 }
 
@@ -81,12 +129,54 @@ pub fn ProvenanceStreamSession::truncated_findings_count(
 }
 
 ///|
+/// Eagerly release all indexes and pending buffers (idempotent).
+pub fn ProvenanceStreamSession::abort(self : ProvenanceStreamSession) -> Unit {
+  if !self.finished && self.failed_err is None {
+    self.failed_err = Some("stream session aborted")
+  }
+  self.release_indexes()
+}
+
+///|
+fn ProvenanceStreamSession::release_indexes(
+  self : ProvenanceStreamSession,
+) -> Unit {
+  self.pending_parts.clear()
+  self.call_id_to_idx.clear()
+  self.traj_ids.clear()
+  self.call_owner_traj.clear()
+  self.call_flags.clear()
+  self.call_edge_head.clear()
+  self.edge_next.clear()
+  self.edge_turn_pos.clear()
+  self.edge_cit_pos.clear()
+  self.edge_call_pos.clear()
+  self.edge_kind.clear()
+  self.edge_fidx.clear()
+  self.edge_skew_fidx.clear()
+  self.findings_removed.clear()
+}
+
+///|
+fn ProvenanceStreamSession::poison(
+  self : ProvenanceStreamSession,
+  err : String,
+) -> String {
+  self.failed_err = Some(err)
+  self.release_indexes()
+  self.findings.clear()
+  err
+}
+
+///|
+/// Push a finding respecting `ignored_rules` and `max_findings`.
+/// Returns `>= 0` index in `self.findings`, `-2` if truncated, or `-3` if ignored.
 fn ProvenanceStreamSession::push_finding(
   self : ProvenanceStreamSession,
   f : Finding,
-) -> Unit {
+) -> Int32 {
   if is_rule_ignored(self.config.base.ignored_rules, f.rule_id) {
-    return
+    return -3
   }
   match f.severity {
     P0Critical => self.p0_count = self.p0_count + 1
@@ -94,10 +184,110 @@ fn ProvenanceStreamSession::push_finding(
     P2Info => self.p2_count = self.p2_count + 1
   }
   if self.findings.length() < self.max_findings {
+    let idx = self.findings.length()
     self.findings.push(f)
+    idx
   } else {
     self.truncated_findings = self.truncated_findings + 1
+    -2
   }
+}
+
+///|
+fn ProvenanceStreamSession::remove_finding(
+  self : ProvenanceStreamSession,
+  fidx : Int32,
+  sev : Severity,
+) -> Unit {
+  if fidx == -3 || fidx == -1 {
+    return
+  }
+  match sev {
+    P0Critical => if self.p0_count > 0 { self.p0_count = self.p0_count - 1 }
+    P1Warning => if self.p1_count > 0 { self.p1_count = self.p1_count - 1 }
+    P2Info => if self.p2_count > 0 { self.p2_count = self.p2_count - 1 }
+  }
+  if fidx >= 0 {
+    self.findings_removed.set(fidx, true)
+  } else if fidx == -2 {
+    if self.truncated_findings > 0 {
+      self.truncated_findings = self.truncated_findings - 1
+    }
+  }
+}
+
+///|
+/// Retroactively downgrade all first-owner citation edges for a call_id now known to collide
+/// across trajectories, matching full-batch priority (`duplicate_call_ids` checked first!).
+fn ProvenanceStreamSession::revoke_edges(
+  self : ProvenanceStreamSession,
+  call_idx : Int32,
+) -> Unit {
+  let flags = self.call_flags[call_idx]
+  if (flags & 2) != 0 {
+    return
+  }
+  self.call_flags[call_idx] = flags | 2
+  let owner_tid = self.traj_ids[self.call_owner_traj[call_idx]]
+  let strict = self.config.strict_provenance
+  let mut e = self.call_edge_head[call_idx]
+  while e != -1 {
+    let tp = self.edge_turn_pos[e]
+    let cp = self.edge_cit_pos[e]
+    let kp = self.edge_call_pos[e]
+    let kind_raw = self.edge_kind[e]
+    let base_kind = kind_raw & 7
+    let has_skew = (kind_raw & edge_flag_has_skew) != 0
+    let fidx = self.edge_fidx[e]
+    if has_skew {
+      if self.clock_skew_tolerated_count > 0 {
+        self.clock_skew_tolerated_count = self.clock_skew_tolerated_count - 1
+      }
+      match self.edge_skew_fidx.get(e) {
+        Some(sfidx) => {
+          self.remove_finding(sfidx, P2Info)
+          self.edge_skew_fidx.remove(e)
+        }
+        None => ()
+      }
+    }
+    if base_kind == edge_kind_unverifiable {
+      // Already accounted as unverifiable with R08-UNVERIFIABLE-EVIDENCE at exact same location/severity.
+      e = self.edge_next[e]
+      continue
+    }
+    if base_kind == edge_kind_verified {
+      if self.verified_citations > 0 {
+        self.verified_citations = self.verified_citations - 1
+      }
+    } else if base_kind == edge_kind_failed_future ||
+      base_kind == edge_kind_failed_body {
+      if self.failed_citations > 0 {
+        self.failed_citations = self.failed_citations - 1
+      }
+      self.remove_finding(fidx, P0Critical)
+    } else if base_kind == edge_kind_failed_stale {
+      if self.failed_citations > 0 {
+        self.failed_citations = self.failed_citations - 1
+      }
+      self.remove_finding(fidx, P1Warning)
+    } else if base_kind == edge_kind_failed_lifecycle {
+      if self.failed_citations > 0 {
+        self.failed_citations = self.failed_citations - 1
+      }
+      // Pass-1 R08-INVALID-ASYNC-LIFECYCLE finding stays emitted (matches full-batch!)
+    }
+    self.unverifiable_citations = self.unverifiable_citations + 1
+    let _ = self.push_finding({
+      rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+      severity: unverifiable_severity(strict),
+      trajectory_id: owner_tid,
+      location: make_citation_loc(tp, cp, kp),
+      message: unverifiable_message(AmbiguousDuplicateCallId, strict),
+    })
+    e = self.edge_next[e]
+  }
+  self.call_edge_head[call_idx] = -1
 }
 
 ///|
@@ -110,232 +300,211 @@ fn ProvenanceStreamSession::process_line(
   if trimmed == "" {
     return Ok(())
   }
+  if self.base_only {
+    let traj = match parse_trajectory_json(trimmed) {
+      Ok(v) => v
+      Err(e) =>
+        return Err(self.poison("line " + self.line_no.to_string() + ": " + e))
+    }
+    let traj_idx = self.traj_ids.length()
+    self.traj_ids.push(traj.id)
+    let base_findings : Array[Finding] = []
+    let (c, d, b) = audit_single_trajectory_base(
+      traj,
+      self.config.base,
+      Map([]),
+      Map([]),
+      false,
+      fn(cid) {
+        match self.call_id_to_idx.get(cid) {
+          Some(idx) => {
+            let _ = traj_idx
+            self.call_flags[idx] = self.call_flags[idx] | 1
+            true
+          }
+          None => {
+            let new_idx = self.call_owner_traj.length()
+            self.call_id_to_idx.set(cid, new_idx)
+            self.call_owner_traj.push(traj_idx)
+            self.call_flags.push(0)
+            self.call_edge_head.push(-1)
+            false
+          }
+        }
+      },
+      base_findings,
+    )
+    self.total_trajectories = self.total_trajectories + 1
+    self.total_calls = self.total_calls + c
+    self.unique_valid_docs = self.unique_valid_docs + d
+    self.valid_content_bytes = self.valid_content_bytes + b
+    for fi = 0; fi < base_findings.length(); fi = fi + 1 {
+      let _ = self.push_finding(base_findings[fi])
+    }
+    return Ok(())
+  }
+
   let pt = match parse_provenance_trajectory_json(trimmed) {
     Ok(v) => v
-    Err(e) => return Err("line " + self.line_no.to_string() + ": " + e)
+    Err(e) =>
+      return Err(self.poison("line " + self.line_no.to_string() + ": " + e))
   }
   let traj = pt.trajectory
   let prov = pt.provenance
+  let traj_idx = self.traj_ids.length()
+  self.traj_ids.push(traj.id)
 
-  // Track which call_ids in THIS trajectory collide with earlier trajectories (minimal allocations)
-  let seen_in_this_traj : Map[String, Bool] = Map([])
-  let mut cross_dup_found = false
-
-  for k = 0; k < traj.turns.length(); k = k + 1 {
-    let turn = traj.turns[k]
-    for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
-      let cid = turn.tool_calls[ci].call_id
-      let is_local_dup = seen_in_this_traj.contains(cid)
-      if !is_local_dup {
-        seen_in_this_traj.set(cid, true)
-      }
-      if self.global_call_ids.contains(cid) {
-        cross_dup_found = true
-        self.dup_call_ids.set(cid, true)
-        if !is_local_dup {
-          let cloc = "turn[" +
-            (k + 1).to_string() +
-            "].call[" +
-            (ci + 1).to_string() +
-            "].call_id"
-          self.push_finding({
-            rule_id: "R02-DUP-CALL-ID",
-            severity: P0Critical,
-            trajectory_id: traj.id,
-            location: cloc,
-            message: "Duplicate call_id detected across dataset",
-          })
-        }
-        // Retroactively revoke any Verified citations saved from the FIRST trajectory!
-        match self.first_verified_primary.get(cid) {
-          Some((sv_tid, sv_loc)) => {
-            if self.verified_citations > 0 {
-              self.verified_citations = self.verified_citations - 1
-            }
-            self.unverifiable_citations = self.unverifiable_citations + 1
-            let sev = if self.config.strict_provenance {
-              P0Critical
-            } else {
-              P2Info
-            }
-            self.push_finding({
-              rule_id: "R08-UNVERIFIABLE-EVIDENCE",
-              severity: sev,
-              trajectory_id: sv_tid,
-              location: sv_loc,
-              message: "Citation references a duplicate call_id across dataset; evidence source is ambiguous" +
-              (if self.config.strict_provenance {
-                " (strict provenance mode: HOLD)"
-              } else {
-                ""
-              }),
-            })
-            self.first_verified_primary.remove(cid)
-          }
-          None => ()
-        }
-        match self.first_verified_extra.get(cid) {
-          Some(saved_list) => {
-            for si = 0; si < saved_list.length(); si = si + 1 {
-              let (sv_tid, sv_loc) = saved_list[si]
-              if self.verified_citations > 0 {
-                self.verified_citations = self.verified_citations - 1
-              }
-              self.unverifiable_citations = self.unverifiable_citations + 1
-              let sev = if self.config.strict_provenance {
-                P0Critical
-              } else {
-                P2Info
-              }
-              self.push_finding({
-                rule_id: "R08-UNVERIFIABLE-EVIDENCE",
-                severity: sev,
-                trajectory_id: sv_tid,
-                location: sv_loc,
-                message: "Citation references a duplicate call_id across dataset; evidence source is ambiguous" +
-                (if self.config.strict_provenance {
-                  " (strict provenance mode: HOLD)"
-                } else {
-                  ""
-                }),
-              })
-            }
-            self.first_verified_extra.remove(cid)
-          }
-          None => ()
-        }
-      } else {
-        self.global_call_ids.set(cid, traj.id)
-      }
+  let amap : Map[String, Bool] = Map([])
+  let pmap : Map[String, String] = Map([])
+  for mi = 0; mi < prov.call_meta.length(); mi = mi + 1 {
+    let cm = prov.call_meta[mi]
+    if cm.execution_mode is Async {
+      amap.set(cm.call_id, true)
+    }
+    if cm.parallel_group != "" {
+      pmap.set(cm.call_id, cm.parallel_group)
     }
   }
 
-  // Run single-trajectory audit via existing core logic (zero rule drift!)
-  let sub = audit_provenance_trajectories([pt], config=self.config)
+  let base_findings : Array[Finding] = []
+  let (c, d, b) = audit_single_trajectory_base(
+    traj,
+    self.config.base,
+    amap,
+    pmap,
+    self.config.allow_parallel_calls,
+    fn(cid) {
+      match self.call_id_to_idx.get(cid) {
+        Some(idx) => {
+          self.call_flags[idx] = self.call_flags[idx] | 1
+          if self.call_owner_traj[idx] != traj_idx &&
+            (self.call_flags[idx] & 2) == 0 {
+            self.revoke_edges(idx)
+          }
+          true
+        }
+        None => {
+          let new_idx = self.call_owner_traj.length()
+          self.call_id_to_idx.set(cid, new_idx)
+          self.call_owner_traj.push(traj_idx)
+          self.call_flags.push(0)
+          self.call_edge_head.push(-1)
+          false
+        }
+      }
+    },
+    base_findings,
+  )
   self.total_trajectories = self.total_trajectories + 1
-  self.total_calls = self.total_calls + sub.base.total_calls
-  self.unique_valid_docs = self.unique_valid_docs + sub.base.unique_valid_docs
-  self.valid_content_bytes = self.valid_content_bytes +
-    sub.base.valid_content_bytes
+  self.total_calls = self.total_calls + c
+  self.unique_valid_docs = self.unique_valid_docs + d
+  self.valid_content_bytes = self.valid_content_bytes + b
 
-  let s = sub.summary
-  self.total_assistant_turns = self.total_assistant_turns +
-    s.total_assistant_turns
-  self.turns_with_citations = self.turns_with_citations + s.turns_with_citations
-  self.turns_missing_citations = self.turns_missing_citations +
-    s.turns_missing_citations
-  self.total_citations = self.total_citations + s.total_citations
-  self.clock_skew_tolerated_count = self.clock_skew_tolerated_count +
-    s.clock_skew_tolerated_count
-
-  let mut cur_verified = s.verified_citations
-  let mut cur_unverif = s.unverifiable_citations
-  let cur_failed = s.failed_citations
-
-  // Reconcile citations on THIS trajectory if they reference a cross-traj duplicate call_id,
-  // AND save Verified citations so a future duplicate can retroactively revoke them.
-  let turn_meta_map : Map[Int32, Array[AnswerCitation]] = Map([])
-  for mi = 0; mi < prov.turn_meta.length(); mi = mi + 1 {
-    let tm = prov.turn_meta[mi]
-    turn_meta_map.set(tm.turn_index, tm.citations)
-  }
-  for ri = 0; ri < sub.citation_results.length(); ri = ri + 1 {
-    let cr = sub.citation_results[ri]
-    if cr.status is Verified {
-      let t_idx = cr.turn_pos - 1
-      if t_idx >= 0 && t_idx < traj.turns.length() {
-        let turn = traj.turns[t_idx]
-        match turn_meta_map.get(turn.turn_index) {
-          Some(cits) => {
-            let c_idx = cr.citation_pos - 1
-            if c_idx >= 0 && c_idx < cits.length() {
-              let call_ids = cits[c_idx].call_ids
-              let k_idx = cr.call_pos - 1
-              if k_idx >= 0 && k_idx < call_ids.length() {
-                let ref_cid = call_ids[k_idx]
-                let cloc = "turn[" +
-                  cr.turn_pos.to_string() +
-                  "].citations[" +
-                  cr.citation_pos.to_string() +
-                  "].call[" +
-                  cr.call_pos.to_string() +
-                  "]"
-                if cross_dup_found && self.dup_call_ids.contains(ref_cid) {
-                  // This citation referenced a cross-traj duplicate -> revoke immediately!
-                  if cur_verified > 0 {
-                    cur_verified = cur_verified - 1
-                  }
-                  cur_unverif = cur_unverif + 1
-                  let sev = if self.config.strict_provenance {
-                    P0Critical
-                  } else {
-                    P2Info
-                  }
-                  self.push_finding({
-                    rule_id: "R08-UNVERIFIABLE-EVIDENCE",
-                    severity: sev,
-                    trajectory_id: traj.id,
-                    location: cloc,
-                    message: "Citation references a duplicate call_id across dataset; evidence source is ambiguous" +
-                    (if self.config.strict_provenance {
-                      " (strict provenance mode: HOLD)"
-                    } else {
-                      ""
-                    }),
-                  })
-                } else {
-                  let entry : (String, String) = (traj.id, cloc)
-                  if !self.first_verified_primary.contains(ref_cid) {
-                    self.first_verified_primary.set(ref_cid, entry)
-                  } else {
-                    match self.first_verified_extra.get(ref_cid) {
-                      Some(arr) => arr.push(entry)
-                      None => self.first_verified_extra.set(ref_cid, [entry])
-                    }
-                  }
-                }
-              }
-            }
-          }
-          None => ()
-        }
+  let sc = audit_single_trajectory_provenance(
+    pt,
+    self.config,
+    base_findings,
+    fn(cid) {
+      match self.call_id_to_idx.get(cid) {
+        Some(idx) => (self.call_flags[idx] & 1) != 0
+        None => false
       }
-    }
-  }
+    },
+    None,
+    fn(f) { self.push_finding(f) },
+    fn(cid, tp, cp, kp, kind_with_skew, main_fidx, skew_fidx) {
+      match self.call_id_to_idx.get(cid) {
+        Some(idx) =>
+          if self.call_owner_traj[idx] == traj_idx &&
+            (self.call_flags[idx] & 1) == 0 {
+            let e_idx = self.edge_next.length()
+            self.edge_next.push(self.call_edge_head[idx])
+            self.edge_turn_pos.push(tp)
+            self.edge_cit_pos.push(cp)
+            self.edge_call_pos.push(kp)
+            self.edge_kind.push(kind_with_skew)
+            self.edge_fidx.push(main_fidx)
+            if skew_fidx != -1 {
+              self.edge_skew_fidx.set(e_idx, skew_fidx)
+            }
+            self.call_edge_head[idx] = e_idx
+          }
+        None => ()
+      }
+    },
+  )
 
-  self.verified_citations = self.verified_citations + cur_verified
-  self.unverifiable_citations = self.unverifiable_citations + cur_unverif
-  self.failed_citations = self.failed_citations + cur_failed
-
-  for fi = 0; fi < sub.findings.length(); fi = fi + 1 {
-    self.push_finding(sub.findings[fi])
-  }
+  self.total_assistant_turns = self.total_assistant_turns +
+    sc.total_assistant_turns
+  self.turns_with_citations = self.turns_with_citations +
+    sc.turns_with_citations
+  self.turns_missing_citations = self.turns_missing_citations +
+    sc.turns_missing_citations
+  self.total_citations = self.total_citations + sc.total_citations
+  self.verified_citations = self.verified_citations + sc.verified_citations
+  self.unverifiable_citations = self.unverifiable_citations +
+    sc.unverifiable_citations
+  self.failed_citations = self.failed_citations + sc.failed_citations
+  self.clock_skew_tolerated_count = self.clock_skew_tolerated_count +
+    sc.clock_skew_tolerated_count
   Ok(())
 }
 
 ///|
+fn ProvenanceStreamSession::drain_pending(
+  self : ProvenanceStreamSession,
+  suffix : String,
+) -> String {
+  if self.pending_parts.length() == 0 {
+    return suffix
+  }
+  let buf = StringBuilder()
+  for i = 0; i < self.pending_parts.length(); i = i + 1 {
+    buf.write_string(self.pending_parts[i])
+  }
+  buf.write_string(suffix)
+  self.pending_parts.clear()
+  buf.to_string()
+}
+
+///|
 /// Feed an arbitrary UTF-8 JSONL chunk (may split lines across chunk boundaries).
-/// Uses zero-`Array[Char]` line iteration to avoid chunk-scale heap inflation.
+/// Empty leading chunks do not consume BOM detection; long lines accumulate without O(N^2) copies.
 pub fn ProvenanceStreamSession::feed_jsonl(
   self : ProvenanceStreamSession,
   chunk : String,
 ) -> Result[Unit, String] {
+  match self.failed_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.finished {
+    return Err("stream session already finished")
+  }
+  if chunk == "" {
+    return Ok(())
+  }
   let mut data = chunk
   if !self.bom_stripped {
     data = strip_bom(data)
     self.bom_stripped = true
+    if data == "" {
+      return Ok(())
+    }
   }
-  let combined = if self.pending_line == "" {
-    data
-  } else {
-    self.pending_line + data
-  }
+  let mut first = true
   let mut prev = ""
   let mut has_prev = false
-  for part in combined.split("\n") {
+  for part in data.split("\n") {
     let s = part.to_owned()
     if has_prev {
-      match self.process_line(prev) {
+      let line = if first {
+        first = false
+        self.drain_pending(prev)
+      } else {
+        prev
+      }
+      match self.process_line(line) {
         Ok(_) => ()
         Err(e) => return Err(e)
       }
@@ -343,48 +512,60 @@ pub fn ProvenanceStreamSession::feed_jsonl(
     prev = s
     has_prev = true
   }
-  self.pending_line = if has_prev { prev } else { "" }
+  if has_prev && prev != "" {
+    self.pending_parts.push(prev)
+  }
   Ok(())
 }
 
 ///|
 /// Flush trailing line (without requiring trailing newline) and finalize aggregate report.
+/// Single-shot: calling `finish` after an error or after a prior `finish` returns `Err`.
 pub fn ProvenanceStreamSession::finish(
   self : ProvenanceStreamSession,
 ) -> Result[ProvenanceAuditReport, String] {
-  if self.pending_line.trim().to_owned() != "" {
-    let tail = self.pending_line
-    self.pending_line = ""
+  match self.failed_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.finished {
+    return Err("stream session already finished")
+  }
+  let tail = self.drain_pending("")
+  if tail.trim().to_owned() != "" {
     match self.process_line(tail) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
-  } else {
-    self.pending_line = ""
   }
+  self.finished = true
 
   if self.total_trajectories == 0 {
-    self.push_finding({
+    let _ = self.push_finding({
       rule_id: "R00-EMPTY-DATASET",
       severity: P0Critical,
       trajectory_id: "dataset",
       location: "dataset",
       message: "Input dataset contains zero trajectories",
     })
-  } else if self.total_assistant_turns == 0 {
-    let sev = if self.config.strict_provenance { P0Critical } else { P2Info }
-    self.push_finding({
-      rule_id: "R08-UNVERIFIABLE-EVIDENCE",
-      severity: sev,
-      trajectory_id: "dataset",
-      location: "turns",
-      message: "Dataset contains zero assistant turns; answer-level provenance is not applicable" +
-      (if self.config.strict_provenance {
-        " (strict provenance mode: HOLD)"
-      } else {
-        ""
-      }),
-    })
+  }
+
+  let final_findings : Array[Finding] = if self.findings_removed.length() == 0 {
+    self.findings
+  } else {
+    let out : Array[Finding] = []
+    for i = 0; i < self.findings.length(); i = i + 1 {
+      if !self.findings_removed.contains(i) {
+        out.push(self.findings[i])
+      }
+    }
+    out
+  }
+  let total_active = self.p0_count + self.p1_count + self.p2_count
+  self.truncated_findings = if total_active > final_findings.length() {
+    total_active - final_findings.length()
+  } else {
+    0
   }
 
   let raw_score = 100 -
@@ -397,23 +578,13 @@ pub fn ProvenanceStreamSession::finish(
   } else {
     Hold
   }
-  let base_verdict = if self.p0_count == 0 &&
-    score >= self.config.base.min_go_score {
-    Go
-  } else {
-    Hold
-  }
 
-  // Release global tracking maps eagerly before returning final summary
-  self.global_call_ids.clear()
-  self.dup_call_ids.clear()
-  self.first_verified_primary.clear()
-  self.first_verified_extra.clear()
+  self.release_indexes()
 
   Ok({
     base: {
       score,
-      verdict: base_verdict,
+      verdict,
       p0_count: self.p0_count,
       p1_count: self.p1_count,
       p2_count: self.p2_count,
@@ -421,7 +592,7 @@ pub fn ProvenanceStreamSession::finish(
       total_calls: self.total_calls,
       unique_valid_docs: self.unique_valid_docs,
       valid_content_bytes: self.valid_content_bytes,
-      findings: self.findings,
+      findings: final_findings,
     },
     verdict,
     score,
@@ -439,7 +610,7 @@ pub fn ProvenanceStreamSession::finish(
       clock_skew_tolerated_count: self.clock_skew_tolerated_count,
       not_applicable: self.total_assistant_turns == 0,
     },
-    findings: self.findings,
+    findings: final_findings,
     citation_results: [],
   })
 }

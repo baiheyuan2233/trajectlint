@@ -28,7 +28,7 @@ pub fn audit_provenance(input : String, strict : Bool) -> String {
 }
 
 ///|
-let stream_sessions : Map[Int32, @lib.ProvenanceStreamSession] = Map([])
+let stream_sessions : Map[Int32, (@lib.ProvenanceStreamSession, Bool)] = Map([])
 
 ///|
 let stream_next_handle : Ref[Int32] = Ref(1)
@@ -43,7 +43,16 @@ pub fn stream_begin(strict : Bool) -> Int32 {
   } else {
     @lib.ProvenanceConfig::default()
   }
-  stream_sessions.set(h, @lib.ProvenanceStreamSession::new(config=cfg))
+  stream_sessions.set(h, (@lib.ProvenanceStreamSession::new(config=cfg), false))
+  h
+}
+
+///|
+#export_name("stream_begin_base")
+pub fn stream_begin_base() -> Int32 {
+  let h = stream_next_handle.val
+  stream_next_handle.val = h + 1
+  stream_sessions.set(h, (@lib.ProvenanceStreamSession::new_base(), true))
   h
 }
 
@@ -51,7 +60,7 @@ pub fn stream_begin(strict : Bool) -> Int32 {
 #export_name("stream_feed")
 pub fn stream_feed(handle : Int32, chunk : String) -> String {
   match stream_sessions.get(handle) {
-    Some(sess) =>
+    Some((sess, _)) =>
       match sess.feed_jsonl(chunk) {
         Ok(_) => ""
         Err(e) => e
@@ -64,11 +73,15 @@ pub fn stream_feed(handle : Int32, chunk : String) -> String {
 #export_name("stream_finish")
 pub fn stream_finish(handle : Int32) -> String {
   match stream_sessions.get(handle) {
-    Some(sess) => {
+    Some((sess, is_base)) => {
       stream_sessions.remove(handle)
       match sess.finish() {
         Ok(r) => {
-          let base_json = @lib.render_provenance_json(r)
+          let base_json = if is_base {
+            @lib.render_json(r.base)
+          } else {
+            @lib.render_provenance_json(r)
+          }
           let trunc = sess.truncated_findings_count()
           if trunc > 0 && base_json.has_suffix("}") {
             let trimmed = base_json[:base_json.length() - 1].to_owned()
@@ -87,5 +100,11 @@ pub fn stream_finish(handle : Int32) -> String {
 ///|
 #export_name("stream_abort")
 pub fn stream_abort(handle : Int32) -> Unit {
-  stream_sessions.remove(handle)
+  match stream_sessions.get(handle) {
+    Some((sess, _)) => {
+      sess.abort()
+      stream_sessions.remove(handle)
+    }
+    None => ()
+  }
 }

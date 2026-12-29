@@ -1,31 +1,55 @@
-import {readFileSync} from 'node:fs'
-import {resolve} from 'node:path'
-import {pathToFileURL} from 'node:url'
+import {existsSync, readFileSync} from 'node:fs'
+import {dirname, resolve} from 'node:path'
+import {fileURLToPath, pathToFileURL} from 'node:url'
 
 // Unified read-only CLI supporting all 3 trajectory formats (`trajectlint`, `moon_trace`, `openhands`),
 // optional explicit `--sidecar <file>`, stdin `-`, structured JSON output, and clear exit codes:
-//   0 = GO, 1 = HOLD / INCOMPLETE / UNAUDITABLE, 2 = invalid args or parse error.
+//   0 = GO (and publishable when source trace privacy/coverage applies),
+//   1 = HOLD / INCOMPLETE / UNAUDITABLE,
+//   2 = invalid args, missing bridge, unsupported format/flag combo, or parse error.
 
-const args = process.argv.slice(2)
-let format = 'auto'
-let sidecarPath = null
-let fileArg = null
+const __dirname = dirname(fileURLToPath(import.meta.url))
 
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === '--format') format = args[++i]
-  else if (args[i] === '--sidecar') sidecarPath = args[++i]
-  else if (!fileArg) fileArg = args[i]
-  else {
-    console.error(JSON.stringify({error: 'unexpected argument', usage: 'node scripts/audit_unified.mjs [--format auto|trajectlint|moon_trace|openhands] [--sidecar FILE] FILE|-'}))
-    process.exit(2)
+function loadBridgeCandidates(rels) {
+  for (const rel of rels) {
+    const p = resolve(__dirname, rel)
+    if (existsSync(p)) return import(pathToFileURL(p).href)
   }
+  throw new Error('required bridge not found')
 }
-if (!fileArg) {
-  console.error(JSON.stringify({error: 'missing input file or -'}))
-  process.exit(2)
+
+function parseArgs(args) {
+  let format = 'auto'
+  let sidecarPath = null
+  let fileArg = null
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--format') {
+      if (i + 1 >= args.length) throw new Error('missing --format value')
+      format = args[++i]
+    } else if (a === '--sidecar') {
+      if (i + 1 >= args.length) throw new Error('missing --sidecar value')
+      sidecarPath = args[++i]
+    } else if (a.startsWith('--')) {
+      throw new Error('unknown flag')
+    } else if (!fileArg) {
+      fileArg = a
+    } else {
+      throw new Error('unexpected positional argument')
+    }
+  }
+  if (!fileArg) throw new Error('missing input file or -')
+  if (!['auto', 'trajectlint', 'moon_trace', 'openhands'].includes(format)) {
+    throw new Error('unsupported format')
+  }
+  if (sidecarPath !== null && format !== 'auto' && format !== 'moon_trace') {
+    throw new Error('--sidecar is only supported with moon_trace format')
+  }
+  return {format, sidecarPath, fileArg}
 }
 
 try {
+  let {format, sidecarPath, fileArg} = parseArgs(process.argv.slice(2))
   const raw = fileArg === '-'
     ? new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(0))
     : new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(fileArg))
@@ -39,34 +63,83 @@ try {
     else if (Array.isArray(sample?.trajectory)) format = 'openhands'
     else throw new Error('unable to detect supported format')
   }
+  if (sidecarPath !== null && format !== 'moon_trace') {
+    throw new Error('--sidecar is only supported with moon_trace format')
+  }
 
   let report, exitCode
   if (format === 'trajectlint') {
-    const {audit_provenance} = await import(pathToFileURL(resolve('_build/js/debug/build/cmd/bridge/bridge.js')))
+    const {audit_provenance} = await loadBridgeCandidates([
+      'bridges/trajectlint.js',
+      '../_build/js/release/build/cmd/bridge/bridge.js',
+      '../_build/js/debug/build/cmd/bridge/bridge.js',
+    ])
     const out = audit_provenance(raw, true)
     if (!out) throw new Error('trajectlint rejected input')
     report = {format, action: 'read_only_audit', ...JSON.parse(out)}
     exitCode = report.verdict === 'GO' ? 0 : 1
   } else if (format === 'moon_trace') {
-    const {audit_moon_trace, audit_moon_trace_paired} = await import(
-      pathToFileURL(resolve('integration/_build/js/debug/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js')),
-    )
-    if (sidecarPath) {
+    const {audit_moon_trace, audit_moon_trace_paired} = await loadBridgeCandidates([
+      'bridges/moon_trace.js',
+      '../integration/_build/js/release/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js',
+      '../integration/_build/js/debug/build/baiheyuan2233/trajectlint_moon_trace/cmd/bridge/bridge.js',
+    ])
+    if (sidecarPath !== null) {
       const sc = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(sidecarPath))
-      const out = audit_moon_trace_paired(raw, sc)
-      if (!out) throw new Error('paired moon_trace rejected input')
-      report = {format: 'moon_trace_paired', action: 'read_only_audit', ...JSON.parse(out)}
-      exitCode = report.verdict === 'GO' ? 0 : 1
+      const mtOut = audit_moon_trace(raw)
+      if (!mtOut) throw new Error('moon_trace source trace rejected input')
+      const pairOut = audit_moon_trace_paired(raw, sc)
+      if (!pairOut) throw new Error('paired moon_trace rejected input')
+      const mt = JSON.parse(mtOut)
+      const pair = JSON.parse(pairOut)
+      const sourcePublishable = Boolean(mt.publishable)
+      const pairingPass = pair.verdict === 'GO'
+      const publishable = sourcePublishable && pairingPass
+      const overallVerdict = publishable ? 'GO' : 'HOLD'
+      report = {
+        format: 'moon_trace_paired',
+        action: 'read_only_audit',
+        verdict: overallVerdict,
+        publishable,
+        source_structure_verdict: mt.structure_verdict,
+        source_privacy_verdict: mt.privacy_verdict,
+        source_publishable: sourcePublishable,
+        pairing_verdict: pair.pairing_verdict ?? pair.verdict,
+        pairing_only_verdict: pair.verdict,
+        content_verified: Boolean(pair.content_verified),
+        source_trace: {
+          structure_verdict: mt.structure_verdict,
+          privacy_verdict: mt.privacy_verdict,
+          publishable: sourcePublishable,
+          coverage: mt.coverage,
+          privacy: mt.privacy,
+          findings: mt.findings ?? [],
+        },
+        pairing: {
+          verdict: pair.verdict,
+          pairing_verdict: pair.pairing_verdict ?? pair.verdict,
+          verified_citations: pair.verified_citations,
+          failed_citations: pair.failed_citations,
+          unverifiable_citations: pair.unverifiable_citations,
+          total_citations: pair.total_citations,
+          content_verified: Boolean(pair.content_verified),
+          findings: pair.findings ?? [],
+        },
+        findings: [...(mt.findings ?? []), ...(pair.findings ?? [])],
+      }
+      exitCode = publishable ? 0 : 1
     } else {
       const out = audit_moon_trace(raw)
       if (!out) throw new Error('moon_trace rejected input')
-      report = {format, ...JSON.parse(out)}
+      report = {format, action: 'read_only_audit', ...JSON.parse(out)}
       exitCode = report.publishable ? 0 : 1
     }
   } else if (format === 'openhands') {
-    const {audit_openhands_jsonl} = await import(
-      pathToFileURL(resolve('integration/_build/js/debug/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js')),
-    )
+    const {audit_openhands_jsonl} = await loadBridgeCandidates([
+      'bridges/openhands.js',
+      '../integration/_build/js/release/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js',
+      '../integration/_build/js/debug/build/baiheyuan2233/trajectlint_openhands/cmd/bridge/bridge.js',
+    ])
     const out = audit_openhands_jsonl(raw, 6291456)
     if (!out) throw new Error('openhands rejected input')
     report = {format, action: 'read_only_audit', ...JSON.parse(out)}
@@ -77,6 +150,6 @@ try {
   console.log(JSON.stringify(report, null, 2))
   process.exitCode = exitCode
 } catch {
-  console.error(JSON.stringify({error: 'Invalid arguments, unsupported format, or read-only audit rejection'}))
+  console.error(JSON.stringify({error: 'Invalid arguments, missing bridge, unsupported format, or read-only audit rejection'}))
   process.exitCode = 2
 }

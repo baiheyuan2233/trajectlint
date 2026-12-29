@@ -202,10 +202,13 @@ pub(all) enum ProvenanceStatus {
 
 pub struct ProvenanceStreamSession {
   config : ProvenanceConfig
+  base_only : Bool
   max_findings : Int32
   mut line_no : Int32
-  mut pending_line : String
+  pending_parts : Array[String]
   mut bom_stripped : Bool
+  mut failed_err : String?
+  mut finished : Bool
   mut total_trajectories : Int32
   mut total_calls : Int32
   mut unique_valid_docs : Int32
@@ -222,15 +225,26 @@ pub struct ProvenanceStreamSession {
   mut failed_citations : Int32
   mut clock_skew_tolerated_count : Int32
   mut truncated_findings : Int32
-  global_call_ids : Map[String, String]
-  dup_call_ids : Map[String, Bool]
-  first_verified_primary : Map[String, (String, String)]
-  first_verified_extra : Map[String, Array[(String, String)]]
+  call_id_to_idx : Map[String, Int32]
+  traj_ids : Array[String]
+  call_owner_traj : Array[Int32]
+  call_flags : Array[Int32]
+  call_edge_head : Array[Int32]
+  edge_next : Array[Int32]
+  edge_turn_pos : Array[Int32]
+  edge_cit_pos : Array[Int32]
+  edge_call_pos : Array[Int32]
+  edge_kind : Array[Int32]
+  edge_fidx : Array[Int32]
+  edge_skew_fidx : Map[Int32, Int32]
+  findings_removed : Map[Int32, Bool]
   findings : Array[Finding]
 }
+pub fn ProvenanceStreamSession::abort(Self) -> Unit
 pub fn ProvenanceStreamSession::feed_jsonl(Self, String) -> Result[Unit, String]
 pub fn ProvenanceStreamSession::finish(Self) -> Result[ProvenanceAuditReport, String]
 pub fn ProvenanceStreamSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
+pub fn ProvenanceStreamSession::new_base(config? : AuditConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::truncated_findings_count(Self) -> Int32
 
 #derive(Eq, @debug.Debug)
