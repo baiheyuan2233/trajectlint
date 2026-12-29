@@ -74,6 +74,10 @@ moon build --target js
 node cli.mjs examples/demo.jsonl --redact clean.jsonl
 node cli.mjs clean.jsonl
 node cli.mjs --otlp examples/otlp.json
+
+# 核心卖点对照演示：同一条跨轮未来证据轨迹
+node cli.mjs examples/future_evidence.jsonl                     # 默认轨迹级检查 -> GO (100)
+node cli.mjs --provenance-strict examples/future_evidence.jsonl # 严格回答级追溯 -> HOLD (R08-FUTURE-EVIDENCE)
 ```
 
 - 默认每行一条 JSON 轨迹（UTF-8，自动剥离可选开头 BOM），要求 `id` 或 `trajectory_id` 以及 `turns` 数组。字段示例见 [`examples/demo.jsonl`](examples/demo.jsonl)。

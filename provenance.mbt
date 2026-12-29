@@ -4,6 +4,7 @@
 pub(all) enum CallExecutionMode {
   Sync
   Async
+  Unspecified
 }
 
 ///|
@@ -99,6 +100,7 @@ pub(all) enum UnverifiableReason {
   MissingCallTimestamp
   MissingDeliveryTimestamp
   AmbiguousRetryTarget
+  AmbiguousDuplicateCallId
   UnscopedLegacyRef
 }
 
@@ -135,6 +137,7 @@ pub(all) struct AnswerProvenanceSummary {
   unverifiable_citations : Int32
   failed_citations : Int32
   clock_skew_tolerated_count : Int32
+  not_applicable : Bool
 }
 
 ///|
@@ -295,15 +298,18 @@ pub fn parse_provenance_trajectory_json(
                       match tc_arr[ci] {
                         Object(cm) => {
                           let cid = trajectory.turns[k].tool_calls[ci].call_id
-                          let mode_str = match
-                            get_str_strict(cm, "execution_mode", "sync") {
-                            Ok(v) => v
-                            Err(e) => return Err("tool_call " + e)
-                          }
-                          let execution_mode = match
-                            parse_execution_mode(mode_str) {
-                            Ok(em) => em
-                            Err(e) => return Err("tool_call: " + e)
+                          let execution_mode = match cm.get("execution_mode") {
+                            Some(_) =>
+                              match
+                                get_str_strict(cm, "execution_mode", "sync") {
+                                Ok(mode_str) =>
+                                  match parse_execution_mode(mode_str) {
+                                    Ok(em) => em
+                                    Err(e) => return Err("tool_call: " + e)
+                                  }
+                                Err(e) => return Err("tool_call " + e)
+                              }
+                            None => Unspecified
                           }
                           let delivered_at = match
                             get_str_strict(cm, "delivered_at", "") {
@@ -320,7 +326,7 @@ pub fn parse_provenance_trajectory_json(
                             Ok(v) => v
                             Err(e) => return Err("tool_call " + e)
                           }
-                          if !(execution_mode is Sync) ||
+                          if !(execution_mode is Unspecified) ||
                             delivered_at != "" ||
                             retry_of != "" ||
                             parallel_group != "" {
@@ -609,6 +615,9 @@ fn unverifiable_message(
     AmbiguousRetryTarget =>
       "Cannot verify recovery: failed tool call has empty URL and no explicit retry_of link" +
       suffix
+    AmbiguousDuplicateCallId =>
+      "Cannot verify citation: referenced call_id is duplicated and ambiguous" +
+      suffix
     UnscopedLegacyRef =>
       "Trajectory-level reference is not bound to any specific assistant turn" +
       suffix
@@ -666,6 +675,25 @@ pub fn audit_provenance_trajectories(
   let mut unverifiable_citations = 0
   let mut failed_citations = 0
   let mut clock_skew_tolerated_count = 0
+  let strict_status_conflict_trajs : Map[String, Bool] = Map([])
+  let call_seen_global : Map[String, Bool] = Map([])
+  let dup_call_global : Map[String, Bool] = Map([])
+
+  // Pre-scan batch-wide duplicate call_ids so ambiguous references are never counted as verified
+  for ti = 0; ti < items.length(); ti = ti + 1 {
+    let traj = items[ti].trajectory
+    for k = 0; k < traj.turns.length(); k = k + 1 {
+      let turn = traj.turns[k]
+      for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
+        let cid = turn.tool_calls[ci].call_id
+        if call_seen_global.contains(cid) {
+          dup_call_global.set(cid, true)
+        } else {
+          call_seen_global.set(cid, true)
+        }
+      }
+    }
+  }
 
   for ti = 0; ti < items.length(); ti = ti + 1 {
     let traj = items[ti].trajectory
@@ -683,17 +711,36 @@ pub fn audit_provenance_trajectories(
       turn_meta_map.set(tm.turn_index, tm.citations)
     }
 
-    // Pass 1: Index all calls, validate async lifecycle & retry_of edges
+    // Pass 1: Index all calls, validate delivery/async lifecycle & retry_of edges
     let call_index : Map[String, IndexedCall] = Map([])
+    let duplicate_call_ids : Map[String, Bool] = Map([])
     let retry_parent : Map[String, String] = Map([])
     let retry_children : Map[String, Array[String]] = Map([])
     let success_buckets : Map[String, Array[IndexedCall]] = Map([])
     let max_success_avail_by_tool : Map[String, Int64] = Map([])
+    let failed_or_partial_calls : Array[IndexedCall] = []
+    let mut has_partial_call = false
+    let mut traj_assistant_turns = 0
+    let mut last_assistant_ms : Int64? = None
     let all_call_ids : Array[String] = []
 
     for k = 0; k < traj.turns.length(); k = k + 1 {
       let turn = traj.turns[k]
       let turn_pos = k + 1
+      if turn.role == "assistant" {
+        traj_assistant_turns = traj_assistant_turns + 1
+        match parse_iso8601_ms(turn.timestamp) {
+          Ok(a_ms) =>
+            match last_assistant_ms {
+              Some(prev_max) =>
+                if a_ms > prev_max {
+                  last_assistant_ms = Some(a_ms)
+                }
+              None => last_assistant_ms = Some(a_ms)
+            }
+          Err(_) => ()
+        }
+      }
       for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
         let tc = turn.tool_calls[ci]
         let call_pos = ci + 1
@@ -705,7 +752,7 @@ pub fn audit_provenance_trajectories(
         let (execution_mode, delivered_at, retry_of) = match
           call_meta_map.get(tc.call_id) {
           Some(cm) => (cm.execution_mode, cm.delivered_at, cm.retry_of)
-          None => (Sync, "", "")
+          None => (Unspecified, "", "")
         }
         let start_ms : Int64? = match parse_iso8601_ms(tc.started_at) {
           Ok(ms) => Some(ms)
@@ -715,39 +762,50 @@ pub fn audit_provenance_trajectories(
           Ok(ms) => Some(ms)
           Err(_) => None
         }
-        let avail_ms : Int64? = match execution_mode {
-          Sync => finish_ms
-          Async =>
-            if delivered_at == "" {
+        // Unified delivery timestamp validation across Sync, Async, and Unspecified modes
+        let avail_ms : Int64? = if delivered_at != "" {
+          match parse_iso8601_ms(delivered_at) {
+            Err(_) => {
+              prov_findings.push({
+                rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
+                severity: P0Critical,
+                trajectory_id: traj.id,
+                location: cloc + ".delivered_at",
+                message: "Tool call has invalid ISO-8601 delivered_at timestamp",
+              })
               None
-            } else {
-              match (finish_ms, parse_iso8601_ms(delivered_at)) {
-                (Some(f_ms), Ok(d_ms)) =>
+            }
+            Ok(d_ms) =>
+              match finish_ms {
+                Some(f_ms) =>
                   if d_ms < f_ms {
                     prov_findings.push({
                       rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
                       severity: P0Critical,
                       trajectory_id: traj.id,
                       location: cloc + ".delivered_at",
-                      message: "Async tool call delivered_at is earlier than finished_at",
+                      message: "Tool call delivered_at is earlier than finished_at",
                     })
                     None
                   } else {
-                    Some(d_ms)
+                    if execution_mode is Sync && config.strict_provenance {
+                      prov_findings.push({
+                        rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
+                        severity: P0Critical,
+                        trajectory_id: traj.id,
+                        location: cloc + ".delivered_at",
+                        message: "Explicit synchronous tool call must not declare delivered_at in strict provenance mode",
+                      })
+                    }
+                    Some(if d_ms > f_ms { d_ms } else { f_ms })
                   }
-                (_, Err(_)) => {
-                  prov_findings.push({
-                    rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
-                    severity: P0Critical,
-                    trajectory_id: traj.id,
-                    location: cloc + ".delivered_at",
-                    message: "Async tool call has invalid ISO-8601 delivered_at timestamp",
-                  })
-                  None
-                }
-                (None, Ok(_)) => None
+                None => None
               }
-            }
+          }
+        } else if execution_mode is Async {
+          None
+        } else {
+          finish_ms
         }
         let is_valid_success = is_valid_success_body(
           tc,
@@ -764,9 +822,19 @@ pub fn audit_provenance_trajectories(
           execution_mode,
           delivered_at,
         }
+        if dup_call_global.contains(tc.call_id) {
+          duplicate_call_ids.set(tc.call_id, true)
+        }
         if !call_index.contains(tc.call_id) {
           call_index.set(tc.call_id, ic)
           all_call_ids.push(tc.call_id)
+        } else {
+          duplicate_call_ids.set(tc.call_id, true)
+        }
+        if tc.status is Failed {
+          failed_or_partial_calls.push(ic)
+        } else if tc.status is Partial {
+          has_partial_call = true
         }
         if retry_of != "" {
           retry_parent.set(tc.call_id, retry_of)
@@ -799,7 +867,9 @@ pub fn audit_provenance_trajectories(
       }
     }
 
-    // Validate retry_of existence, cycles (3-color DFS), and monotonic timestamps
+    // Track explicit retry_of edges with mismatched tool/url so they cannot recover a parent
+    let valid_retry_children : Map[String, Array[String]] = Map([])
+    // Validate retry_of existence, cycles (3-color DFS), order, and target match
     let color : Map[String, Int32] = Map([])
     let in_cycle : Map[String, Bool] = Map([])
     for ci = 0; ci < all_call_ids.length(); ci = ci + 1 {
@@ -814,7 +884,7 @@ pub fn audit_provenance_trajectories(
           match call_index.get(pid) {
             None =>
               prov_findings.push({
-                rule_id: "R08-RETRY-CYCLE",
+                rule_id: "R08-ORPHAN-RETRY-REF",
                 severity: P0Critical,
                 trajectory_id: traj.id,
                 location: rloc,
@@ -847,11 +917,13 @@ pub fn audit_provenance_trajectories(
                     message: "retry_of chain contains a cycle",
                   })
                 }
+                let mut order_ok = true
                 match (ic.start_ms, parent_ic.finish_ms) {
                   (Some(rs), Some(pf)) =>
                     if rs < pf {
+                      order_ok = false
                       prov_findings.push({
-                        rule_id: "R08-RETRY-CYCLE",
+                        rule_id: "R08-RETRY-ORDER",
                         severity: P0Critical,
                         trajectory_id: traj.id,
                         location: rloc,
@@ -860,6 +932,36 @@ pub fn audit_provenance_trajectories(
                     }
                   _ => ()
                 }
+                let target_mismatch = ic.call.tool_name !=
+                  parent_ic.call.tool_name ||
+                  (
+                    ic.call.url != "" &&
+                    parent_ic.call.url != "" &&
+                    ic.call.url != parent_ic.call.url
+                  )
+                if target_mismatch {
+                  prov_findings.push({
+                    rule_id: "R08-RETRY-TARGET-MISMATCH",
+                    severity: if config.strict_provenance {
+                      P0Critical
+                    } else {
+                      P1Warning
+                    },
+                    trajectory_id: traj.id,
+                    location: rloc,
+                    message: "retry_of target differs in tool_name or url from parent call",
+                  })
+                }
+                let now_in_cycle = match in_cycle.get(cid) {
+                  Some(true) => true
+                  _ => false
+                }
+                if order_ok && !target_mismatch && !now_in_cycle {
+                  match valid_retry_children.get(pid) {
+                    Some(arr) => arr.push(cid)
+                    None => valid_retry_children.set(pid, [cid])
+                  }
+                }
               }
           }
         }
@@ -867,13 +969,13 @@ pub fn audit_provenance_trajectories(
       }
     }
 
-    // Memoize earliest explicit recovery avail_ms for DAG nodes (O(C))
+    // Memoize earliest explicit recovery avail_ms for valid DAG nodes (O(C))
     let recovery_memo : Map[String, Int64?] = Map([])
     let recovery_visiting : Map[String, Bool] = Map([])
     for ci = 0; ci < all_call_ids.length(); ci = ci + 1 {
       let cid = all_call_ids[ci]
       let _ = compute_earliest_recovery(
-        cid, retry_children, call_index, in_cycle, recovery_memo, recovery_visiting,
+        cid, valid_retry_children, call_index, in_cycle, recovery_memo, recovery_visiting,
       )
     }
 
@@ -899,6 +1001,68 @@ pub fn audit_provenance_trajectories(
       sorted_buckets.set(bkey, sorted)
       suffix_min_avail.set(bkey, smin)
     })
+
+    // Unified task-level recovery check (tool_name + url + order + delivery time <= last_assistant_ms + skew)
+    if to_ascii_lower(traj.overall_status) == "success" {
+      let mut unrecovered = has_partial_call ||
+        traj.unresolved_items.length() > 0
+      for fi = 0; fi < failed_or_partial_calls.length(); fi = fi + 1 {
+        if unrecovered {
+          break
+        }
+        let fc = failed_or_partial_calls[fi]
+        let mut recovered = false
+        match recovery_memo.get(fc.call.call_id) {
+          Some(Some(rec_av)) =>
+            match last_assistant_ms {
+              Some(la) => if rec_av <= la + skew { recovered = true }
+              None => recovered = true
+            }
+          _ => ()
+        }
+        if !recovered && fc.call.url != "" {
+          match fc.finish_ms {
+            Some(f_end) => {
+              let bkey = fc.call.tool_name + "\u{0000}" + fc.call.url
+              match (sorted_buckets.get(bkey), suffix_min_avail.get(bkey)) {
+                (Some(bucket), Some(smin)) => {
+                  let idx = lower_bound_start(bucket, f_end)
+                  if idx < smin.length() {
+                    match last_assistant_ms {
+                      Some(la) => if smin[idx] <= la + skew { recovered = true }
+                      None => recovered = true
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+            None => ()
+          }
+        }
+        if !recovered {
+          unrecovered = true
+        }
+      }
+      if unrecovered {
+        strict_status_conflict_trajs.set(traj.id, true)
+      }
+    }
+
+    // Handle trajectories with zero assistant turns (not_applicable)
+    if traj_assistant_turns == 0 {
+      prov_findings.push({
+        rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+        severity: unverifiable_severity(config.strict_provenance),
+        trajectory_id: traj.id,
+        location: "turns",
+        message: if config.strict_provenance {
+          "No assistant turns present; strict provenance gate requires at least one assistant answer"
+        } else {
+          "No assistant turns present; answer-level provenance is not applicable"
+        },
+      })
+    }
 
     // Pass 2: Verify every assistant turn's answer-level citations (O(T + R log C) worst case)
     for k = 0; k < traj.turns.length(); k = k + 1 {
@@ -971,6 +1135,27 @@ pub fn audit_provenance_trajectories(
             ref_pos.to_string() +
             "]"
           total_citations = total_citations + 1
+          if duplicate_call_ids.contains(cid) {
+            unverifiable_citations = unverifiable_citations + 1
+            citation_results.push({
+              turn_pos,
+              citation_pos: cit_pos,
+              call_pos: ref_pos,
+              status: Unverifiable(AmbiguousDuplicateCallId),
+              skew_ms: 0L,
+            })
+            prov_findings.push({
+              rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+              severity: unverifiable_severity(config.strict_provenance),
+              trajectory_id: traj.id,
+              location: cloc,
+              message: unverifiable_message(
+                AmbiguousDuplicateCallId,
+                config.strict_provenance,
+              ),
+            })
+            continue
+          }
           match call_index.get(cid) {
             None => {
               failed_citations = failed_citations + 1
@@ -1061,7 +1246,8 @@ pub fn audit_provenance_trajectories(
                       turn_pos.to_string() +
                       " timestamp",
                     })
-                  } else if ic.execution_mode is Sync && ic.turn_pos > turn_pos {
+                  } else if !(ic.execution_mode is Async) &&
+                    ic.turn_pos > turn_pos {
                     failed_citations = failed_citations + 1
                     citation_results.push({
                       turn_pos,
@@ -1219,9 +1405,46 @@ pub fn audit_provenance_trajectories(
   }
 
   let combined : Array[Finding] = []
+  let base_r05_seen : Map[String, Bool] = Map([])
   for i = 0; i < base.findings.length(); i = i + 1 {
-    combined.push(base.findings[i])
+    let f = base.findings[i]
+    if f.rule_id == "R05-STATUS-CONFLICT" {
+      base_r05_seen.set(f.trajectory_id, true)
+      if config.strict_provenance &&
+        strict_status_conflict_trajs.contains(f.trajectory_id) {
+        combined.push({
+          rule_id: f.rule_id,
+          severity: P0Critical,
+          trajectory_id: f.trajectory_id,
+          location: f.location,
+          message: f.message + " (strict provenance mode: HOLD)",
+        })
+        continue
+      }
+    }
+    combined.push(f)
   }
+  strict_status_conflict_trajs.each(fn(tid, _) {
+    if !base_r05_seen.contains(tid) &&
+      !is_rule_ignored(config.base.ignored_rules, "R05-STATUS-CONFLICT") {
+      combined.push({
+        rule_id: "R05-STATUS-CONFLICT",
+        severity: if config.strict_provenance {
+          P0Critical
+        } else {
+          P1Warning
+        },
+        trajectory_id: tid,
+        location: "overall_status",
+        message: "Trajectory marked 'success' despite unrecovered failure under unified tool/url/order/delivery rules" +
+        (if config.strict_provenance {
+          " (strict provenance mode: HOLD)"
+        } else {
+          ""
+        }),
+      })
+    }
+  })
   for i = 0; i < prov_findings.length(); i = i + 1 {
     let f = prov_findings[i]
     if !is_rule_ignored(config.base.ignored_rules, f.rule_id) {
@@ -1263,6 +1486,7 @@ pub fn audit_provenance_trajectories(
       unverifiable_citations,
       failed_citations,
       clock_skew_tolerated_count,
+      not_applicable: total_assistant_turns == 0,
     },
     findings: combined,
     citation_results,
@@ -1324,6 +1548,8 @@ pub fn render_provenance_markdown(report : ProvenanceAuditReport) -> String {
     s.failed_citations.to_string() +
     ", clock_skew_tolerated=" +
     s.clock_skew_tolerated_count.to_string() +
+    ", not_applicable=" +
+    s.not_applicable.to_string() +
     ")\n",
   )
   if report.findings.length() == 0 {
@@ -1406,8 +1632,11 @@ pub fn render_provenance_json(report : ProvenanceAuditReport) -> String {
     "\"failed_citations\":" + s.failed_citations.to_string() + ",",
   )
   buf.write_string(
-    "\"clock_skew_tolerated_count\":" + s.clock_skew_tolerated_count.to_string(),
+    "\"clock_skew_tolerated_count\":" +
+    s.clock_skew_tolerated_count.to_string() +
+    ",",
   )
+  buf.write_string("\"not_applicable\":" + s.not_applicable.to_string())
   buf.write_string("},")
   buf.write_string("\"findings\":[")
   for i = 0; i < report.findings.length(); i = i + 1 {

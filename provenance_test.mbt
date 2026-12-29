@@ -312,3 +312,269 @@ test "provenance report preserves zero-echo privacy invariant and uncertain-boun
     Err(e) => fail(e)
   }
 }
+
+///|
+test "review-e77b927: delivery time contradictions block while legitimate boundaries pass" {
+  let strict = @trajectlint.ProvenanceConfig::strict()
+  // 1. sync + delivered_at after answer -> HOLD (R08-INVALID-ASYNC-LIFECYCLE + R08-FUTURE-EVIDENCE)
+  let sync_late =
+    #|{"id":"sync_late","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"Read"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"Ans","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/1","status":"success","execution_mode":"sync","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","delivered_at":"2026-12-29T10:00:06Z","http_status":200,"content":"Synthetic document body exceeding sixty-four UTF-8 bytes cleanly for delivery testing."}]}]}
+  match @trajectlint.audit_provenance_jsonl(sync_late, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw_life = false
+      let mut saw_future = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-INVALID-ASYNC-LIFECYCLE" {
+          saw_life = true
+        }
+        if rep.findings[i].rule_id == "R08-FUTURE-EVIDENCE" {
+          saw_future = true
+        }
+      }
+      assert_true(saw_life)
+      assert_true(saw_future)
+    }
+    Err(e) => fail(e)
+  }
+
+  // 2. Omitted execution_mode + delivered_at after answer -> HOLD (R08-FUTURE-EVIDENCE)
+  let implicit_late =
+    #|{"id":"impl_late","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"Read"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"Ans","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/1","status":"success","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","delivered_at":"2026-12-29T10:00:06Z","http_status":200,"content":"Synthetic document body exceeding sixty-four UTF-8 bytes cleanly for delivery testing."}]}]}
+  match @trajectlint.audit_provenance_jsonl(implicit_late, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw_future = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-FUTURE-EVIDENCE" {
+          saw_future = true
+        }
+      }
+      assert_true(saw_future)
+    }
+    Err(e) => fail(e)
+  }
+
+  // 3. Invalid delivered_at with sync or omitted execution_mode -> HOLD (R08-INVALID-ASYNC-LIFECYCLE)
+  for mode_field in ["\"execution_mode\":\"sync\",", ""] {
+    let bad_deliv = "{\"id\":\"bad_d\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"Ans\",\"citations\":[{\"call_ids\":[\"c1\"]}],\"tool_calls\":[{\"call_id\":\"c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"status\":\"success\"," +
+      mode_field +
+      "\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"delivered_at\":\"bad\",\"http_status\":200,\"content\":\"Synthetic document body exceeding sixty-four UTF-8 bytes cleanly for delivery testing.\"}]}]}"
+    match @trajectlint.audit_provenance_jsonl(bad_deliv, config=strict) {
+      Ok(rep) => {
+        assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+        let mut saw_life = false
+        for i = 0; i < rep.findings.length(); i = i + 1 {
+          if rep.findings[i].rule_id == "R08-INVALID-ASYNC-LIFECYCLE" {
+            saw_life = true
+          }
+        }
+        assert_true(saw_life)
+      }
+      Err(e) => fail(e)
+    }
+  }
+
+  // 4. Legitimate delivery boundaries MUST pass GO
+  let legits : Array[String] = [
+    "\"delivered_at\":\"2026-12-29T10:00:03Z\",", "\"delivered_at\":\"2026-12-29T10:00:04Z\",",
+    "\"delivered_at\":\"2026-12-29T10:00:05Z\",", "\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-29T10:00:03Z\",",
+    "\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-29T10:00:05Z\",", "",
+  ]
+  for extra in legits {
+    let ok_json = "{\"id\":\"ok_d\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"Ans\",\"citations\":[{\"call_ids\":[\"c1\"]}],\"tool_calls\":[{\"call_id\":\"c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"status\":\"success\"," +
+      extra +
+      "\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"http_status\":200,\"content\":\"Synthetic document body exceeding sixty-four UTF-8 bytes cleanly for delivery testing.\"}]}]}"
+    match @trajectlint.audit_provenance_jsonl(ok_json, config=strict) {
+      Ok(rep) => {
+        assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+        assert_eq(rep.summary.verified_citations, 1)
+      }
+      Err(e) => fail(e)
+    }
+  }
+}
+
+///|
+test "review-e77b927: strict task-level recovery checks tool, url, order, and delivery time" {
+  let strict = @trajectlint.ProvenanceConfig::strict()
+  let compat = @trajectlint.ProvenanceConfig::default()
+  let body = "Synthetic recovered document body exceeding sixty-four UTF-8 bytes cleanly for testing."
+
+  let mk = fn(
+    retry_url : String,
+    retry_tool : String,
+    retry_extra : String,
+    t2_cit : String,
+  ) -> String {
+    "{\"id\":\"rec\",\"overall_status\":\"success\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"Failed once\",\"citations\":[{\"call_ids\":[\"c1\"],\"role\":\"negative_evidence\"}],\"tool_calls\":[{\"call_id\":\"c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"status\":\"failed\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"http_status\":503,\"content\":\"\",\"error_snippet\":\"503 upstream\"}]},{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:10Z\",\"content\":\"Retry\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:15Z\",\"content\":\"Done\",\"citations\":[{\"call_ids\":[\"" +
+    t2_cit +
+    "\"],\"role\":\"" +
+    (if t2_cit == "c1" { "negative_evidence" } else { "supporting" }) +
+    "\"}],\"tool_calls\":[{\"call_id\":\"c2\",\"tool_name\":\"" +
+    retry_tool +
+    "\",\"url\":\"" +
+    retry_url +
+    "\",\"status\":\"success\"," +
+    retry_extra +
+    "\"started_at\":\"2026-12-29T10:00:11Z\",\"finished_at\":\"2026-12-29T10:00:13Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "\"}]}]}"
+  }
+
+  // Control: same tool, same URL, ordered -> strict GO
+  match
+    @trajectlint.audit_provenance_jsonl(
+      mk("https://docs.invalid/1", "http_fetch", "", "c2"),
+      config=strict,
+    ) {
+    Ok(rep) => assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+    Err(e) => fail(e)
+  }
+
+  // Different URL -> strict HOLD (P0 R05-STATUS-CONFLICT); compat keeps P1Warning
+  let other_url = mk("https://docs.invalid/1other", "http_fetch", "", "c2")
+  match @trajectlint.audit_provenance_jsonl(other_url, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw_p0 = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R05-STATUS-CONFLICT" &&
+          rep.findings[i].severity is @trajectlint.Severity::P0Critical {
+          saw_p0 = true
+        }
+      }
+      assert_true(saw_p0)
+    }
+    Err(e) => fail(e)
+  }
+  match @trajectlint.audit_provenance_jsonl(other_url, config=compat) {
+    Ok(rep) => {
+      let mut saw_p1 = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R05-STATUS-CONFLICT" &&
+          rep.findings[i].severity is @trajectlint.Severity::P1Warning {
+          saw_p1 = true
+        }
+      }
+      assert_true(saw_p1)
+    }
+    Err(e) => fail(e)
+  }
+
+  // Different tool, undelivered async retry, future-delivered async retry -> all strict HOLD
+  for
+    case_json in [
+      mk("https://docs.invalid/1", "count_chars", "", "c2"),
+      mk(
+        "https://docs.invalid/1", "http_fetch", "\"execution_mode\":\"async\",",
+        "c1",
+      ),
+      mk(
+        "https://docs.invalid/1", "http_fetch", "\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-29T10:00:21Z\",",
+        "c1",
+      ),
+    ] {
+    match @trajectlint.audit_provenance_jsonl(case_json, config=strict) {
+      Ok(rep) => {
+        assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+        let mut saw_r05 = false
+        for i = 0; i < rep.findings.length(); i = i + 1 {
+          if rep.findings[i].rule_id == "R05-STATUS-CONFLICT" &&
+            rep.findings[i].severity is @trajectlint.Severity::P0Critical {
+            saw_r05 = true
+          }
+        }
+        assert_true(saw_r05)
+      }
+      Err(e) => fail(e)
+    }
+  }
+
+  // Explicit cross-target retry_of -> R08-RETRY-TARGET-MISMATCH (strict HOLD)
+  let mismatch =
+    #|{"id":"mm","overall_status":"success","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"Read"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"A","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/1","status":"success","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","http_status":200,"content":"Synthetic document one exceeding sixty-four UTF-8 bytes cleanly for retry mismatch testing."}]},{"role":"user","timestamp":"2026-12-29T10:00:10Z","content":"Read B"},{"role":"assistant","timestamp":"2026-12-29T10:00:15Z","content":"B","citations":[{"call_ids":["c2"]}],"tool_calls":[{"call_id":"c2","tool_name":"http_fetch","url":"https://docs.invalid/2","retry_of":"c1","status":"success","started_at":"2026-12-29T10:00:11Z","finished_at":"2026-12-29T10:00:13Z","http_status":200,"content":"Synthetic document two exceeding sixty-four UTF-8 bytes cleanly for retry mismatch testing."}]}]}
+  match @trajectlint.audit_provenance_jsonl(mismatch, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw_mm = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-RETRY-TARGET-MISMATCH" {
+          saw_mm = true
+        }
+      }
+      assert_true(saw_mm)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "review-e77b927: no-answer not_applicable, duplicate-id ambiguity, distinct retry codes" {
+  let strict = @trajectlint.ProvenanceConfig::strict()
+  let compat = @trajectlint.ProvenanceConfig::default()
+
+  // 1. no-answer: user-only trajectory marks not_applicable=true; strict HOLD, compat P2
+  let no_ans =
+    #|{"id":"no_ans","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"Hello"}]}
+  match @trajectlint.audit_provenance_jsonl(no_ans, config=strict) {
+    Ok(rep) => {
+      assert_true(rep.summary.not_applicable)
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_true(rep.p0_count >= 1)
+    }
+    Err(e) => fail(e)
+  }
+  match @trajectlint.audit_provenance_jsonl(no_ans, config=compat) {
+    Ok(rep) => {
+      assert_true(rep.summary.not_applicable)
+      assert_eq(rep.p0_count, 0)
+    }
+    Err(e) => fail(e)
+  }
+
+  // 2. duplicate-id: references to duplicated call_id are NOT counted as verified
+  let dup_id =
+    #|{"id":"dup_ref","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"A"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"A","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/1","status":"success","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","http_status":200,"content":"Synthetic document one exceeding sixty-four UTF-8 bytes cleanly for duplicate ID test."}]},{"role":"user","timestamp":"2026-12-29T10:00:10Z","content":"B"},{"role":"assistant","timestamp":"2026-12-29T10:00:15Z","content":"B","citations":[{"call_ids":["c2"]}],"tool_calls":[{"call_id":"c2","tool_name":"http_fetch","url":"https://docs.invalid/2","status":"success","started_at":"2026-12-29T10:00:11Z","finished_at":"2026-12-29T10:00:13Z","http_status":200,"content":"Synthetic document two exceeding sixty-four UTF-8 bytes cleanly for duplicate ID test."}]},{"role":"user","timestamp":"2026-12-29T10:00:20Z","content":"C"},{"role":"assistant","timestamp":"2026-12-29T10:00:25Z","content":"C","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/3","status":"success","started_at":"2026-12-29T10:00:21Z","finished_at":"2026-12-29T10:00:23Z","http_status":200,"content":"Synthetic document three exceeding sixty-four UTF-8 bytes cleanly for duplicate ID test."}]}]}
+  match @trajectlint.audit_provenance_jsonl(dup_id, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_eq(rep.summary.verified_citations, 1)
+      assert_eq(rep.summary.unverifiable_citations, 2)
+    }
+    Err(e) => fail(e)
+  }
+
+  // 3. Distinct retry error codes: unknown target -> R08-ORPHAN-RETRY-REF; out-of-order -> R08-RETRY-ORDER
+  let orphan_retry =
+    #|{"id":"or","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"A"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"A","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/1","retry_of":"missing","status":"success","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","http_status":200,"content":"Synthetic document body exceeding sixty-four UTF-8 bytes cleanly for orphan retry testing."}]}]}
+  match @trajectlint.audit_provenance_jsonl(orphan_retry, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-ORPHAN-RETRY-REF" {
+          saw = true
+        }
+      }
+      assert_true(saw)
+    }
+    Err(e) => fail(e)
+  }
+
+  let future_retry =
+    #|{"id":"fr","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"A"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"A","citations":[{"call_ids":["c1"]}],"tool_calls":[{"call_id":"c1","tool_name":"http_fetch","url":"https://docs.invalid/1","retry_of":"c2","status":"success","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","http_status":200,"content":"Synthetic document one exceeding sixty-four UTF-8 bytes cleanly for future retry testing."}]},{"role":"user","timestamp":"2026-12-29T10:00:10Z","content":"B"},{"role":"assistant","timestamp":"2026-12-29T10:00:15Z","content":"B","citations":[{"call_ids":["c2"]}],"tool_calls":[{"call_id":"c2","tool_name":"http_fetch","url":"https://docs.invalid/1","status":"success","started_at":"2026-12-29T10:00:11Z","finished_at":"2026-12-29T10:00:13Z","http_status":200,"content":"Synthetic document two exceeding sixty-four UTF-8 bytes cleanly for future retry testing."}]}]}
+  match @trajectlint.audit_provenance_jsonl(future_retry, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-RETRY-ORDER" {
+          saw = true
+        }
+      }
+      assert_true(saw)
+    }
+    Err(e) => fail(e)
+  }
+}

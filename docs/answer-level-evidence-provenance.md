@@ -132,13 +132,17 @@ pub(all) struct ProvenanceConfig {
 | Rule ID | Severity | 触发条件 | 零回显定位格式 |
 | :--- | :---: | :--- | :--- |
 | `R08-ORPHAN-ANSWER-REF` | **P0** | 回答引用了本轨迹不存在的 `call_id` | `turn[k].citations[j].call[m]` |
-| `R08-FUTURE-EVIDENCE` | **P0** | `t_avail(c) - t_turn(a) > max_clock_skew_ms`，或 `Sync` 调用位于更晚轮次 | `turn[k].citations[j].call[m]` |
-| `R08-INVALID-ASYNC-LIFECYCLE` | **P0** | `Async` 调用 `delivered_at` 解析失败或 `delivered_at < finished_at` | `turn[k].call[c].delivered_at` |
-| `R08-RETRY-CYCLE` | **P0** | `retry_of` 指向不存在的 `call_id`、成环/自环、或重试 `started_at < parent.finished_at` | `turn[k].call[c].retry_of` |
+| `R08-ORPHAN-RETRY-REF` | **P0** | `retry_of` 指向不存在的 `call_id` | `turn[k].call[c].retry_of` |
+| `R08-RETRY-ORDER` | **P0** | 重试 `started_at < parent.finished_at`（逆序/未来重试） | `turn[k].call[c].retry_of` |
+| `R08-RETRY-TARGET-MISMATCH` | **严格 P0 / 兼容 P1** | `retry_of` 跨工具名或跨 URL（不纳入恢复图） | `turn[k].call[c].retry_of` |
+| `R08-RETRY-CYCLE` | **P0** | `retry_of` 自环或成环 | `turn[k].call[c].retry_of` |
+| `R08-FUTURE-EVIDENCE` | **P0** | `t_avail(c) - t_turn(a) > max_clock_skew_ms`，或非 `Async` 调用位于更晚轮次 | `turn[k].citations[j].call[m]` |
+| `R08-INVALID-ASYNC-LIFECYCLE` | **P0** | `delivered_at` 解析失败、`delivered_at < finished_at`，或严格模式下显式 `Sync` 调用携带 `delivered_at` | `turn[k].call[c].delivered_at` |
 | `R08-FAILED-EVIDENCE` | **P0** | `Supporting` 引用指向 `Failed`/`Partial`/无效正文调用，且回答时间前无有效恢复 | `turn[k].citations[j].call[m]` |
 | `R08-STALE-FAILED-REF` | **P1** | `Supporting` 直接引用失败调用，但回答时间前已存在有效成功恢复（提示改绑） | `turn[k].citations[j].call[m]` |
 | `R08-CLOCK-SKEW-TOLERATED` | **P2** | `0 < t_avail(c) - t_turn(a) <= max_clock_skew_ms` | `turn[k].citations[j].call[m]` |
-| `R08-UNVERIFIABLE-EVIDENCE` | **严格 P0 / 兼容 P2** | 缺回答引用、时间戳缺失、`Async` 缺 `delivered_at` 或无 URL 失败调用存在歧义恢复候选 | `turn[k]` / `turn[k].citations[j].call[m]` |
+| `R08-UNVERIFIABLE-EVIDENCE` | **严格 P0 / 兼容 P2** | 缺回答引用、无助手轮次（`not_applicable: true`）、重复 `call_id` 歧义、时间戳缺失、`Async` 缺 `delivered_at` 或无 URL 失败调用存在歧义恢复候选 | `turns` / `turn[k]` / `turn[k].citations[j].call[m]` |
+| `R05-STATUS-CONFLICT`（统一恢复） | **严格 P0 / 兼容 P1** | `overall_status = "success"` 但存在未按 `(tool_name, url, 顺序, delivered_at <= last_assistant_ms + skew)` 恢复的失败/部分调用 | `overall_status` |
 
 **恢复链优先级**：
 1. 显式 `retry_of` DAG：先经三色 DFS 验环与时序合法性，再通过记忆化 DFS/后序遍历预计算每个节点可达的最早有效成功恢复可用时间 `earliest_explicit_recovery_avail[id]`（单次 $O(C)$，查询 $O(1)$）。
@@ -160,6 +164,11 @@ pub(all) struct ProvenanceConfig {
 | Pass 1：`(tool_name, url)` 成功调用桶排序 + 后缀最小值 | $O(C \log C)$ | $O(C)$ | 最坏情况所有成功调用同目标时排序占 $O(C \log C)$，后缀最小值 $O(C)$ |
 | Pass 2：引用校验（显式 `retry_of` 查表 + 隐式回退二分） | **最坏 $O(T + R \log C)$** | $O(R)$（输出明细） | 显式恢复与常规成功引用为 $O(1)$；若全部引用均落入同目标隐式失败回退二分，则上界为 $O(R \log C)$，**不能**无条件写成 $O(R)$ |
 | **总计（单批最坏）** | **$O(N + T + (C + R) \log C)$** | **$O(N + T + C + R)$** | 实测吞吐与扩展曲线见实现后补充的 `scripts/bench_provenance.mjs` |
+
+- `CallExecutionMode` 新增 `Unspecified`：JSON 省略 `execution_mode` 但携带 `delivered_at` 时仍统一校验并使用 `max(finished_at, delivered_at)`；严格模式禁止显式 `sync` 调用携带 `delivered_at`；`delivered_at` 非法或早于 `finished_at` 一律触发 `R08-INVALID-ASYNC-LIFECYCLE`（P0）。
+- `UnverifiableReason` 新增 `AmbiguousDuplicateCallId`：批内/轨迹内重复 `call_id` 的引用**不计入 `verified_citations`**。
+- `AnswerProvenanceSummary` 新增 `not_applicable : Bool`：无助手轮次时置 `true`，严格模式 `HOLD`，兼容模式发 `P2Info`。
+- `auditor.mbt` 中 `R04-DUP-CONTENT` 在 FNV-1a 指纹命中后再逐字符比对原文；`R05-STATUS-CONFLICT` 按 `(tool_name, url)` 联合匹配（基础模式仍维持 `P1Warning` 兼容）。
 
 ### 5.1 真实规模化基准（`node scripts/bench_provenance.mjs`）
 

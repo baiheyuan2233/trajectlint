@@ -82,6 +82,7 @@ pub(all) struct AnswerProvenanceSummary {
   unverifiable_citations : Int32
   failed_citations : Int32
   clock_skew_tolerated_count : Int32
+  not_applicable : Bool
 }
 
 #derive(Eq, @debug.Debug)
@@ -113,6 +114,7 @@ pub(all) struct AuditReport {
 pub(all) enum CallExecutionMode {
   Sync
   Async
+  Unspecified
 }
 
 #derive(Eq, @debug.Debug)
@@ -263,6 +265,7 @@ pub(all) enum UnverifiableReason {
   MissingCallTimestamp
   MissingDeliveryTimestamp
   AmbiguousRetryTarget
+  AmbiguousDuplicateCallId
   UnscopedLegacyRef
 }
 

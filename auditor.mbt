@@ -117,16 +117,16 @@ fn audit_trajectories_with_options(
       None => Map([])
     }
     let traj_call_ids : Map[String, Bool] = Map([])
-    let seen_content_hashes : Map[String, Int32] = Map([])
+    let seen_content_by_fp : Map[String, Array[String]] = Map([])
     let traj_domains : Map[String, Bool] = Map([])
     let response_deltas : Array[Int64] = []
     let mut last_user_ms : Int64? = None
     let mut prev_turn_ms : Int64? = None
     let mut prev_turn_index = 0
     let mut has_partial_call = false
-    let failed_calls : Array[(String, Int64?)] = []
-    // O(C) index replacing previous O(F * S) nested recovery scan
-    let max_success_start_by_url : Map[String, Int64] = Map([])
+    let failed_calls : Array[(String, String, Int64?)] = []
+    // O(C) index keyed by (tool_name, url) replacing previous O(F * S) nested recovery scan
+    let max_success_start_by_target : Map[String, Int64] = Map([])
     let mut valid_user_turns = 0
     let mut all_event_turns = traj.turns.length() > 0
     let mut any_tool_calls = false
@@ -458,36 +458,49 @@ fn audit_trajectories_with_options(
               match start_res {
                 Ok(s_ms) =>
                   if tc.url != "" {
-                    match max_success_start_by_url.get(tc.url) {
+                    let tkey = tc.tool_name + "\u{0000}" + tc.url
+                    match max_success_start_by_target.get(tkey) {
                       Some(prev_max) =>
                         if s_ms > prev_max {
-                          max_success_start_by_url.set(tc.url, s_ms)
+                          max_success_start_by_target.set(tkey, s_ms)
                         }
-                      None => max_success_start_by_url.set(tc.url, s_ms)
+                      None => max_success_start_by_target.set(tkey, s_ms)
                     }
                   }
                 Err(_) => ()
               }
               let fp = content_fingerprint(tc.content)
-              match seen_content_hashes.get(fp) {
-                Some(_) =>
-                  findings.push({
-                    rule_id: "R04-DUP-CONTENT",
-                    severity: P1Warning,
-                    trajectory_id: traj.id,
-                    location: cloc + ".content",
-                    message: "Duplicate document body identical to earlier call (fingerprint " +
-                    fp +
-                    ")",
-                  })
-                None => {
-                  seen_content_hashes.set(fp, ci + 1)
-                  unique_valid_docs = unique_valid_docs + 1
-                  valid_content_bytes = valid_content_bytes + actual_bytes
-                  let host = extract_host(tc.url)
-                  if host != "" {
-                    traj_domains.set(host, true)
+              let mut is_exact_dup = false
+              match seen_content_by_fp.get(fp) {
+                Some(bodies) => {
+                  for bi = 0; bi < bodies.length(); bi = bi + 1 {
+                    if bodies[bi] == tc.content {
+                      is_exact_dup = true
+                      break
+                    }
                   }
+                  if !is_exact_dup {
+                    bodies.push(tc.content)
+                  }
+                }
+                None => seen_content_by_fp.set(fp, [tc.content])
+              }
+              if is_exact_dup {
+                findings.push({
+                  rule_id: "R04-DUP-CONTENT",
+                  severity: P1Warning,
+                  trajectory_id: traj.id,
+                  location: cloc + ".content",
+                  message: "Duplicate document body identical to earlier call (fingerprint " +
+                  fp +
+                  ")",
+                })
+              } else {
+                unique_valid_docs = unique_valid_docs + 1
+                valid_content_bytes = valid_content_bytes + actual_bytes
+                let host = extract_host(tc.url)
+                if host != "" {
+                  traj_domains.set(host, true)
                 }
               }
             }
@@ -498,7 +511,7 @@ fn audit_trajectories_with_options(
               Ok(ms) => Some(ms)
               Err(_) => None
             }
-            failed_calls.push((tc.url, fail_end))
+            failed_calls.push((tc.tool_name, tc.url, fail_end))
             if tc.error_snippet.trim().to_owned() == "" {
               findings.push({
                 rule_id: "R05-EMPTY-ERR-SNIPPET",
@@ -576,15 +589,16 @@ fn audit_trajectories_with_options(
       }
     }
 
-    // R05: Task-level overall_status consistency (O(C) via per-URL max_success_start_ms)
+    // R05: Task-level overall_status consistency (O(C) via per-(tool_name, url) max_success_start_ms)
     // A failed call is considered recovered ONLY if a later valid success call targets
-    // the exact same non-empty URL with started_at >= failed.finished_at.
+    // the exact same tool_name and non-empty URL with started_at >= failed.finished_at.
     let mut has_unrecovered_failure = has_partial_call
     for fi = 0; fi < failed_calls.length(); fi = fi + 1 {
-      let (f_url, f_end_opt) = failed_calls[fi]
+      let (f_tool, f_url, f_end_opt) = failed_calls[fi]
       let mut recovered = false
       if f_url != "" {
-        match (f_end_opt, max_success_start_by_url.get(f_url)) {
+        let tkey = f_tool + "\u{0000}" + f_url
+        match (f_end_opt, max_success_start_by_target.get(tkey)) {
           (Some(f_end), Some(s_max)) => if s_max >= f_end { recovered = true }
           _ => ()
         }
