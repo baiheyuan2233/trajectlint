@@ -1,0 +1,7 @@
+import {
+  "baiheyuan2233/trajectlint" @tl,
+  "123123213weqw/moon_scrub" @scrub,
+  "moonbitstack/mooneval/traj",
+}
+
+pkgtype(kind: "executable")
