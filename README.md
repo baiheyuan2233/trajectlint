@@ -29,7 +29,18 @@ echo '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user
   - `moon_trace`：检测 `trace.spans` 对象内重复键（`MT-DUP-SPAN-KEY`）及跨行重复 `trace_id`。
   - `openhands`：叶值遍历，不声明通用重复键拦截。
   - `OTLP`：经 `JSON.parse` 投影，不声明预解析重复键拦截。
-- **运行环境与诚实边界**：声明 `Node.js >= 20`，本地已验证 **`Node v24.22.2`**（Node 20 运行时未本地验证）。`manifest.json` 仅为本地完整性自检表，不构成密码学签名。`GO` 仅针对被扫描数据；公开数据集 `OpenHands/openhands-feedback` 因缺时区/引用/投递字段，回答级追溯显式为 `unavailable`。
+### MoonBit 核心库严格发布入口与低层 API 边界
+
+直接安装 MoonBit 核心库时，**默认推荐调用严格发布入口**（与 `cli.mjs` / `audit_unified.mjs` 1:1 对齐：拒绝未知字段、脏标识符、非整数/越界 Int32 与同对象全部重复 JSON 键，返回 `Err` 且零原值回显）：
+
+| 场景 | 推荐严格发布 API（发布门禁） | 低层兼容 API（**不拒绝**未知字段/脏标识符） |
+| :--- | :--- | :--- |
+| 全量 JSONL | `audit_publishable_jsonl(jsonl)` | `audit_provenance_jsonl(jsonl, config~)` / `audit_jsonl(jsonl)` |
+| 单遍流式（默认，适合 stdin） | `ProvenanceStreamSession::new_publishable()` | `ProvenanceStreamSession::new(...)` |
+| 两遍流式（可重读，快照绑定） | `B2TwoPassSession::new_publishable()` | `B2TwoPassSession::new(...)` |
+| 已弃用低层构造器 | — | `ProvenanceStreamSession::new_with_known_dups`（无快照校验，计划 `v0.3.0` 移除） |
+
+- **运行环境与诚实边界**：声明 `Node.js >= 20`；CI 已配置 `ubuntu-latest` / `windows-latest` × **`20.19.5` / `22.22.2` / `24.22.2`** 精确补丁版本发行包验证矩阵（不暗示未测的其余 20.x 小版本全部覆盖）。`manifest.json` 仅为本地完整性自检表，不构成密码学签名。`GO` 仅针对被扫描数据；公开数据集 `OpenHands/openhands-feedback` 因缺时区/引用/投递字段，回答级追溯显式为 `unavailable`。
 - **失败退出码**：`0` = 最终 `GO`，`1` = `HOLD`（含隐私、因果、不确定边界及严格模式不可核验），`2` = 参数/输入结构/脏标识符/同对象重复键/快照篡改/IO 错误（独立发行包缺桥或坏桥绝不回退仓库 `_build/`）。
 - **外部采用边界**：`integration/consumer`、`integration/demo_60s`、`examples/consumer_ci` 与 `scripts/verify_standalone_mbt_consumer.mjs` 均为**自建消费验证**；当前独立第三方维护者采用数为 **`0`**。
 
@@ -160,23 +171,22 @@ node scripts/run_moon_trace_eval.mjs
 node scripts/eval_pipeline.mjs
 ```
 
-### 当前验收摘要（单一事实源：[`docs/acceptance-manifest.json`](docs/acceptance-manifest.json)）
+### 当前验收方案（单一事实源：[`docs/acceptance-plan.json`](docs/acceptance-plan.json)）
 
-当前全部套件计数、工具链版本、已知例外与未运行项以自动生成的 [`docs/acceptance-manifest.json`](docs/acceptance-manifest.json) 为准（避免文档手工数字漂移）。关键摘要如下：
+仓库不再签入自带自引用 SHA 的静态“已通过”清单。请使用证据驱动生成器运行并输出到 `_build/acceptance/acceptance-manifest.json`（空目录或未跑套件一律标 `not_run` 且 `overall_ok: false`；失败/截断/过期 SHA 一律标 `failed`）：
 
-- **MoonBit 核心测试**：**72/72**（`wasm-gc` / `js` / `wasm` × debug & `--release` 6 组；含全部解码重复 JSON 键拒绝、B2 快照绑定与流式撤销）。
-- **Node CLI 与统一入口一致性**：`cli.test.mjs` **11/11**；`verify_parity.mjs` **290/290**（`cli.mjs` 与 `audit_unified.mjs` 共享 `trajectlint_validate.mjs`，源码与解压发行包在 `commonjs`/`module`/`none`、stdin/文件、无效 UTF-8、`--redact` 零写盘与缺桥下完全一致）。
-- **流式等价与压力测试**：`verify_stream_diff.mjs`、`verify_b2_diff.mjs`、`verify_stress_equiv.mjs` **14/14**（Full / B1 / B2 字段与排序后告警多重集完全一致；显式声明流式与全量间 `findings` 顺序不承诺稳定）。
-- **外部回归与适配器**：`verify_external.mjs` **13/13**（8 组 `review/*.mjs` **106/108**，仅 `R02`/`R03` 声明保守误伤，0 残留 0 回显）；`integration/moon_trace` **80/80**；`integration/openhands` **80/80**；`verify_eval_pipeline.mjs` **4/4**。
-- **独立消费与离线包**：`verify_cli_bundle.mjs`（**36** 跨父项目矩阵 + **5** 篡改 + **3** 零仓库 quickstart）；`verify_standalone_mbt_consumer.mjs`（仓外临时 `moon.work` 跑通 `FULL/B1/B2 = GO,HOLD,ERR`，`js` & `wasm-gc`）。
-- **性能与规模曲线（统一 `after_JSON_parse` 终点，未舍入比值判门槛）**：10k 四对平衡基准见 [`docs/bench-a9761f8-summary.json`](docs/bench-a9761f8-summary.json)（`B1`: **`-10.66%` / `-43.75% RSS` 4/4 对**；`B2`: **`+4.17%` / `-49.85% RSS` 4/4 对**；并完整披露 `full` RSS 波动范围）；`1k/10k/50k` 资源曲线见 [`docs/scale-curve-summary.json`](docs/scale-curve-summary.json)（50k 行最高 `142 MiB`）。
-- **OpenHands 公开数据（`0..31` + `32..63`，MIT，零原文入库）**：
-  - 命中复核样本：冻结 **128** 条（61 + 67）；未变更负样本：冻结 **v1 120** 条 + 新增零空层 **v2 120** 条（[`docs/openhands-negative-manifest-v2.json`](docs/openhands-negative-manifest-v2.json)，19 层全非零，UTF-8 字节层覆盖率 `24.29%/17.37% → 100%/100%`；**v1 与 v2 不可直接相加**）。
-  - 跨语言编号校验：`verify_openhands_leaf_order.mjs`（0 偏差）；`verify_openhands_review.mjs` **24/24**（含纯合成 HT 置信区间测试）。当前全部真实样本 **`confirmed_n=0, formal_precision=null, formal_fn_rate=null, recall=null`**，独立第三方采用 **`0`**。
+```sh
+node scripts/generate_acceptance_manifest.mjs --run --strict
+```
+
+核心覆盖范围（详见 [`docs/acceptance-plan.json`](docs/acceptance-plan.json)）：
+- **原生发布门禁与一致性**：`moon test`（6 组后端）、`verify_publishable_api.mjs`、`verify_parity.mjs`、`verify_standalone_mbt_consumer.mjs`（仓外解压库包 `FULL/B1/B2 = GO,HOLD,ERR`，`js` & `wasm-gc`）。
+- **流式等价、压力与规模门禁**：`verify_stream_diff.mjs`、`verify_b2_diff.mjs`、`verify_stress_equiv.mjs`（显式声明流式与全量间 `findings` 顺序不承诺稳定）、`verify_scale_curve_gate.mjs`（18 点精确 `p0_count` / `dup_call_p0` / `unverifiable_citations` / `citation_conserved` 门禁；`bench_scale_curve.mjs` 默认写入 `_build/bench/` 不污染 `docs/`）。
+- **OpenHands 统计边界**：冻结 **128** 条命中表 + **v1 120**（零入样层**禁止**全总体估计）+ **v2 120**（19 层全非零，1 个重叠叶值 / 239 个不同叶值，**不可拼接**）。非二元标签（`MIXED`/`UNCLEAR`/`OUT_OF_SCOPE`）出现时正式指标一律 `null`；有限总体区间采用 Bonferroni 精确超几何 95% 同时区间（全净 `ci[1] > 0`，绝非退化 `[0,0]`）；分母明确命名为“未变更字段中的泄漏比例”（不可当作经典 FNR 或推算召回率）。全部真实样本保持 **`confirmed_n=0, formal_precision=null, unchanged_leak_rate=null, recall=null`**。
 - **两类独立发行归档（严格分离）**：
   - **纯 MoonBit 核心库归档**（Mooncakes 候选，零外部依赖）：`_build/publish/baiheyuan2233-trajectlint-0.2.0.zip`
-  - **独立本地离线 CLI 归档**（**不在** Mooncakes 包内）：`_build/publish/trajectlint-cli-0.2.0.zip`（含 `cli.mjs`、`audit_unified.mjs`、`trajectlint_validate.mjs`、三座 `.mjs` 桥及 `examples/*.jsonl`）
-- **明确未运行 / 待人工事项**：Windows Native（缺 MSVC，Linux Native 由 CI `native-ubuntu` 覆盖）、Node 20 运行时、Mooncakes 正式发布与无 `moon.work` 注册表安装、人工双人复核、独立第三方采用与个人申报书。
+  - **独立本地离线 CLI 归档**（**不在** Mooncakes 包内）：`_build/publish/trajectlint-cli-0.2.0.zip`
+- **明确未运行 / 待人工事项**：Windows Native（缺 MSVC，Linux Native 由 CI `native-ubuntu` 覆盖）、Mooncakes 正式发布与无 `moon.work` 注册表安装、人工双人复核、独立第三方采用（Group D = `0`）与个人申报书。
 
 ### 历史记录（带日期快照，不再作为当前数字）
 

@@ -257,7 +257,13 @@ pub(all) struct ProvenanceConfig {
 - **1k / 10k / 50k 规模与重复率资源曲线（预算 `1,536 MiB`，详见 [`docs/scale-curve-summary.json`](scale-curve-summary.json)）**：
   - 50,000 行：`B1` 为 `1,697..1,718 ms / 140.8..142.0 MiB`；`B2` 为 `1,927..1,976 ms / 137.9..138.8 MiB`。`max_findings=2000` 严格限制报告内存，同时保留精确 `p0_count`（5% 重复 `4,995`，20% 重复 `19,980`）。
 
-### 5.5 剩余已知限制
+### 5.5 响应 `review-c434dbf`：纯 MoonBit 发布门禁 API 与规模曲线门禁
+
+- **原生严格发布 API（[`publish.mbt`](../publish.mbt)）**：`audit_publishable_jsonl`、`ProvenanceStreamSession::new_publishable` 与 `B2TwoPassSession::new_publishable` 将字段白名单、Int32 范围、`content`/`extracted_full_text` 互斥、全部解码重复 JSON 键拒绝与标识符隐私校验（零原值回显）直接下沉到纯 MoonBit 层，同时保留原有低层 API 兼容性。
+- **规模负载区分**：`light` 曲线每行仅 `1` 个调用（`50k` 行 = `50k` 调用），而 `10k` 四对平衡基准每行 `6` 个调用（`10k` 行 = `60k` 调用），两者**不可直接按行数对比**；同结构 `multi6`（6 调用/行）对比由 `node scripts/bench_scale_curve.mjs --profile multi6 --rows 1000,10000 --dups 0,5 --out _build/bench/scale-multi6.json` 输出。
+- **18 点精确门禁**：`--verify` 逐点校验 `total_calls`、`verdict`、`p0_count = d*(2*(N/100)-1)`、`dup_call_p0 = d*((N/100)-1)`、`unverifiable_citations = d*(N/100)`、`citation_conserved`、`findings_returned = min(p0, 2000)` 与 `maxRSS_KiB <= 1,536 MiB`（含最后一块与 `finish()` 后采样）。默认输出至 `_build/bench/scale-curve.json`，不再污染 `docs/`。
+
+### 5.6 剩余已知限制
 
 - 仅验证**调用存在性、可用时间、执行模式与重试恢复链**，不验证语义支持关系或事实真伪。
 - `parse_provenance_trajectory_json` 目前会二次调用 `@json.parse`（一次经 `parse_trajectory_json`，一次提取增量字段），解析仍为 $O(N)$ 但存在约 2× 常数开销，后续可合并为单次 AST 解析。
