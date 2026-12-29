@@ -14,8 +14,10 @@
       "upstream_repo": "https://github.com/guo-dong-123/moon-trace",
       "upstream_version": "0.1.3",
       "upstream_license": "MIT",
-      "sha256": "e64dc4031a9198f650f635f36cba52f304d4fb3935c3b7298c964dcc518cb153",
-      "size_bytes": 30208,
+      "sha256": "89aa89d048c2caa012556d7c663aee86bf8431a4c06d72555c3213ea47fe2ff0",
+      "size_bytes": 30176,
+      "original_windows_crlf_sha256": "e64dc4031a9198f650f635f36cba52f304d4fb3935c3b7298c964dcc518cb153",
+      "original_windows_crlf_size_bytes": 30208,
       "traces": 32,
       "spans": 64
     },

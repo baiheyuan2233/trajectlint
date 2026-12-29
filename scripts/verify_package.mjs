@@ -1,6 +1,6 @@
 import {spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 
@@ -51,16 +51,24 @@ function run(cmd, args, cwd) {
 }
 
 function unzipArchive(zipPath, destDir) {
+  // 1. Prefer `tar -xf` (bsdtar on Windows 10+/Server 2022+ & macOS; handles zip reliably)
   if (process.platform === 'win32') {
-    run(
+    const tar = spawnSync('tar', ['-xf', zipPath, '-C', destDir], {encoding: 'utf8'})
+    if (!tar.error && tar.status === 0 && existsSync(join(destDir, 'moon.mod'))) return
+    const ps = spawnSync(
       'powershell',
-      ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`],
-      process.cwd(),
+      [
+        '-NoProfile',
+        '-Command',
+        `$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+      ],
+      {encoding: 'utf8'},
     )
-    return
+    if (!ps.error && ps.status === 0 && existsSync(join(destDir, 'moon.mod'))) return
+    throw new Error(`Failed to unpack ${zipPath}: tar=${tar.stderr || tar.status}, ps=${ps.stderr || ps.status}, entries=${readdirSync(destDir).join(',')}`)
   }
   const py = spawnSync('python3', ['-m', 'zipfile', '-e', zipPath, destDir], {encoding: 'utf8'})
-  if (!py.error && py.status === 0) return
+  if (!py.error && py.status === 0 && existsSync(join(destDir, 'moon.mod'))) return
   run('unzip', ['-q', '-o', zipPath, '-d', destDir], process.cwd())
 }
 

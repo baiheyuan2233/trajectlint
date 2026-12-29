@@ -19,10 +19,10 @@ function runNodeJson(scriptArgs) {
 
 const manifest = JSON.parse(readFileSync('docs/eval-manifest.json', 'utf8'))
 
-// Verify frozen Group A fixture hash
+// Verify frozen Group A fixture hash (LF-normalized so Windows autocrlf and Unix checkouts match byte-for-byte)
 const groupAFixture = manifest.groups.A_real_lib_synthetic_input.fixture
-const groupABytes = readFileSync(groupAFixture)
-const groupASha = createHash('sha256').update(groupABytes).digest('hex')
+const groupARaw = readFileSync(groupAFixture, 'utf8').replace(/\r\n/g, '\n')
+const groupASha = createHash('sha256').update(Buffer.from(groupARaw, 'utf8')).digest('hex')
 if (groupASha !== manifest.groups.A_real_lib_synthetic_input.sha256) {
   throw new Error(`Group A fixture SHA256 mismatch: expected ${manifest.groups.A_real_lib_synthetic_input.sha256}, got ${groupASha}`)
 }
