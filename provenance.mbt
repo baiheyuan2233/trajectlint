@@ -164,6 +164,7 @@ priv struct IndexedCall {
   finish_ms : Int64?
   avail_ms : Int64?
   is_valid_success : Bool
+  lifecycle_invalid : Bool
   execution_mode : CallExecutionMode
   delivered_at : String
 }
@@ -763,9 +764,11 @@ pub fn audit_provenance_trajectories(
           Err(_) => None
         }
         // Unified delivery timestamp validation across Sync, Async, and Unspecified modes
+        let mut lifecycle_invalid = false
         let avail_ms : Int64? = if delivered_at != "" {
           match parse_iso8601_ms(delivered_at) {
             Err(_) => {
+              lifecycle_invalid = true
               prov_findings.push({
                 rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
                 severity: P0Critical,
@@ -779,6 +782,7 @@ pub fn audit_provenance_trajectories(
               match finish_ms {
                 Some(f_ms) =>
                   if d_ms < f_ms {
+                    lifecycle_invalid = true
                     prov_findings.push({
                       rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
                       severity: P0Critical,
@@ -789,6 +793,7 @@ pub fn audit_provenance_trajectories(
                     None
                   } else {
                     if execution_mode is Sync && config.strict_provenance {
+                      lifecycle_invalid = true
                       prov_findings.push({
                         rule_id: "R08-INVALID-ASYNC-LIFECYCLE",
                         severity: P0Critical,
@@ -819,6 +824,7 @@ pub fn audit_provenance_trajectories(
           finish_ms,
           avail_ms,
           is_valid_success,
+          lifecycle_invalid,
           execution_mode,
           delivered_at,
         }
@@ -1265,6 +1271,16 @@ pub fn audit_provenance_trajectories(
                       ic.turn_pos.to_string() +
                       " than assistant turn " +
                       turn_pos.to_string(),
+                    })
+                  } else if ic.lifecycle_invalid {
+                    // Lifecycle violation already emitted at Pass 1; do not count citation as verified.
+                    failed_citations = failed_citations + 1
+                    citation_results.push({
+                      turn_pos,
+                      citation_pos: cit_pos,
+                      call_pos: ref_pos,
+                      status: Failed("R08-INVALID-ASYNC-LIFECYCLE"),
+                      skew_ms: 0L,
                     })
                   } else {
                     if delta > 0L {

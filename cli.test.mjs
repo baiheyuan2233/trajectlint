@@ -294,3 +294,69 @@ test('CLI --provenance-strict catches cross-turn future evidence and refuses wri
   assert.equal(report.before.provenance.failed_citations, 1)
   assert.equal(report.before.provenance.verified_citations, 1)
 })
+
+test('review-28dfc2e: 12 new boundary, timezone, lifecycle, batch, and empty-ID provenance cases', t => {
+  const dir = mkdtempSync(join(tmpdir(),'trajectlint-new12-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const ts = n => '2026-12-29T10:00:' + String(n).padStart(2, '0') + 'Z'
+  function base() {
+    const pair = (i, n) => [
+      {role: 'user', timestamp: ts(n), content: 'Read paper'},
+      {
+        role: 'assistant',
+        timestamp: ts(n + 5),
+        content: 'Based on evidence',
+        citations: [{call_ids: ['call_' + i]}],
+        tool_calls: [{
+          call_id: 'call_' + i,
+          tool_name: 'http_fetch',
+          url: 'https://docs.invalid/' + i,
+          status: 'success',
+          started_at: ts(n + 1),
+          finished_at: ts(n + 3),
+          http_status: 200,
+          content: 'Long enough original evidence for the retrieved document. '.repeat(6) + i,
+        }],
+      },
+    ]
+    return {id: 'fixture', turns: [...pair(1, 0), ...pair(2, 10)]}
+  }
+
+  const cases = [
+    ['equal-answer', (a, b, c) => Object.assign(c, {execution_mode: 'async', delivered_at: ts(5)}), {exit: 0, verdict: 'GO', disk: true, tot: 2, ver: 2, unv: 0, fail: 0, rules: []}],
+    ['equal-finish', (a, b, c) => { c.delivered_at = ts(3) }, {exit: 0, verdict: 'GO', disk: true, tot: 2, ver: 2, unv: 0, fail: 0, rules: []}],
+    ['one-ms-late', (a, b, c) => { c.delivered_at = ts(5).replace('Z', '.001Z') }, {exit: 1, verdict: 'HOLD', disk: false, tot: 2, ver: 1, unv: 0, fail: 1, rules: ['R08-FUTURE-EVIDENCE']}],
+    ['offset-equal', (a, b, c) => { c.delivered_at = '2026-12-29T18:00:05+08:00' }, {exit: 0, verdict: 'GO', disk: true, tot: 2, ver: 2, unv: 0, fail: 0, rules: []}],
+    ['explicit-sync-equal', (a, b, c) => Object.assign(c, {execution_mode: 'sync', delivered_at: ts(3)}), {exit: 1, verdict: 'HOLD', disk: false, tot: 2, ver: 1, unv: 0, fail: 1, rules: ['R08-INVALID-ASYNC-LIFECYCLE']}],
+    ['cycle-self', (a, b, c) => { c.retry_of = c.call_id }, {exit: 1, verdict: 'HOLD', disk: false, tot: 2, ver: 2, unv: 0, fail: 0, rules: ['R08-RETRY-CYCLE']}],
+    ['short-reference', (a, b) => { delete b.citations; b.cited_call_ids = ['call_1'] }, {exit: 0, verdict: 'GO', disk: true, tot: 2, ver: 2, unv: 0, fail: 0, rules: []}],
+    ['blank-id', (a, b, c) => { c.call_id = ''; a.citations[0].call_ids = [''] }, {exit: 2, disk: false}],
+    ['space-id', (a, b, c) => { c.call_id = '   '; a.citations[0].call_ids = ['   '] }, {exit: 2, disk: false}],
+    ['batch-missing', (a, b, c, d, r) => [r, {id: 'other', turns: [r.turns[0]]}], {exit: 1, verdict: 'HOLD', disk: false, tot: 2, ver: 2, unv: 0, fail: 0, rules: ['R08-UNVERIFIABLE-EVIDENCE']}],
+    ['batch-isolated', (a, b, c, d, r) => [r, JSON.parse(JSON.stringify(r).replaceAll('call_1', 'other1').replaceAll('call_2', 'other2').replace('fixture', 'other'))], {exit: 0, verdict: 'GO', disk: true, tot: 4, ver: 4, unv: 0, fail: 0, rules: []}],
+    ['no-answer-alone', (a, b, c, d, r) => { r.turns.length = 1 }, {exit: 1, verdict: 'HOLD', disk: false, tot: 0, ver: 0, unv: 0, fail: 0, rules: ['R08-UNVERIFIABLE-EVIDENCE']}],
+  ]
+
+  for (const [name, mutate, exp] of cases) {
+    let row = base()
+    const a = row.turns[1], b = row.turns[3]
+    const ret = mutate(a, b, a.tool_calls[0], b.tool_calls[0], row)
+    if (Array.isArray(ret)) row = ret
+    const dest = join(dir, name + '.jsonl')
+    const input = (Array.isArray(row) ? row : [row]).map(v => JSON.stringify(v)).join('\n')
+    const p = spawnSync(process.execPath, ['cli.mjs', '--provenance-strict', '-', '--redact', dest], {input, encoding: 'utf8'})
+    assert.equal(p.status, exp.exit, `${name}: expected exit ${exp.exit}, got ${p.status} (${p.stdout}${p.stderr})`)
+    assert.equal(existsSync(dest), exp.disk, `${name}: disk existence mismatch`)
+    if (exp.exit !== 2) {
+      const report = JSON.parse(p.stdout)
+      assert.equal(report.verdict, exp.verdict, `${name}: verdict mismatch`)
+      const prov = report.before.provenance
+      assert.equal(prov.total_citations, exp.tot, `${name}: total_citations`)
+      assert.equal(prov.verified_citations, exp.ver, `${name}: verified_citations`)
+      assert.equal(prov.unverifiable_citations, exp.unv, `${name}: unverifiable_citations`)
+      assert.equal(prov.failed_citations, exp.fail, `${name}: failed_citations`)
+      assert.equal(prov.verified_citations + prov.unverifiable_citations + prov.failed_citations, prov.total_citations, `${name}: three-state sum`)
+      assert.deepEqual(report.before.findings.map(f => f.rule_id), exp.rules, `${name}: rules`)
+    }
+  }
+})

@@ -578,3 +578,148 @@ test "review-e77b927: no-answer not_applicable, duplicate-id ambiguity, distinct
     Err(e) => fail(e)
   }
 }
+
+///|
+test "review-28dfc2e: explicit-sync-equal counts invalid lifecycle citation as failed, not verified" {
+  let strict = @trajectlint.ProvenanceConfig::strict()
+  let raw =
+    #|{"id":"sync_eq","turns":[{"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"Read"},{"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"A","citations":[{"call_ids":["call_1"]}],"tool_calls":[{"call_id":"call_1","tool_name":"http_fetch","url":"https://docs.invalid/1","status":"success","execution_mode":"sync","started_at":"2026-12-29T10:00:01Z","finished_at":"2026-12-29T10:00:03Z","delivered_at":"2026-12-29T10:00:03Z","http_status":200,"content":"Synthetic document one exceeding sixty-four UTF-8 bytes cleanly for lifecycle accounting test."}]},{"role":"user","timestamp":"2026-12-29T10:00:10Z","content":"Read B"},{"role":"assistant","timestamp":"2026-12-29T10:00:15Z","content":"B","citations":[{"call_ids":["call_2"]}],"tool_calls":[{"call_id":"call_2","tool_name":"http_fetch","url":"https://docs.invalid/2","status":"success","started_at":"2026-12-29T10:00:11Z","finished_at":"2026-12-29T10:00:13Z","http_status":200,"content":"Synthetic document two exceeding sixty-four UTF-8 bytes cleanly for lifecycle accounting test."}]}]}
+  match @trajectlint.audit_provenance_jsonl(raw, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_eq(rep.summary.total_citations, 2)
+      assert_eq(rep.summary.verified_citations, 1)
+      assert_eq(rep.summary.unverifiable_citations, 0)
+      assert_eq(rep.summary.failed_citations, 1)
+      assert_eq(
+        rep.summary.verified_citations +
+        rep.summary.unverifiable_citations +
+        rep.summary.failed_citations,
+        rep.summary.total_citations,
+      )
+      let mut saw_life = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-INVALID-ASYNC-LIFECYCLE" {
+          saw_life = true
+        }
+      }
+      assert_true(saw_life)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "review-28dfc2e: timezone offset equality, 1ms late, self cycle, and batch isolation" {
+  let strict = @trajectlint.ProvenanceConfig::strict()
+  let body = "Synthetic document body exceeding sixty-four UTF-8 bytes cleanly for boundary testing."
+
+  // offset-equal (+08:00 equivalent to Z) -> GO, verified=2
+  let offset_eq = "{\"id\":\"off\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"A\",\"citations\":[{\"call_ids\":[\"c1\"]}],\"tool_calls\":[{\"call_id\":\"c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"delivered_at\":\"2026-12-29T18:00:05+08:00\",\"http_status\":200,\"content\":\"" +
+    body +
+    "\"}]},{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:10Z\",\"content\":\"Read B\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:15Z\",\"content\":\"B\",\"citations\":[{\"call_ids\":[\"c2\"]}],\"tool_calls\":[{\"call_id\":\"c2\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/2\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:11Z\",\"finished_at\":\"2026-12-29T10:00:13Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "2\"}]}]}"
+  match @trajectlint.audit_provenance_jsonl(offset_eq, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+      assert_eq(rep.summary.verified_citations, 2)
+      assert_eq(rep.summary.failed_citations, 0)
+    }
+    Err(e) => fail(e)
+  }
+
+  // one-ms-late -> HOLD, verified=1, failed=1
+  let one_ms = "{\"id\":\"1ms\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"A\",\"citations\":[{\"call_ids\":[\"c1\"]}],\"tool_calls\":[{\"call_id\":\"c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"delivered_at\":\"2026-12-29T10:00:05.001Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "\"}]},{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:10Z\",\"content\":\"Read B\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:15Z\",\"content\":\"B\",\"citations\":[{\"call_ids\":[\"c2\"]}],\"tool_calls\":[{\"call_id\":\"c2\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/2\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:11Z\",\"finished_at\":\"2026-12-29T10:00:13Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "2\"}]}]}"
+  match @trajectlint.audit_provenance_jsonl(one_ms, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      assert_eq(rep.summary.verified_citations, 1)
+      assert_eq(rep.summary.failed_citations, 1)
+    }
+    Err(e) => fail(e)
+  }
+
+  // cycle-self -> HOLD (R08-RETRY-CYCLE)
+  let self_cyc = "{\"id\":\"sc\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"A\",\"citations\":[{\"call_ids\":[\"c1\"]}],\"tool_calls\":[{\"call_id\":\"c1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"retry_of\":\"c1\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "\"}]}]}"
+  match @trajectlint.audit_provenance_jsonl(self_cyc, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+      let mut saw_cyc = false
+      for i = 0; i < rep.findings.length(); i = i + 1 {
+        if rep.findings[i].rule_id == "R08-RETRY-CYCLE" {
+          saw_cyc = true
+        }
+      }
+      assert_true(saw_cyc)
+    }
+    Err(e) => fail(e)
+  }
+
+  // batch-missing -> HOLD; batch-isolated -> GO, verified=2
+  let t1 = "{\"id\":\"b1\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"A\",\"citations\":[{\"call_ids\":[\"bc1\"]}],\"tool_calls\":[{\"call_id\":\"bc1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/1\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "\"}]}]}"
+  let t2_missing = "{\"id\":\"b2\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"}]}"
+  let t2_ok = "{\"id\":\"b2\",\"turns\":[{\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"Read\"},{\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:05Z\",\"content\":\"A\",\"citations\":[{\"call_ids\":[\"bc2\"]}],\"tool_calls\":[{\"call_id\":\"bc2\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/2\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"http_status\":200,\"content\":\"" +
+    body +
+    "2\"}]}]}"
+  match
+    @trajectlint.audit_provenance_jsonl(t1 + "\n" + t2_missing, config=strict) {
+    Ok(rep) => assert_eq(rep.verdict, @trajectlint.Verdict::Hold)
+    Err(e) => fail(e)
+  }
+  match @trajectlint.audit_provenance_jsonl(t1 + "\n" + t2_ok, config=strict) {
+    Ok(rep) => {
+      assert_eq(rep.verdict, @trajectlint.Verdict::Go)
+      assert_eq(rep.summary.verified_citations, 2)
+    }
+    Err(e) => fail(e)
+  }
+}
+
+///|
+test "minimal new-API provenance consumer covers Unspecified, AmbiguousDuplicateCallId, and not_applicable" {
+  fn describe_mode(m : @trajectlint.CallExecutionMode) -> String {
+    match m {
+      Sync => "sync"
+      Async => "async"
+      Unspecified => "unspecified"
+    }
+  }
+  fn is_dup_reason(r : @trajectlint.UnverifiableReason) -> Bool {
+    match r {
+      AmbiguousDuplicateCallId => true
+      MissingAnswerCitations
+      | MissingAnswerTimestamp
+      | MissingCallTimestamp
+      | MissingDeliveryTimestamp
+      | AmbiguousRetryTarget
+      | UnscopedLegacyRef => false
+    }
+  }
+  assert_eq(describe_mode(Sync), "sync")
+  assert_eq(describe_mode(Async), "async")
+  assert_eq(describe_mode(Unspecified), "unspecified")
+  assert_true(is_dup_reason(AmbiguousDuplicateCallId))
+  assert_false(is_dup_reason(MissingAnswerCitations))
+
+  let s : @trajectlint.AnswerProvenanceSummary = {
+    total_assistant_turns: 0,
+    turns_with_citations: 0,
+    turns_missing_citations: 0,
+    total_citations: 0,
+    verified_citations: 0,
+    unverifiable_citations: 0,
+    failed_citations: 0,
+    clock_skew_tolerated_count: 0,
+    not_applicable: true,
+  }
+  assert_true(s.not_applicable)
+}
