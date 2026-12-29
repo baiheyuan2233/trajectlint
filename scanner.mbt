@@ -1,10 +1,9 @@
 ///|
 /// Exact UTF-8 byte length of a MoonBit String (handles ASCII, CJK, and surrogate pairs).
 pub fn utf8_byte_len(s : String) -> Int32 {
-  let chars = s.to_array()
   let mut bytes = 0
-  for i = 0; i < chars.length(); i = i + 1 {
-    let cp = chars[i].to_int()
+  for ch in s {
+    let cp = ch.to_int()
     if cp <= 0x7F {
       bytes = bytes + 1
     } else if cp <= 0x7FF {
@@ -23,9 +22,8 @@ pub fn utf8_byte_len(s : String) -> Int32 {
 pub fn content_fingerprint(s : String) -> String {
   let mut hash : UInt64 = 14695981039346656037UL
   let prime : UInt64 = 1099511628211UL
-  let chars = s.to_array()
-  for i = 0; i < chars.length(); i = i + 1 {
-    let cp = chars[i].to_int().to_uint64()
+  for ch in s {
+    let cp = ch.to_int().to_uint64()
     hash = (hash ^ (cp & 0xFFUL)) * prime
     if cp > 0xFFUL {
       hash = (hash ^ ((cp >> 8) & 0xFFUL)) * prime
@@ -34,26 +32,46 @@ pub fn content_fingerprint(s : String) -> String {
       hash = (hash ^ ((cp >> 16) & 0xFFUL)) * prime
     }
   }
-  let hex_chars = "0123456789abcdef".to_array()
   let buf = StringBuilder()
   for shift = 60; shift >= 0; shift = shift - 4 {
     let nibble = ((hash >> shift) & 0xFUL).to_int()
-    buf.write_char(hex_chars[nibble])
+    let c = if nibble < 10 {
+      Int32::unsafe_to_char(48 + nibble)
+    } else {
+      Int32::unsafe_to_char(87 + nibble)
+    }
+    buf.write_char(c)
   }
   buf.to_string()
 }
 
 ///|
+/// Zero-allocation fast path when `s` contains no ASCII uppercase letters ('A'..'Z').
 fn to_ascii_lower(s : String) -> String {
-  let chars = s.to_array()
-  let buf = StringBuilder()
-  for i = 0; i < chars.length(); i = i + 1 {
-    let c = chars[i]
-    if c >= 'A' && c <= 'Z' {
-      buf.write_char(Int32::unsafe_to_char(c.to_int() + 32))
-    } else {
-      buf.write_char(c)
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 65 && cu <= 90 {
+      break
     }
+    i = i + 1
+  }
+  if i == n {
+    return s
+  }
+  let buf = StringBuilder()
+  if i > 0 {
+    buf.write_string(s[0:i].to_owned())
+  }
+  while i < n {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 65 && cu <= 90 {
+      buf.write_char(Int32::unsafe_to_char(cu + 32))
+    } else {
+      buf.write_char(Int32::unsafe_to_char(cu))
+    }
+    i = i + 1
   }
   buf.to_string()
 }
@@ -1501,36 +1519,52 @@ pub fn find_email_leaks(
 }
 
 ///|
+fn has_truncation_marker_lower(lower : String) -> Bool {
+  lower.contains("[...truncated") ||
+  lower.contains("...truncated") ||
+  lower.contains("[truncated]") ||
+  lower.contains("content truncated")
+}
+
+///|
 /// Detect content truncation markers (e.g. `[...truncated at 7500 chars...]`).
 pub fn has_truncation_marker(text : String) -> Bool {
-  contains_ci(text, "[...truncated") ||
-  contains_ci(text, "...truncated") ||
-  contains_ci(text, "[truncated]") ||
-  contains_ci(text, "content truncated")
+  has_truncation_marker_lower(to_ascii_lower(text))
+}
+
+///|
+fn has_nav_chrome_lower(lower : String) -> Bool {
+  let head = if lower.length() > 400 { lower[0:400].to_owned() } else { lower }
+  head.contains("skip to main content") ||
+  head.contains("toggle navigation") ||
+  head.contains("skip to content")
 }
 
 ///|
 /// Detect common navigation chrome / sidebar pollution in extracted web text.
 pub fn has_nav_chrome_pollution(text : String) -> Bool {
-  let head_len = if text.length() > 400 { 400 } else { text.length() }
-  let head = chars_slice(text.to_array(), 0, head_len)
-  contains_ci(head, "Skip to main content") ||
-  contains_ci(head, "Toggle navigation") ||
-  contains_ci(head, "Skip to content")
+  let head = if text.length() > 400 { text[0:400].to_owned() } else { text }
+  has_nav_chrome_lower(to_ascii_lower(head))
+}
+
+///|
+fn is_spa_or_challenge_shell_lower(lower : String) -> Bool {
+  lower.contains("enable javascript and cookies to continue") ||
+  lower.contains("just a moment...") ||
+  lower.contains("you need to enable javascript to run this app")
 }
 
 ///|
 /// Detect JS-challenge / empty SPA shell responses mislabeled as full documents.
 pub fn is_spa_or_challenge_shell(text : String) -> Bool {
-  contains_ci(text, "Enable JavaScript and cookies to continue") ||
-  contains_ci(text, "Just a moment...") ||
-  contains_ci(text, "You need to enable JavaScript to run this app")
+  is_spa_or_challenge_shell_lower(to_ascii_lower(text))
 }
 
 ///|
 /// Detect artificial multi-turn "coaching" phrases where an agent prompts the user
 /// to ask scripted follow-ups to pad turn counts.
 pub fn find_coaching_phrases(text : String) -> Array[String] {
+  let lower = to_ascii_lower(text)
   let phrases = [
     "还差最后一句收尾", "你可以问我一句", "第 1/4 轮已完成",
     "第 2/4 轮已完成", "第 3/4 轮已完成", "继续追问下一句就行",
@@ -1539,7 +1573,7 @@ pub fn find_coaching_phrases(text : String) -> Array[String] {
   ]
   let hits : Array[String] = []
   for i = 0; i < phrases.length(); i = i + 1 {
-    if contains_ci(text, phrases[i]) {
+    if lower.contains(phrases[i]) {
       hits.push(phrases[i])
     }
   }

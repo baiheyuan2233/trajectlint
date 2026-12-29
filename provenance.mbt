@@ -398,7 +398,9 @@ fn is_valid_success_body(
   if actual_bytes < min_valid_content_bytes {
     return false
   }
-  if has_truncation_marker(tc.content) || is_spa_or_challenge_shell(tc.content) {
+  let lower_body = to_ascii_lower(tc.content)
+  if has_truncation_marker_lower(lower_body) ||
+    is_spa_or_challenge_shell_lower(lower_body) {
     return false
   }
   true

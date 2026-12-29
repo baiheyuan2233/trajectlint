@@ -91,3 +91,34 @@ test "package spelling inside credentials must still trigger" {
     "sk-learn and [REDACTED_SECRET]",
   )
 }
+
+///|
+test "single-pass ASCII lower helpers handle non-ASCII, mixed case, short-circuit, and long bodies" {
+  assert_true(
+    @trajectlint.has_truncation_marker("prefix [...TrUnCaTeD at 7500...]"),
+  )
+  assert_true(
+    @trajectlint.has_truncation_marker("中文前缀 CONTENT TRUNCATED 后缀"),
+  )
+  assert_true(
+    @trajectlint.is_spa_or_challenge_shell(
+      "🚀 EnAbLe JaVaScRiPt AnD cOoKiEs To CoNtInUe",
+    ),
+  )
+  assert_true(
+    @trajectlint.has_nav_chrome_pollution("  SkIp To MaIn CoNtEnT header"),
+  )
+  assert_false(
+    @trajectlint.has_nav_chrome_pollution(
+      "X".repeat(420) + " Skip to main content",
+    ),
+  )
+  let long_clean = "a".repeat(2048) + " 中文内容🚀 " + "b".repeat(2048)
+  assert_false(@trajectlint.has_truncation_marker(long_clean))
+  assert_false(@trajectlint.is_spa_or_challenge_shell(long_clean))
+  assert_eq(@trajectlint.find_coaching_phrases("Please ASK ME THIS NEXT!"), [
+    "ask me this next",
+  ])
+  assert_eq(@trajectlint.utf8_byte_len("A中🚀"), 8)
+  assert_eq(@trajectlint.content_fingerprint("abc").length(), 16)
+}

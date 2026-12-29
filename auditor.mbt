@@ -403,7 +403,8 @@ fn audit_single_trajectory_base(
               " B); likely SPA shell or empty page",
             })
           }
-          if has_truncation_marker(tc.content) {
+          let lower_body = to_ascii_lower(tc.content)
+          if has_truncation_marker_lower(lower_body) {
             is_valid_doc = false
             findings.push({
               rule_id: "R04-TRUNCATED",
@@ -413,7 +414,7 @@ fn audit_single_trajectory_base(
               message: "Extracted document contains hard truncation marker",
             })
           }
-          if has_nav_chrome_pollution(tc.content) {
+          if has_nav_chrome_lower(lower_body) {
             findings.push({
               rule_id: "R04-NAV-CHROME",
               severity: P1Warning,
@@ -422,7 +423,7 @@ fn audit_single_trajectory_base(
               message: "Extracted body starts with navigation chrome",
             })
           }
-          if is_spa_or_challenge_shell(tc.content) {
+          if is_spa_or_challenge_shell_lower(lower_body) {
             is_valid_doc = false
             findings.push({
               rule_id: "R04-SPA-SHELL",

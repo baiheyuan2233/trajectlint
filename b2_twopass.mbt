@@ -54,6 +54,7 @@ fn ExactBucketSet::insert_with_hash(
 
 ///|
 /// Update dual 64-bit streaming snapshot digest (128-bit combined) over raw UTF-16 code units.
+/// Uses native 32-bit FNV-1a/mix lanes packed into two UInt64 values so JS avoids emulated 64-bit mul.
 fn snapshot_hash_update(
   s : String,
   len : Int64,
@@ -61,14 +62,21 @@ fn snapshot_hash_update(
   h2 : UInt64,
 ) -> (Int64, UInt64, UInt64) {
   let n = s.length()
-  let mut nh1 = h1
-  let mut nh2 = h2
+  let mut a : UInt32 = (h1 & 0xFFFFFFFFUL).to_uint()
+  let mut b : UInt32 = (h1 >> 32).to_uint()
+  let mut c : UInt32 = (h2 & 0xFFFFFFFFUL).to_uint()
+  let mut d : UInt32 = (h2 >> 32).to_uint()
+  let base = len.to_int().reinterpret_as_uint()
   for i = 0; i < n; i = i + 1 {
-    let cu = s.code_unit_at(i).to_int().to_uint64()
-    nh1 = (nh1 ^ cu) * 1099511628211UL
-    nh2 = (nh2 ^ (cu + 0x9E3779B97F4A7C15UL)) * 0xBF58476D1CE4E5B9UL
-    nh2 = nh2 ^ (nh2 >> 29)
+    let cu = s.code_unit_at(i).to_uint()
+    let pos = base + i.reinterpret_as_uint()
+    a = (a ^ cu) * 16777619U
+    b = (b ^ (cu + pos)) * 2246822519U
+    c = (c ^ ((cu << 5) | (cu >> 11))) * 3266489917U
+    d = (d ^ (cu ^ 0x9E37U)) * 668265263U
   }
+  let nh1 = a.to_uint64() | (b.to_uint64() << 32)
+  let nh2 = c.to_uint64() | (d.to_uint64() << 32)
   (len + n.to_int64(), nh1, nh2)
 }
 
