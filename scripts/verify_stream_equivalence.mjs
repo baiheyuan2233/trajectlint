@@ -1,8 +1,13 @@
 import {spawnSync} from 'node:child_process'
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
-import {audit_provenance, stream_begin, stream_feed, stream_finish} from '../_build/js/release/build/cmd/bridge/bridge.js'
+import {join, resolve} from 'node:path'
+import {pathToFileURL} from 'node:url'
+
+const relBridge = resolve('_build/js/release/build/cmd/bridge/bridge.js')
+const dbgBridge = resolve('_build/js/debug/build/cmd/bridge/bridge.js')
+const bridgePath = existsSync(relBridge) ? relBridge : dbgBridge
+const {audit_provenance, stream_begin, stream_feed, stream_finish} = await import(pathToFileURL(bridgePath))
 
 // Equivalence & edge-case verification for ProvenanceStreamSession + CLI `--stream`.
 const assert = (c, m) => { if (!c) { console.error('STREAM_EQUIV FAILED:', m); process.exit(1) } }

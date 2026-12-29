@@ -57,6 +57,7 @@ jobs:
       - name: build JS bridge & run demo
         run: |
           moon build --target js
+          moon build --target js --release
           moon run cmd/main --target js
 
       - name: Node CLI integration tests

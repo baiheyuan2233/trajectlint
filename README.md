@@ -138,7 +138,7 @@ node scripts/eval_pipeline.mjs
 
 ### 当前验证摘要（基于 `v0.2.0` 工作树）
 
-- **MoonBit 核心测试**：**65/65** 通过（含默认组织域名邮箱拦截与显式豁免单测；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
+- **MoonBit 核心测试**：**67/67** 通过（含默认组织域名邮箱拦截与显式豁免单测、流式会话跨批重复 `call_id` 撤销单测；`wasm-gc` / `js` / `wasm`，debug 与 `--release` 共 6 组）。
 - **Node CLI 集成测试** (`cli.test.mjs`)：**11/11** 通过（含 `review-28dfc2e` 新增 12 例时间边界/时区/生命周期/批次/空 ID 断言及 `--provenance-strict` 跨轮未来证据阻断）。
 - **60 秒对照演示**：
   - 独立 JS CLI (`node scripts/demo_60s.mjs`)：5 拍全部断言通过（明确标注仅使用本地 `trajectlint redact` 指定字段检查与步骤名对照，不冒充外部库调用）。

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto'
-import {readFileSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 
@@ -7,7 +7,10 @@ import {pathToFileURL} from 'node:url'
 // Outputs ZERO raw third-party text (only 1-based leaf index, field name, auto placeholder category, stratum_n, sample_n).
 // Auto categories reflect newly added `[REDACTED_*]` placeholders, NOT human-confirmed labels.
 
-const {redact} = await import(pathToFileURL(resolve('_build/js/release/build/cmd/bridge/bridge.js')))
+const relBridge = resolve('_build/js/release/build/cmd/bridge/bridge.js')
+const dbgBridge = resolve('_build/js/debug/build/cmd/bridge/bridge.js')
+const bridgePath = existsSync(relBridge) ? relBridge : dbgBridge
+const {redact} = await import(pathToFileURL(bridgePath))
 const rows = JSON.parse(readFileSync(0, 'utf8'))
 const stats = {events: 0, scanned: 0, bytes: 0, changed: 0, rows_changed: 0, non_idempotent: 0, groups: {}, fields: {}, sample: []}
 const strata = new Map()
