@@ -1,10 +1,19 @@
 ///|
 /// Pure MoonBit offline adapter for `guo-dong-123/moon-trace@0.1.3` JSON/JSONL exports.
 /// - Strictly read-only: never writes back raw exports.
+/// - Preserves JSON key-value context for `metadata` and unknown extension subtrees
+///   by reusing `trajectlint` core sensitive-key grammar (`scan_secrets_unified`).
+/// - Rejects empty input, unknown/missing status, missing start_time_ms, malformed
+///   `error_message`/`events`, unknown extension fields, multi-root, and duplicate
+///   `trace_id` from ever receiving `publishable: true`.
+/// - Marks `Running`, missing `end_time_ms`, and `Skipped` explicitly and blocks
+///   unattended publishing (`publishable: false`).
+/// - Verifies real bijective scoped-ID mapping `(trace_idx, trace_id, span_id) <-> scoped_id`
+///   without hardcoded zero counters.
 /// - Never fabricates answer-level citations from `parent_id`, span order, or `output`.
-/// - Projects `(traj_idx, trace_id, span_id)` to deterministic scoped IDs so
-///   cross-trace reuse of local span IDs (`span_1`, `span_2`) causes 0 false duplicates.
-/// - Never echoes raw `trace_id`, `span_id`, or secret values in findings/JSON reports.
+/// - Provides explicit `audit_moon_trace_with_sidecar(trace_jsonl, sidecar_json)` binding
+///   real Trace spans to sidecar claims/citations.
+/// - Never echoes raw `trace_id`, `span_id`, `claim_id`, metadata keys, or secret values.
 
 ///|
 #derive(Eq)
@@ -21,8 +30,7 @@ pub(all) struct MoonTraceFinding {
 pub(all) struct MoonTraceEvent {
   timestamp_ms : Int64?
   name : String
-  data_strings : Array[String]
-  has_non_string_data : Bool
+  raw_json : Json
 }
 
 ///|
@@ -39,11 +47,14 @@ pub(all) struct MoonTraceSpan {
   end_time_ms : Int64?
   duration_ms : Int64?
   status : String
-  input_str : String
-  output_str : String
-  error_message : String
-  metadata : Array[(String, String)]
-  events : Array[MoonTraceEvent]
+  input_json : Json?
+  output_json : Json?
+  error_message_json : Json?
+  metadata_json : Json?
+  events_raw : Array[Json]
+  events_malformed : Bool
+  error_message_malformed : Bool
+  extension_fields : Array[(String, Json)]
 }
 
 ///|
@@ -56,11 +67,14 @@ pub(all) struct MoonTraceRecord {
   end_time_ms : Int64?
   spans : Array[MoonTraceSpan]
   dup_span_keys : Int32
+  extension_fields : Array[(String, Json)]
 }
 
 ///|
 pub(all) struct MoonTracePrivacyStats {
   mut strings_scanned : Int32
+  mut utf8_bytes_scanned : Int32
+  mut skipped_utf8_bytes : Int32
   mut ip_leaks : Int32
   mut email_leaks : Int32
   mut example_emails_observed : Int32
@@ -76,18 +90,32 @@ pub(all) struct MoonTracePrivacyStats {
 }
 
 ///|
+pub(all) struct ScopedMappingStats {
+  unique_scoped_ids : Int32
+  scoped_id_collisions : Int32
+  cross_trace_local_id_reuses : Int32
+  within_trace_dup_span_ids : Int32
+  dup_trace_ids : Int32
+  reverse_mapping_verified : Bool
+}
+
+///|
 pub(all) struct MoonTraceBatchReport {
   traces : Int32
   spans : Int32
   unique_trace_ids : Int32
   unique_local_span_ids : Int32
   false_cross_trace_dups : Int32
+  scoped_mapping : ScopedMappingStats
   root_spans : Int32
   tool_spans : Int32
   generic_spans : Int32
+  multi_root_spans : Int32
   running_spans : Int32
   skipped_spans : Int32
   missing_end_spans : Int32
+  incomplete_spans : Int32
+  unknown_extension_fields : Int32
   delta_0ms : Int32
   delta_1ms : Int32
   delta_other : Int32
@@ -95,10 +123,22 @@ pub(all) struct MoonTraceBatchReport {
   structure_verdict : String // "GO" | "HOLD"
   privacy_verdict : String // "GO" | "HOLD"
   overall_verdict : String // "GO" | "HOLD"
+  action : String // "read_only_audit"
   publishable : Bool
   answer_provenance_status : String // "unavailable"
   answer_provenance_not_applicable : Bool
   privacy : MoonTracePrivacyStats
+  findings : Array[MoonTraceFinding]
+}
+
+///|
+pub(all) struct PairedAuditReport {
+  verdict : String // "GO" | "HOLD"
+  verified_citations : Int32
+  failed_citations : Int32
+  unverifiable_citations : Int32
+  total_citations : Int32
+  bound_trace_idx : Int32
   findings : Array[MoonTraceFinding]
 }
 
@@ -137,6 +177,45 @@ fn json_escape(s : String) -> String {
 }
 
 ///|
+/// Serialize a Json value deterministically into valid RFC 8259 JSON text
+/// so core `scan_secrets_unified` preserves exact key-value context.
+fn json_to_rfc8259(val : Json) -> String {
+  match val {
+    Null => "null"
+    True => "true"
+    False => "false"
+    Number(n, ..) => n.to_string()
+    String(s) => "\"" + json_escape(s) + "\""
+    Array(arr) => {
+      let b = StringBuilder()
+      b.write_char('[')
+      for i = 0; i < arr.length(); i = i + 1 {
+        if i > 0 {
+          b.write_char(',')
+        }
+        b.write_string(json_to_rfc8259(arr[i]))
+      }
+      b.write_char(']')
+      b.to_string()
+    }
+    Object(obj) => {
+      let b = StringBuilder()
+      b.write_char('{')
+      let mut first = true
+      for k, v in obj {
+        if !first {
+          b.write_char(',')
+        }
+        first = false
+        b.write_string("\"" + json_escape(k) + "\":" + json_to_rfc8259(v))
+      }
+      b.write_char('}')
+      b.to_string()
+    }
+  }
+}
+
+///|
 fn is_all_digits(s : String) -> Bool {
   let chars = s.to_array()
   if chars.length() == 0 {
@@ -170,7 +249,7 @@ fn parse_uint64_decimal(s : String) -> Int64? {
 
 ///|
 /// Parse a non-negative finite millisecond timestamp from JSON number or digit-only string.
-/// NEVER substitutes current wall-clock time.
+/// Returns `(value_opt, is_invalid_type_or_range)`. NEVER substitutes current wall-clock time.
 fn parse_ms_field(obj : Map[String, Json], key : String) -> (Int64?, Bool) {
   match obj.get(key) {
     None => (None, false)
@@ -196,27 +275,34 @@ fn parse_ms_field(obj : Map[String, Json], key : String) -> (Int64?, Bool) {
 }
 
 ///|
-fn collect_json_strings(
-  val : Json,
-  out : Array[String],
-  field_label : String,
-  skipped : Map[String, Int32],
-) -> Unit {
-  match val {
-    String(s) => out.push(s)
-    Array(arr) =>
-      for i = 0; i < arr.length(); i = i + 1 {
-        collect_json_strings(arr[i], out, field_label, skipped)
-      }
-    Object(obj) =>
-      for k, v in obj {
-        out.push(k)
-        collect_json_strings(v, out, field_label, skipped)
-      }
-    Null => ()
-    Number(_, ..) => inc_map(skipped, field_label + ":number")
-    True | False => inc_map(skipped, field_label + ":bool")
-  }
+fn is_valid_trace_key(k : String) -> Bool {
+  k == "id" ||
+  k == "root_span_id" ||
+  k == "start_time_ms" ||
+  k == "end_time_ms" ||
+  k == "spans"
+}
+
+///|
+fn is_valid_span_key(k : String) -> Bool {
+  k == "id" ||
+  k == "parent_id" ||
+  k == "trace_id" ||
+  k == "name" ||
+  k == "start_time_ms" ||
+  k == "end_time_ms" ||
+  k == "duration_ms" ||
+  k == "input" ||
+  k == "output" ||
+  k == "status" ||
+  k == "error_message" ||
+  k == "metadata" ||
+  k == "events"
+}
+
+///|
+fn is_valid_span_status(s : String) -> Bool {
+  s == "Ok" || s == "Error" || s == "Running" || s == "Skipped"
 }
 
 ///|
@@ -225,7 +311,6 @@ fn collect_json_strings(
 fn count_duplicate_span_keys(raw : String) -> Int32 {
   let chars = raw.to_array()
   let n = chars.length()
-  // Find `"spans"` key at depth 1
   let mut i = 0
   let mut depth = 0
   let mut in_spans_obj = false
@@ -340,6 +425,7 @@ fn scan_string_for_privacy(
     return
   }
   stats.strings_scanned = stats.strings_scanned + 1
+  stats.utf8_bytes_scanned = stats.utf8_bytes_scanned + @tl.utf8_byte_len(text)
 
   let ips = @tl.find_ipv4_leaks(text)
   if ips.length() > 0 {
@@ -372,7 +458,7 @@ fn scan_string_for_privacy(
     })
   }
 
-  // Separately count RFC 2606 example emails observed for transparent reporting (never misclassified as private leak)
+  // Separately count RFC 2606 example emails observed for transparent reporting
   let all_emails = @tl.find_email_leaks(text, allowed_domains=[])
   let example_count = all_emails.length() - strict_emails.length()
   if example_count > 0 {
@@ -426,6 +512,170 @@ fn scan_string_for_privacy(
 }
 
 ///|
+/// Scan a single key-value entry preserving RFC 8259 JSON context (`{"<key>": <val>}`)
+/// so core `scan_secrets_unified` detects sensitive keys (e.g. `metadata.api_key`) accurately
+/// without bare concatenation ambiguity, while also recursively scanning keys and string values.
+fn scan_json_kv_for_privacy(
+  stats : MoonTracePrivacyStats,
+  findings : Array[MoonTraceFinding],
+  trace_idx : Int32,
+  loc : String,
+  field_kind : String,
+  key : String,
+  val : Json,
+) -> Unit {
+  // 1. Key-value secret context check via valid RFC 8259 JSON object encoding
+  let kv_json = "{\"" + json_escape(key) + "\":" + json_to_rfc8259(val) + "}"
+  let kv_secrets = @tl.find_secret_leaks(kv_json)
+  let kv_uncertain = @tl.has_uncertain_redaction(kv_json)
+  if kv_secrets.length() > 0 {
+    stats.secret_leaks = stats.secret_leaks + kv_secrets.length()
+    for _i = 0; _i < kv_secrets.length(); _i = _i + 1 {
+      inc_map(stats.by_field_secret, field_kind)
+    }
+    findings.push({
+      rule_id: "R06-SECRET",
+      severity: "P0",
+      trace_idx,
+      location: loc,
+      message: "Sensitive key-value credential detected in Moon Trace object field",
+    })
+  }
+  if kv_uncertain {
+    stats.uncertain_redactions = stats.uncertain_redactions + 1
+    findings.push({
+      rule_id: "R06-UNCERTAIN-BOUNDARY",
+      severity: "P0",
+      trace_idx,
+      location: loc,
+      message: "Uncertain secret boundary in structured Moon Trace object field",
+    })
+  }
+  // 2. Scan key string itself for IP/email/path (avoid double counting key-value secret if already flagged)
+  scan_string_for_privacy(
+    stats,
+    findings,
+    trace_idx,
+    loc + ".key",
+    field_kind + "_key",
+    key,
+  )
+  // 3. Recursively scan value for IP/email/path/secrets inside nested strings/objects/arrays
+  scan_json_value_for_privacy(
+    stats,
+    findings,
+    trace_idx,
+    loc + ".value",
+    field_kind,
+    val,
+    kv_secrets.length() > 0,
+  )
+}
+
+///|
+fn scan_json_value_for_privacy(
+  stats : MoonTracePrivacyStats,
+  findings : Array[MoonTraceFinding],
+  trace_idx : Int32,
+  loc : String,
+  field_kind : String,
+  val : Json,
+  skip_direct_secret_if_kv_caught : Bool,
+) -> Unit {
+  match val {
+    Null | Number(_, ..) | True | False => ()
+    String(s) =>
+      if skip_direct_secret_if_kv_caught {
+        if s == "" {
+          return
+        }
+        stats.strings_scanned = stats.strings_scanned + 1
+        stats.utf8_bytes_scanned = stats.utf8_bytes_scanned +
+          @tl.utf8_byte_len(s)
+        let ips = @tl.find_ipv4_leaks(s)
+        if ips.length() > 0 {
+          stats.ip_leaks = stats.ip_leaks + ips.length()
+          for _i = 0; _i < ips.length(); _i = _i + 1 {
+            inc_map(stats.by_field_ip, field_kind)
+          }
+          findings.push({
+            rule_id: "R06-PII-IP",
+            severity: "P0",
+            trace_idx,
+            location: loc,
+            message: "Unredacted IPv4 address detected in Moon Trace field",
+          })
+        }
+        let strict_emails = @tl.find_email_leaks(s)
+        if strict_emails.length() > 0 {
+          stats.email_leaks = stats.email_leaks + strict_emails.length()
+          for _i = 0; _i < strict_emails.length(); _i = _i + 1 {
+            inc_map(stats.by_field_email, field_kind)
+          }
+          findings.push({
+            rule_id: "R06-PII-EMAIL",
+            severity: "P0",
+            trace_idx,
+            location: loc,
+            message: "Non-example email address detected in Moon Trace field",
+          })
+        }
+        let all_emails = @tl.find_email_leaks(s, allowed_domains=[])
+        let ex = all_emails.length() - strict_emails.length()
+        if ex > 0 {
+          stats.example_emails_observed = stats.example_emails_observed + ex
+          for _i = 0; _i < ex; _i = _i + 1 {
+            inc_map(stats.by_field_example_email, field_kind)
+          }
+        }
+        let paths = @tl.find_local_path_leaks(s)
+        if paths.length() > 0 {
+          stats.path_leaks = stats.path_leaks + paths.length()
+          for _i = 0; _i < paths.length(); _i = _i + 1 {
+            inc_map(stats.by_field_path, field_kind)
+          }
+          findings.push({
+            rule_id: "R06-PII-PATH",
+            severity: "P0",
+            trace_idx,
+            location: loc,
+            message: "Local filesystem path detected in Moon Trace field",
+          })
+        }
+      } else {
+        scan_string_for_privacy(stats, findings, trace_idx, loc, field_kind, s)
+      }
+    Array(arr) =>
+      for i = 0; i < arr.length(); i = i + 1 {
+        scan_json_value_for_privacy(
+          stats,
+          findings,
+          trace_idx,
+          loc + "[" + (i + 1).to_string() + "]",
+          field_kind,
+          arr[i],
+          false,
+        )
+      }
+    Object(obj) => {
+      let mut idx = 0
+      for k, v in obj {
+        idx = idx + 1
+        scan_json_kv_for_privacy(
+          stats,
+          findings,
+          trace_idx,
+          loc + ".entry[" + idx.to_string() + "]",
+          field_kind,
+          k,
+          v,
+        )
+      }
+    }
+  }
+}
+
+///|
 pub fn parse_moon_trace_line(
   line : String,
   trace_idx : Int32,
@@ -451,13 +701,18 @@ pub fn parse_moon_trace_line(
   if t_start_bad || t_end_bad {
     return Err("invalid trace timestamp field")
   }
+  let trace_ext : Array[(String, Json)] = []
+  for tk, tv in obj {
+    if !is_valid_trace_key(tk) {
+      trace_ext.push((tk, tv))
+    }
+  }
   let spans_obj = match obj.get("spans") {
     Some(Object(m)) => m
     _ => return Err("missing or non-object trace.spans")
   }
   let spans : Array[MoonTraceSpan] = []
   let mut seq = 0
-  let dummy_skipped : Map[String, Int32] = Map([])
   for map_key, span_json in spans_obj {
     seq = seq + 1
     let so = match span_json {
@@ -490,97 +745,36 @@ pub fn parse_moon_trace_line(
     }
     let status = match so.get("status") {
       Some(String(s)) => s
-      _ => ""
-    }
-    let input_str = match so.get("input") {
-      Some(String(s)) => s
       Some(Null) => ""
       None => ""
-      Some(other) => {
-        let tmp : Array[String] = []
-        collect_json_strings(other, tmp, "input", dummy_skipped)
-        let b = StringBuilder()
-        for i = 0; i < tmp.length(); i = i + 1 {
-          if i > 0 {
-            b.write_char('\n')
-          }
-          b.write_string(tmp[i])
-        }
-        b.to_string()
-      }
+      Some(_) => "__INVALID_TYPE__"
     }
-    let output_str = match so.get("output") {
-      Some(String(s)) => s
-      Some(Null) => ""
-      None => ""
-      Some(other) => {
-        let tmp : Array[String] = []
-        collect_json_strings(other, tmp, "output", dummy_skipped)
-        let b = StringBuilder()
-        for i = 0; i < tmp.length(); i = i + 1 {
-          if i > 0 {
-            b.write_char('\n')
-          }
-          b.write_string(tmp[i])
-        }
-        b.to_string()
-      }
+    let error_message_malformed = match so.get("error_message") {
+      None | Some(Null) | Some(String(_)) => false
+      Some(_) => true
     }
-    let error_message = match so.get("error_message") {
-      Some(String(s)) => s
-      _ => ""
-    }
-    let metadata : Array[(String, String)] = []
-    match so.get("metadata") {
-      Some(Object(mm)) =>
-        for mk, mv in mm {
-          match mv {
-            String(vs) => metadata.push((mk, vs))
-            _ => {
-              let tmp : Array[String] = []
-              collect_json_strings(mv, tmp, "metadata", dummy_skipped)
-              for ti = 0; ti < tmp.length(); ti = ti + 1 {
-                metadata.push((mk, tmp[ti]))
-              }
-            }
-          }
-        }
-      _ => ()
-    }
-    let events : Array[MoonTraceEvent] = []
+    let events_raw : Array[Json] = []
+    let mut events_malformed = false
     match so.get("events") {
+      None | Some(Null) => ()
       Some(Array(ea)) =>
         for ei = 0; ei < ea.length(); ei = ei + 1 {
+          events_raw.push(ea[ei])
           match ea[ei] {
-            Object(eo) => {
-              let (ev_ts, _) = parse_ms_field(eo, "timestamp_ms")
-              let ev_name = match eo.get("name") {
-                Some(String(s)) => s
-                _ => ""
-              }
-              let data_strings : Array[String] = []
-              let mut has_non_str = false
-              match eo.get("data") {
-                Some(String(ds)) => data_strings.push(ds)
-                Some(Null) | None => ()
-                Some(other) => {
-                  has_non_str = true
-                  collect_json_strings(
-                    other, data_strings, "event_data", dummy_skipped,
-                  )
-                }
-              }
-              events.push({
-                timestamp_ms: ev_ts,
-                name: ev_name,
-                data_strings,
-                has_non_string_data: has_non_str,
-              })
-            }
-            _ => ()
+            Object(_) => ()
+            _ => events_malformed = true
           }
         }
-      _ => ()
+      Some(other) => {
+        events_malformed = true
+        events_raw.push(other)
+      }
+    }
+    let ext : Array[(String, Json)] = []
+    for sk, sv in so {
+      if !is_valid_span_key(sk) {
+        ext.push((sk, sv))
+      }
     }
     spans.push({
       map_key,
@@ -594,11 +788,14 @@ pub fn parse_moon_trace_line(
       end_time_ms: s_end,
       duration_ms: s_dur,
       status,
-      input_str,
-      output_str,
-      error_message,
-      metadata,
-      events,
+      input_json: so.get("input"),
+      output_json: so.get("output"),
+      error_message_json: so.get("error_message"),
+      metadata_json: so.get("metadata"),
+      events_raw,
+      events_malformed,
+      error_message_malformed,
+      extension_fields: ext,
     })
   }
   Ok({
@@ -609,6 +806,7 @@ pub fn parse_moon_trace_line(
     end_time_ms: t_end,
     spans,
     dup_span_keys: dup_keys,
+    extension_fields: trace_ext,
   })
 }
 
@@ -619,9 +817,14 @@ pub fn audit_moon_trace_jsonl(
   let lines = jsonl.split("\n").collect()
   let unique_trace_ids : Map[String, Bool] = Map([])
   let unique_local_span_ids : Map[String, Bool] = Map([])
+  let local_id_traces : Map[String, Map[String, Bool]] = Map([])
+  let scoped_to_origin : Map[String, (Int32, String, String)] = Map([])
+  let origin_to_scoped : Map[String, String] = Map([])
   let findings : Array[MoonTraceFinding] = []
   let privacy : MoonTracePrivacyStats = {
     strings_scanned: 0,
+    utf8_bytes_scanned: 0,
+    skipped_utf8_bytes: 0,
     ip_leaks: 0,
     email_leaks: 0,
     example_emails_observed: 0,
@@ -641,15 +844,22 @@ pub fn audit_moon_trace_jsonl(
   let mut root_spans = 0
   let mut tool_spans = 0
   let mut generic_spans = 0
+  let mut multi_root_spans = 0
   let mut running_spans = 0
   let mut skipped_spans = 0
   let mut missing_end_spans = 0
+  let mut incomplete_spans = 0
+  let mut unknown_extension_fields = 0
   let mut delta_0ms = 0
   let mut delta_1ms = 0
   let mut delta_other = 0
   let mut dup_span_keys = 0
+  let mut dup_trace_ids = 0
+  let mut within_trace_dup_span_ids = 0
+  let mut scoped_id_collisions = 0
   let mut has_struct_p0 = false
   let mut has_privacy_p0 = false
+  let mut has_policy_block = false
 
   for li = 0; li < lines.length(); li = li + 1 {
     let raw_line = lines[li].to_owned().trim().to_owned()
@@ -661,7 +871,22 @@ pub fn audit_moon_trace_jsonl(
       Ok(r) => r
       Err(e) => return Err("line " + (li + 1).to_string() + ": " + e)
     }
-    unique_trace_ids.set(rec.id, true)
+
+    // Duplicate trace_id detection across lines
+    if unique_trace_ids.contains(rec.id) {
+      dup_trace_ids = dup_trace_ids + 1
+      has_struct_p0 = true
+      findings.push({
+        rule_id: "MT-DUP-TRACE-ID",
+        severity: "P0",
+        trace_idx: rec.trace_idx,
+        location: "trace[" + rec.trace_idx.to_string() + "].id",
+        message: "Duplicate trace.id detected across input lines",
+      })
+    } else {
+      unique_trace_ids.set(rec.id, true)
+    }
+
     dup_span_keys = dup_span_keys + rec.dup_span_keys
     if rec.dup_span_keys > 0 {
       has_struct_p0 = true
@@ -674,6 +899,34 @@ pub fn audit_moon_trace_jsonl(
       })
     }
 
+    // Unknown extension fields on Trace
+    for ei = 0; ei < rec.extension_fields.length(); ei = ei + 1 {
+      let (ek, ev) = rec.extension_fields[ei]
+      unknown_extension_fields = unknown_extension_fields + 1
+      has_struct_p0 = true
+      let eloc = "trace[" +
+        rec.trace_idx.to_string() +
+        "].extension[" +
+        (ei + 1).to_string() +
+        "]"
+      findings.push({
+        rule_id: "MT-UNKNOWN-EXTENSION-FIELD",
+        severity: "P0",
+        trace_idx: rec.trace_idx,
+        location: eloc,
+        message: "Unknown extension field present on trace; scanned recursively and held from publishing",
+      })
+      scan_json_kv_for_privacy(
+        privacy,
+        findings,
+        rec.trace_idx,
+        eloc,
+        "extension",
+        ek,
+        ev,
+      )
+    }
+
     // Scan trace.id for privacy
     scan_string_for_privacy(
       privacy,
@@ -684,7 +937,17 @@ pub fn audit_moon_trace_jsonl(
       rec.id,
     )
 
-    // Trace-level clock skew check
+    // Trace-level start/end timestamp validation
+    if rec.start_time_ms is None {
+      has_struct_p0 = true
+      findings.push({
+        rule_id: "MT-MISSING-START",
+        severity: "P0",
+        trace_idx: rec.trace_idx,
+        location: "trace[" + rec.trace_idx.to_string() + "].start_time_ms",
+        message: "Trace is missing start_time_ms",
+      })
+    }
     match (rec.start_time_ms, rec.end_time_ms) {
       (Some(ts), Some(te)) =>
         if te < ts {
@@ -697,17 +960,53 @@ pub fn audit_moon_trace_jsonl(
             message: "Trace end_time_ms is earlier than start_time_ms",
           })
         }
+      (_, None) => {
+        has_policy_block = true
+        findings.push({
+          rule_id: "MT-MISSING-END",
+          severity: "P1",
+          trace_idx: rec.trace_idx,
+          location: "trace[" + rec.trace_idx.to_string() + "].end_time_ms",
+          message: "Trace is missing end_time_ms",
+        })
+      }
       _ => ()
     }
 
-    // Build per-trace span index (scoped to this trace only!)
+    // Per-trace span index (scoped to this trace only!)
     let span_by_id : Map[String, MoonTraceSpan] = Map([])
     let seen_local_dup : Map[String, Bool] = Map([])
     for si = 0; si < rec.spans.length(); si = si + 1 {
       let sp = rec.spans[si]
       span_count = span_count + 1
       unique_local_span_ids.set(sp.id, true)
+
+      // Track cross-trace local span_id reuse accurately
+      match local_id_traces.get(sp.id) {
+        Some(tmap) => tmap.set(rec.trace_idx.to_string() + ":" + rec.id, true)
+        None => {
+          let tmap : Map[String, Bool] = Map([])
+          tmap.set(rec.trace_idx.to_string() + ":" + rec.id, true)
+          local_id_traces.set(sp.id, tmap)
+        }
+      }
+
+      // Real bijective scoped-ID registration
+      let origin_key = rec.trace_idx.to_string() +
+        "\u{0000}" +
+        rec.id +
+        "\u{0000}" +
+        sp.id
+      if scoped_to_origin.contains(sp.scoped_id) ||
+        origin_to_scoped.contains(origin_key) {
+        scoped_id_collisions = scoped_id_collisions + 1
+      } else {
+        scoped_to_origin.set(sp.scoped_id, (rec.trace_idx, rec.id, sp.id))
+        origin_to_scoped.set(origin_key, sp.scoped_id)
+      }
+
       if span_by_id.contains(sp.id) {
+        within_trace_dup_span_ids = within_trace_dup_span_ids + 1
         if !seen_local_dup.contains(sp.id) {
           seen_local_dup.set(sp.id, true)
           has_struct_p0 = true
@@ -763,28 +1062,63 @@ pub fn audit_moon_trace_jsonl(
         })
       }
 
-      // Status checks
-      if sp.status == "Running" {
+      // Multi-root check
+      if sp.parent_id == "" && sp.id != rec.root_span_id {
+        multi_root_spans = multi_root_spans + 1
+        has_struct_p0 = true
+        findings.push({
+          rule_id: "MT-MULTIPLE-ROOTS",
+          severity: "P0",
+          trace_idx: rec.trace_idx,
+          location: sloc + ".parent_id",
+          message: "Multiple root spans detected (null/empty parent_id on non-root span)",
+        })
+      }
+
+      // Strict status validation
+      if !is_valid_span_status(sp.status) {
+        has_struct_p0 = true
+        findings.push({
+          rule_id: "MT-INVALID-STATUS",
+          severity: "P0",
+          trace_idx: rec.trace_idx,
+          location: sloc + ".status",
+          message: "Missing or invalid span status (expected Ok, Error, Running, or Skipped)",
+        })
+      } else if sp.status == "Running" {
         running_spans = running_spans + 1
+        incomplete_spans = incomplete_spans + 1
+        has_policy_block = true
         findings.push({
           rule_id: "MT-SPAN-RUNNING",
           severity: "P1",
           trace_idx: rec.trace_idx,
           location: sloc + ".status",
-          message: "Span status is Running (incomplete execution)",
+          message: "Span status is Running (incomplete execution; publishing blocked)",
         })
       } else if sp.status == "Skipped" {
         skipped_spans = skipped_spans + 1
+        has_policy_block = true
         findings.push({
           rule_id: "MT-SPAN-SKIPPED",
           severity: "P1",
           trace_idx: rec.trace_idx,
           location: sloc + ".status",
-          message: "Span status is Skipped",
+          message: "Span status is Skipped (incomplete coverage; publishing blocked)",
         })
       }
 
-      // Timestamp checks
+      // Span start/end timestamp checks
+      if sp.start_time_ms is None {
+        has_struct_p0 = true
+        findings.push({
+          rule_id: "MT-MISSING-START",
+          severity: "P0",
+          trace_idx: rec.trace_idx,
+          location: sloc + ".start_time_ms",
+          message: "Span is missing start_time_ms",
+        })
+      }
       match (sp.start_time_ms, sp.end_time_ms) {
         (Some(ss), Some(se)) =>
           if se < ss {
@@ -799,18 +1133,42 @@ pub fn audit_moon_trace_jsonl(
           }
         (_, None) => {
           missing_end_spans = missing_end_spans + 1
+          incomplete_spans = incomplete_spans + 1
+          has_policy_block = true
           findings.push({
             rule_id: "MT-MISSING-END",
             severity: "P1",
             trace_idx: rec.trace_idx,
             location: sloc + ".end_time_ms",
-            message: "Span is missing end_time_ms",
+            message: "Span is missing end_time_ms (incomplete execution; publishing blocked)",
           })
         }
         _ => ()
       }
 
-      // Read-only privacy audit across ALL span fields
+      // Malformed error_message & events checks
+      if sp.error_message_malformed {
+        has_struct_p0 = true
+        findings.push({
+          rule_id: "MT-MALFORMED-ERROR-MESSAGE",
+          severity: "P0",
+          trace_idx: rec.trace_idx,
+          location: sloc + ".error_message",
+          message: "error_message must be null or string; malformed subtree scanned recursively",
+        })
+      }
+      if sp.events_malformed {
+        has_struct_p0 = true
+        findings.push({
+          rule_id: "MT-MALFORMED-EVENTS",
+          severity: "P0",
+          trace_idx: rec.trace_idx,
+          location: sloc + ".events",
+          message: "events must be an array of objects; malformed subtree scanned recursively",
+        })
+      }
+
+      // Read-only privacy audit across ALL span fields preserving key-value JSON context
       scan_string_for_privacy(
         privacy,
         findings,
@@ -827,71 +1185,160 @@ pub fn audit_moon_trace_jsonl(
         "span_name",
         sp.name,
       )
-      scan_string_for_privacy(
-        privacy,
-        findings,
-        rec.trace_idx,
-        sloc + ".input",
-        "input",
-        sp.input_str,
-      )
-      scan_string_for_privacy(
-        privacy,
-        findings,
-        rec.trace_idx,
-        sloc + ".output",
-        "output",
-        sp.output_str,
-      )
-      scan_string_for_privacy(
-        privacy,
-        findings,
-        rec.trace_idx,
-        sloc + ".error_message",
-        "error_message",
-        sp.error_message,
-      )
-      for mi = 0; mi < sp.metadata.length(); mi = mi + 1 {
-        let (mk, mv) = sp.metadata[mi]
-        let mloc = sloc + ".metadata[" + (mi + 1).to_string() + "]"
-        scan_string_for_privacy(
-          privacy,
-          findings,
-          rec.trace_idx,
-          mloc + ".key",
-          "metadata_key",
-          mk,
-        )
-        scan_string_for_privacy(
-          privacy,
-          findings,
-          rec.trace_idx,
-          mloc + ".value",
-          "metadata_value",
-          mv,
-        )
-      }
-      for ei = 0; ei < sp.events.length(); ei = ei + 1 {
-        let ev = sp.events[ei]
-        let eloc = sloc + ".events[" + (ei + 1).to_string() + "]"
-        scan_string_for_privacy(
-          privacy,
-          findings,
-          rec.trace_idx,
-          eloc + ".name",
-          "event_name",
-          ev.name,
-        )
-        for di = 0; di < ev.data_strings.length(); di = di + 1 {
-          scan_string_for_privacy(
+      match sp.input_json {
+        Some(v) =>
+          scan_json_value_for_privacy(
             privacy,
             findings,
             rec.trace_idx,
-            eloc + ".data[" + (di + 1).to_string() + "]",
-            "event_data",
-            ev.data_strings[di],
+            sloc + ".input",
+            "input",
+            v,
+            false,
           )
+        None => ()
+      }
+      match sp.output_json {
+        Some(v) =>
+          scan_json_value_for_privacy(
+            privacy,
+            findings,
+            rec.trace_idx,
+            sloc + ".output",
+            "output",
+            v,
+            false,
+          )
+        None => ()
+      }
+      match sp.error_message_json {
+        Some(v) =>
+          scan_json_value_for_privacy(
+            privacy,
+            findings,
+            rec.trace_idx,
+            sloc + ".error_message",
+            "error_message",
+            v,
+            false,
+          )
+        None => ()
+      }
+      match sp.metadata_json {
+        Some(Object(mm)) => {
+          let mut mi = 0
+          for mk, mv in mm {
+            mi = mi + 1
+            scan_json_kv_for_privacy(
+              privacy,
+              findings,
+              rec.trace_idx,
+              sloc + ".metadata[" + mi.to_string() + "]",
+              "metadata",
+              mk,
+              mv,
+            )
+          }
         }
+        Some(other) =>
+          scan_json_value_for_privacy(
+            privacy,
+            findings,
+            rec.trace_idx,
+            sloc + ".metadata",
+            "metadata",
+            other,
+            false,
+          )
+        None => ()
+      }
+      for ei = 0; ei < sp.events_raw.length(); ei = ei + 1 {
+        let ev = sp.events_raw[ei]
+        let eloc = sloc + ".events[" + (ei + 1).to_string() + "]"
+        match ev {
+          Object(eo) => {
+            match eo.get("name") {
+              Some(v) =>
+                scan_json_value_for_privacy(
+                  privacy,
+                  findings,
+                  rec.trace_idx,
+                  eloc + ".name",
+                  "event_name",
+                  v,
+                  false,
+                )
+              None => ()
+            }
+            match eo.get("data") {
+              Some(v) =>
+                scan_json_value_for_privacy(
+                  privacy,
+                  findings,
+                  rec.trace_idx,
+                  eloc + ".data",
+                  "event_data",
+                  v,
+                  false,
+                )
+              None => ()
+            }
+            for ek, ev_val in eo {
+              if ek != "timestamp_ms" && ek != "name" && ek != "data" {
+                unknown_extension_fields = unknown_extension_fields + 1
+                has_struct_p0 = true
+                findings.push({
+                  rule_id: "MT-UNKNOWN-EXTENSION-FIELD",
+                  severity: "P0",
+                  trace_idx: rec.trace_idx,
+                  location: eloc + ".extension",
+                  message: "Unknown extension field present on span event; scanned recursively",
+                })
+                scan_json_kv_for_privacy(
+                  privacy,
+                  findings,
+                  rec.trace_idx,
+                  eloc + ".extension",
+                  "event_extension",
+                  ek,
+                  ev_val,
+                )
+              }
+            }
+          }
+          other =>
+            scan_json_value_for_privacy(
+              privacy,
+              findings,
+              rec.trace_idx,
+              eloc,
+              "event_malformed",
+              other,
+              false,
+            )
+        }
+      }
+      for ei = 0; ei < sp.extension_fields.length(); ei = ei + 1 {
+        let (ek, ev) = sp.extension_fields[ei]
+        unknown_extension_fields = unknown_extension_fields + 1
+        has_struct_p0 = true
+        let eloc = sloc + ".extension[" + (ei + 1).to_string() + "]"
+        findings.push({
+          rule_id: "MT-UNKNOWN-EXTENSION-FIELD",
+          severity: "P0",
+          trace_idx: rec.trace_idx,
+          location: eloc,
+          message: "Unknown extension field present on span; scanned recursively and held from publishing",
+        })
+        scan_json_kv_for_privacy(
+          privacy,
+          findings,
+          rec.trace_idx,
+          eloc,
+          "extension",
+          ek,
+          ev,
+        )
       }
     }
 
@@ -942,7 +1389,6 @@ pub fn audit_moon_trace_jsonl(
             message: "Span parent_id references a non-existent span in this trace",
           })
         } else {
-          // Walk parent chain to detect cycles
           let visited : Map[String, Bool] = Map([])
           let mut cur = sp.id
           let mut cycle = false
@@ -972,6 +1418,34 @@ pub fn audit_moon_trace_jsonl(
     }
   }
 
+  // Empty / whitespace-only input MUST NEVER be publishable
+  if trace_count == 0 {
+    has_struct_p0 = true
+    findings.push({
+      rule_id: "MT-EMPTY-DATASET",
+      severity: "P0",
+      trace_idx: 0,
+      location: "dataset",
+      message: "Input JSONL contains zero Moon Trace records",
+    })
+  }
+
+  // Compute real cross-trace local ID reuses and verify reverse bijective mapping
+  let mut cross_trace_reuses = 0
+  for _lid, tmap in local_id_traces {
+    if tmap.length() > 1 {
+      cross_trace_reuses = cross_trace_reuses + 1
+    }
+  }
+  let mut reverse_ok = scoped_id_collisions == 0
+  for scoped_id, orig in scoped_to_origin {
+    let okey = orig.0.to_string() + "\u{0000}" + orig.1 + "\u{0000}" + orig.2
+    match origin_to_scoped.get(okey) {
+      Some(s) => if s != scoped_id { reverse_ok = false }
+      None => reverse_ok = false
+    }
+  }
+
   if privacy.ip_leaks > 0 ||
     privacy.email_leaks > 0 ||
     privacy.path_leaks > 0 ||
@@ -982,21 +1456,37 @@ pub fn audit_moon_trace_jsonl(
 
   let struct_v = if has_struct_p0 { "HOLD" } else { "GO" }
   let priv_v = if has_privacy_p0 { "HOLD" } else { "GO" }
-  let overall_v = if has_struct_p0 || has_privacy_p0 { "HOLD" } else { "GO" }
-  let publishable = !has_struct_p0 && !has_privacy_p0
+  let publishable = trace_count > 0 &&
+    !has_struct_p0 &&
+    !has_privacy_p0 &&
+    !has_policy_block &&
+    privacy.skipped_utf8_bytes == 0 &&
+    reverse_ok
+  let overall_v = if publishable { "GO" } else { "HOLD" }
 
   Ok({
     traces: trace_count,
     spans: span_count,
     unique_trace_ids: unique_trace_ids.length(),
     unique_local_span_ids: unique_local_span_ids.length(),
-    false_cross_trace_dups: 0,
+    false_cross_trace_dups: scoped_id_collisions,
+    scoped_mapping: {
+      unique_scoped_ids: scoped_to_origin.length(),
+      scoped_id_collisions,
+      cross_trace_local_id_reuses: cross_trace_reuses,
+      within_trace_dup_span_ids,
+      dup_trace_ids,
+      reverse_mapping_verified: reverse_ok,
+    },
     root_spans,
     tool_spans,
     generic_spans,
+    multi_root_spans,
     running_spans,
     skipped_spans,
     missing_end_spans,
+    incomplete_spans,
+    unknown_extension_fields,
     delta_0ms,
     delta_1ms,
     delta_other,
@@ -1004,6 +1494,7 @@ pub fn audit_moon_trace_jsonl(
     structure_verdict: struct_v,
     privacy_verdict: priv_v,
     overall_verdict: overall_v,
+    action: "read_only_audit",
     publishable,
     answer_provenance_status: "unavailable",
     answer_provenance_not_applicable: true,
@@ -1013,11 +1504,384 @@ pub fn audit_moon_trace_jsonl(
 }
 
 ///|
-/// Explicit sidecar control: audit a Moon Trace paired with explicit user/assistant turns,
-/// explicit citations, and delivered_at timestamps via `trajectlint` strict provenance.
-/// Raw Moon Trace exports MUST NEVER synthesize this sidecar automatically.
+/// Real Trace + Sidecar binding verification:
+/// Requires BOTH the real Moon Trace JSONL and an explicit sidecar JSON:
+/// `{ "trace_id": "...", "turns": [{ "turn_index": 2, "role": "assistant", "timestamp": "...", "citations": [{ "claim_id": "...", "span_ids": ["span_2"], "role": "supporting" }] }], "span_bindings": [{ "span_id": "span_2", "expected_tool_name": "tool.fetch", "expected_end_time_ms": 123, "delivered_at": "..." }] }`
+/// Never fabricates facts and never resolves a same-named `span_id` from a different trace.
+pub fn audit_moon_trace_with_sidecar(
+  trace_jsonl : String,
+  sidecar_json : String,
+) -> Result[PairedAuditReport, String] {
+  let lines = trace_jsonl.split("\n").collect()
+  let traces : Array[MoonTraceRecord] = []
+  let trace_counts : Map[String, Int32] = Map([])
+  for li = 0; li < lines.length(); li = li + 1 {
+    let raw = lines[li].to_owned().trim().to_owned()
+    if raw == "" {
+      continue
+    }
+    let rec = match parse_moon_trace_line(raw, traces.length() + 1) {
+      Ok(r) => r
+      Err(e) => return Err("trace line " + (li + 1).to_string() + ": " + e)
+    }
+    inc_map(trace_counts, rec.id)
+    traces.push(rec)
+  }
+  let sc_json = @json.parse(sidecar_json) catch {
+    e => return Err("invalid sidecar JSON: " + e.to_string())
+  }
+  let sc_obj = match sc_json {
+    Object(m) => m
+    _ => return Err("sidecar must be a JSON object")
+  }
+  let want_trace_id = match sc_obj.get("trace_id") {
+    Some(String(s)) => s
+    _ => return Err("sidecar missing string trace_id")
+  }
+  let findings : Array[MoonTraceFinding] = []
+  let mut verified = 0
+  let mut failed = 0
+  let mut unverifiable = 0
+  let mut total = 0
+
+  let match_count = match trace_counts.get(want_trace_id) {
+    Some(c) => c
+    None => 0
+  }
+  if match_count == 0 {
+    findings.push({
+      rule_id: "PAIRED-TRACE-MISMATCH",
+      severity: "P0",
+      trace_idx: 0,
+      location: "sidecar.trace_id",
+      message: "Sidecar trace_id does not match any trace in provided Moon Trace input",
+    })
+    return Ok({
+      verdict: "HOLD",
+      verified_citations: 0,
+      failed_citations: 0,
+      unverifiable_citations: 0,
+      total_citations: 0,
+      bound_trace_idx: 0,
+      findings,
+    })
+  }
+  if match_count > 1 {
+    findings.push({
+      rule_id: "PAIRED-DUP-TRACE-ID",
+      severity: "P0",
+      trace_idx: 0,
+      location: "sidecar.trace_id",
+      message: "Duplicate trace.id in Moon Trace input makes sidecar binding ambiguous",
+    })
+    return Ok({
+      verdict: "HOLD",
+      verified_citations: 0,
+      failed_citations: 0,
+      unverifiable_citations: 0,
+      total_citations: 0,
+      bound_trace_idx: 0,
+      findings,
+    })
+  }
+
+  // Locate the single bound trace
+  let mut bound = traces[0]
+  for ti = 0; ti < traces.length(); ti = ti + 1 {
+    if traces[ti].id == want_trace_id {
+      bound = traces[ti]
+      break
+    }
+  }
+
+  // Index spans strictly inside bound trace and track duplicate span IDs
+  let span_by_id : Map[String, MoonTraceSpan] = Map([])
+  let dup_span_ids : Map[String, Bool] = Map([])
+  for si = 0; si < bound.spans.length(); si = si + 1 {
+    let sp = bound.spans[si]
+    if span_by_id.contains(sp.id) {
+      dup_span_ids.set(sp.id, true)
+    } else {
+      span_by_id.set(sp.id, sp)
+    }
+  }
+  if bound.dup_span_keys > 0 || dup_span_ids.length() > 0 {
+    findings.push({
+      rule_id: "PAIRED-DUP-SPAN-ID",
+      severity: "P0",
+      trace_idx: bound.trace_idx,
+      location: "trace[" + bound.trace_idx.to_string() + "].spans",
+      message: "Duplicate span key/id inside bound trace prevents unambiguous verification",
+    })
+  }
+
+  // Optional explicit span_bindings: tool name, expected_end_time_ms, delivered_at
+  let bind_tool : Map[String, String] = Map([])
+  let bind_end_ms : Map[String, Int64] = Map([])
+  let bind_deliv_ms : Map[String, Int64] = Map([])
+  match sc_obj.get("span_bindings") {
+    Some(Array(arr)) =>
+      for bi = 0; bi < arr.length(); bi = bi + 1 {
+        match arr[bi] {
+          Object(bo) => {
+            let sid = match bo.get("span_id") {
+              Some(String(s)) => s
+              _ => ""
+            }
+            if sid == "" {
+              continue
+            }
+            match bo.get("expected_tool_name") {
+              Some(String(tn)) => bind_tool.set(sid, tn)
+              _ => ()
+            }
+            let (exp_end, _) = parse_ms_field(bo, "expected_end_time_ms")
+            match exp_end {
+              Some(v) => bind_end_ms.set(sid, v)
+              None => ()
+            }
+            match bo.get("delivered_at") {
+              Some(String(ds)) =>
+                match @tl.parse_iso8601_ms(ds) {
+                  Ok(ms) => bind_deliv_ms.set(sid, ms)
+                  Err(_) =>
+                    findings.push({
+                      rule_id: "PAIRED-INVALID-DELIVERY",
+                      severity: "P0",
+                      trace_idx: bound.trace_idx,
+                      location: "span_bindings[" +
+                      (bi + 1).to_string() +
+                      "].delivered_at",
+                      message: "Invalid delivered_at timestamp in sidecar span binding",
+                    })
+                }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+
+  let turns = match sc_obj.get("turns") {
+    Some(Array(arr)) => arr
+    _ => return Err("sidecar missing turns array")
+  }
+  let mut assistant_turns = 0
+  for ti = 0; ti < turns.length(); ti = ti + 1 {
+    let to = match turns[ti] {
+      Object(m) => m
+      _ => continue
+    }
+    let role = match to.get("role") {
+      Some(String(s)) => s
+      _ => ""
+    }
+    if role != "assistant" {
+      continue
+    }
+    assistant_turns = assistant_turns + 1
+    let tloc = "turn[" + (ti + 1).to_string() + "]"
+    let ans_ms : Int64? = match to.get("timestamp") {
+      Some(String(ts)) =>
+        match @tl.parse_iso8601_ms(ts) {
+          Ok(ms) => Some(ms)
+          Err(_) => None
+        }
+      _ => None
+    }
+    let cits = match to.get("citations") {
+      Some(Array(ca)) => ca
+      _ => []
+    }
+    if cits.length() == 0 {
+      findings.push({
+        rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+        severity: "P0",
+        trace_idx: bound.trace_idx,
+        location: tloc,
+        message: "Assistant turn is missing explicit sidecar citations",
+      })
+      continue
+    }
+    for ci = 0; ci < cits.length(); ci = ci + 1 {
+      let co = match cits[ci] {
+        Object(m) => m
+        _ => continue
+      }
+      let cit_role = match co.get("role") {
+        Some(String(r)) => r
+        _ => "supporting"
+      }
+      let span_ids = match co.get("span_ids") {
+        Some(Array(sa)) => sa
+        _ => []
+      }
+      for si = 0; si < span_ids.length(); si = si + 1 {
+        total = total + 1
+        let cloc = tloc +
+          ".citations[" +
+          (ci + 1).to_string() +
+          "].span[" +
+          (si + 1).to_string() +
+          "]"
+        let target_sid = match span_ids[si] {
+          String(s) => s
+          _ => ""
+        }
+        if target_sid == "" || !span_by_id.contains(target_sid) {
+          failed = failed + 1
+          findings.push({
+            rule_id: "PAIRED-MISSING-SPAN",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: cloc,
+            message: "Cited span_id does not exist inside bound trace (never falls back to other traces)",
+          })
+          continue
+        }
+        if bound.dup_span_keys > 0 || dup_span_ids.contains(target_sid) {
+          unverifiable = unverifiable + 1
+          findings.push({
+            rule_id: "PAIRED-DUP-SPAN-ID",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: cloc,
+            message: "Cited span_id is ambiguous due to duplicate span key/id in bound trace",
+          })
+          continue
+        }
+        let sp = match span_by_id.get(target_sid) {
+          Some(v) => v
+          None => continue
+        }
+        let mut ok = true
+        match bind_tool.get(target_sid) {
+          Some(expected_tool) =>
+            if sp.name != expected_tool {
+              ok = false
+              findings.push({
+                rule_id: "PAIRED-TOOL-MISMATCH",
+                severity: "P0",
+                trace_idx: bound.trace_idx,
+                location: cloc,
+                message: "Bound span name does not match expected tool name in sidecar",
+              })
+            }
+          None => ()
+        }
+        match bind_end_ms.get(target_sid) {
+          Some(exp_end) =>
+            match sp.end_time_ms {
+              Some(actual_end) =>
+                if actual_end != exp_end {
+                  ok = false
+                  findings.push({
+                    rule_id: "PAIRED-TIME-MISMATCH",
+                    severity: "P0",
+                    trace_idx: bound.trace_idx,
+                    location: cloc,
+                    message: "Bound span end_time_ms differs from sidecar expected_end_time_ms",
+                  })
+                }
+              None => {
+                ok = false
+                findings.push({
+                  rule_id: "PAIRED-INCOMPLETE-OR-FAILED-SPAN",
+                  severity: "P0",
+                  trace_idx: bound.trace_idx,
+                  location: cloc,
+                  message: "Bound span is missing end_time_ms",
+                })
+              }
+            }
+          None => ()
+        }
+        if cit_role == "supporting" && sp.status != "Ok" {
+          ok = false
+          findings.push({
+            rule_id: "PAIRED-INCOMPLETE-OR-FAILED-SPAN",
+            severity: "P0",
+            trace_idx: bound.trace_idx,
+            location: cloc,
+            message: "Supporting citation points to non-Ok Moon Trace span",
+          })
+        }
+        match (ans_ms, sp.end_time_ms) {
+          (Some(a_ms), Some(e_ms)) => {
+            let avail_ms = match bind_deliv_ms.get(target_sid) {
+              Some(d_ms) => if d_ms > e_ms { d_ms } else { e_ms }
+              None => e_ms
+            }
+            if avail_ms > a_ms {
+              ok = false
+              let delta = avail_ms - a_ms
+              findings.push({
+                rule_id: "R08-FUTURE-EVIDENCE",
+                severity: "P0",
+                trace_idx: bound.trace_idx,
+                location: cloc,
+                message: "Future evidence violation: bound span became available " +
+                delta.to_string() +
+                " ms after assistant turn timestamp",
+              })
+            }
+          }
+          _ => {
+            ok = false
+            unverifiable = unverifiable + 1
+            findings.push({
+              rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+              severity: "P0",
+              trace_idx: bound.trace_idx,
+              location: cloc,
+              message: "Missing assistant or span end timestamp prevents causal verification",
+            })
+          }
+        }
+        if ok {
+          verified = verified + 1
+          // Avoid double-counting unverifiable if already added above
+        } else if ans_ms is Some(_) && sp.end_time_ms is Some(_) {
+          failed = failed + 1
+        }
+      }
+    }
+  }
+  if assistant_turns == 0 {
+    findings.push({
+      rule_id: "R08-UNVERIFIABLE-EVIDENCE",
+      severity: "P0",
+      trace_idx: bound.trace_idx,
+      location: "turns",
+      message: "Sidecar contains zero assistant turns",
+    })
+  }
+  let mut has_p0 = false
+  for i = 0; i < findings.length(); i = i + 1 {
+    if findings[i].severity == "P0" {
+      has_p0 = true
+      break
+    }
+  }
+  Ok({
+    verdict: if has_p0 {
+      "HOLD"
+    } else {
+      "GO"
+    },
+    verified_citations: verified,
+    failed_citations: failed,
+    unverifiable_citations: unverifiable,
+    total_citations: total,
+    bound_trace_idx: bound.trace_idx,
+    findings,
+  })
+}
 
 ///|
+/// Standalone provenance audit kept for backwards compatibility on self-contained JSONL.
 pub fn audit_sidecar_provenance(
   jsonl : String,
 ) -> Result[@tl.ProvenanceAuditReport, String] {
@@ -1046,6 +1910,52 @@ fn render_int_map(m : Map[String, Int32]) -> String {
 }
 
 ///|
+fn render_findings_json(findings : Array[MoonTraceFinding]) -> String {
+  let b = StringBuilder()
+  b.write_char('[')
+  for i = 0; i < findings.length(); i = i + 1 {
+    if i > 0 {
+      b.write_char(',')
+    }
+    let f = findings[i]
+    b.write_string(
+      "{\"rule_id\":\"" +
+      json_escape(f.rule_id) +
+      "\",\"severity\":\"" +
+      json_escape(f.severity) +
+      "\",\"trace_idx\":" +
+      f.trace_idx.to_string() +
+      ",\"location\":\"" +
+      json_escape(f.location) +
+      "\",\"message\":\"" +
+      json_escape(f.message) +
+      "\"}",
+    )
+  }
+  b.write_char(']')
+  b.to_string()
+}
+
+///|
+pub fn render_paired_report_json(rep : PairedAuditReport) -> String {
+  "{\"verdict\":\"" +
+  rep.verdict +
+  "\",\"bound_trace_idx\":" +
+  rep.bound_trace_idx.to_string() +
+  ",\"total_citations\":" +
+  rep.total_citations.to_string() +
+  ",\"verified_citations\":" +
+  rep.verified_citations.to_string() +
+  ",\"failed_citations\":" +
+  rep.failed_citations.to_string() +
+  ",\"unverifiable_citations\":" +
+  rep.unverifiable_citations.to_string() +
+  ",\"findings\":" +
+  render_findings_json(rep.findings) +
+  "}"
+}
+
+///|
 pub fn render_batch_report_json(rep : MoonTraceBatchReport) -> String {
   let b = StringBuilder()
   b.write_string("{")
@@ -1058,13 +1968,42 @@ pub fn render_batch_report_json(rep : MoonTraceBatchReport) -> String {
   b.write_string(
     ",\"false_cross_trace_dups\":" + rep.false_cross_trace_dups.to_string(),
   )
+  b.write_string(",\"scoped_mapping\":{")
+  b.write_string(
+    "\"unique_scoped_ids\":" + rep.scoped_mapping.unique_scoped_ids.to_string(),
+  )
+  b.write_string(
+    ",\"scoped_id_collisions\":" +
+    rep.scoped_mapping.scoped_id_collisions.to_string(),
+  )
+  b.write_string(
+    ",\"cross_trace_local_id_reuses\":" +
+    rep.scoped_mapping.cross_trace_local_id_reuses.to_string(),
+  )
+  b.write_string(
+    ",\"within_trace_dup_span_ids\":" +
+    rep.scoped_mapping.within_trace_dup_span_ids.to_string(),
+  )
+  b.write_string(
+    ",\"dup_trace_ids\":" + rep.scoped_mapping.dup_trace_ids.to_string(),
+  )
+  b.write_string(
+    ",\"reverse_mapping_verified\":" +
+    (if rep.scoped_mapping.reverse_mapping_verified { "true" } else { "false" }) +
+    "}",
+  )
   b.write_string(",\"span_kinds\":{")
   b.write_string("\"root\":" + rep.root_spans.to_string())
   b.write_string(",\"tool\":" + rep.tool_spans.to_string())
   b.write_string(",\"generic\":" + rep.generic_spans.to_string() + "}")
+  b.write_string(",\"multi_root_spans\":" + rep.multi_root_spans.to_string())
   b.write_string(",\"running_spans\":" + rep.running_spans.to_string())
   b.write_string(",\"skipped_spans\":" + rep.skipped_spans.to_string())
   b.write_string(",\"missing_end_spans\":" + rep.missing_end_spans.to_string())
+  b.write_string(",\"incomplete_spans\":" + rep.incomplete_spans.to_string())
+  b.write_string(
+    ",\"unknown_extension_fields\":" + rep.unknown_extension_fields.to_string(),
+  )
   b.write_string(",\"root_end_delta_ms\":{")
   b.write_string("\"0\":" + rep.delta_0ms.to_string())
   b.write_string(",\"1\":" + rep.delta_1ms.to_string())
@@ -1073,6 +2012,7 @@ pub fn render_batch_report_json(rep : MoonTraceBatchReport) -> String {
   b.write_string(",\"structure_verdict\":\"" + rep.structure_verdict + "\"")
   b.write_string(",\"privacy_verdict\":\"" + rep.privacy_verdict + "\"")
   b.write_string(",\"overall_verdict\":\"" + rep.overall_verdict + "\"")
+  b.write_string(",\"action\":\"" + rep.action + "\"")
   b.write_string(
     ",\"publishable\":" + (if rep.publishable { "true" } else { "false" }),
   )
@@ -1086,6 +2026,12 @@ pub fn render_batch_report_json(rep : MoonTraceBatchReport) -> String {
   b.write_string(",\"privacy\":{")
   b.write_string(
     "\"strings_scanned\":" + rep.privacy.strings_scanned.to_string(),
+  )
+  b.write_string(
+    ",\"utf8_bytes_scanned\":" + rep.privacy.utf8_bytes_scanned.to_string(),
+  )
+  b.write_string(
+    ",\"skipped_utf8_bytes\":" + rep.privacy.skipped_utf8_bytes.to_string(),
   )
   b.write_string(",\"ip_leaks\":" + rep.privacy.ip_leaks.to_string())
   b.write_string(",\"email_leaks\":" + rep.privacy.email_leaks.to_string())
@@ -1116,26 +2062,7 @@ pub fn render_batch_report_json(rep : MoonTraceBatchReport) -> String {
     ",\"skipped_fields\":" + render_int_map(rep.privacy.skipped_fields),
   )
   b.write_string("}")
-  b.write_string(",\"findings\":[")
-  for i = 0; i < rep.findings.length(); i = i + 1 {
-    if i > 0 {
-      b.write_char(',')
-    }
-    let f = rep.findings[i]
-    b.write_string(
-      "{\"rule_id\":\"" +
-      json_escape(f.rule_id) +
-      "\",\"severity\":\"" +
-      json_escape(f.severity) +
-      "\",\"trace_idx\":" +
-      f.trace_idx.to_string() +
-      ",\"location\":\"" +
-      json_escape(f.location) +
-      "\",\"message\":\"" +
-      json_escape(f.message) +
-      "\"}",
-    )
-  }
-  b.write_string("]}")
+  b.write_string(",\"findings\":" + render_findings_json(rep.findings))
+  b.write_string("}")
   b.to_string()
 }

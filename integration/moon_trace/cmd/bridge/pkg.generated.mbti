@@ -4,6 +4,8 @@ package "baiheyuan2233/trajectlint_moon_trace/cmd/bridge"
 // Values
 pub fn audit_moon_trace(String) -> String
 
+pub fn audit_moon_trace_paired(String, String) -> String
+
 pub fn audit_sidecar(String) -> String
 
 // Errors

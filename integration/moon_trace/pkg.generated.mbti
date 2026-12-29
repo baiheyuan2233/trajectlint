@@ -3,16 +3,21 @@ package "baiheyuan2233/trajectlint_moon_trace"
 
 import {
   "baiheyuan2233/trajectlint",
+  "moonbitlang/core/json",
 }
 
 // Values
 pub fn audit_moon_trace_jsonl(String) -> Result[MoonTraceBatchReport, String]
+
+pub fn audit_moon_trace_with_sidecar(String, String) -> Result[PairedAuditReport, String]
 
 pub fn audit_sidecar_provenance(String) -> Result[@trajectlint.ProvenanceAuditReport, String]
 
 pub fn parse_moon_trace_line(String, Int32) -> Result[MoonTraceRecord, String]
 
 pub fn render_batch_report_json(MoonTraceBatchReport) -> String
+
+pub fn render_paired_report_json(PairedAuditReport) -> String
 
 pub fn render_sidecar_json(@trajectlint.ProvenanceAuditReport) -> String
 
@@ -25,12 +30,16 @@ pub(all) struct MoonTraceBatchReport {
   unique_trace_ids : Int32
   unique_local_span_ids : Int32
   false_cross_trace_dups : Int32
+  scoped_mapping : ScopedMappingStats
   root_spans : Int32
   tool_spans : Int32
   generic_spans : Int32
+  multi_root_spans : Int32
   running_spans : Int32
   skipped_spans : Int32
   missing_end_spans : Int32
+  incomplete_spans : Int32
+  unknown_extension_fields : Int32
   delta_0ms : Int32
   delta_1ms : Int32
   delta_other : Int32
@@ -38,6 +47,7 @@ pub(all) struct MoonTraceBatchReport {
   structure_verdict : String
   privacy_verdict : String
   overall_verdict : String
+  action : String
   publishable : Bool
   answer_provenance_status : String
   answer_provenance_not_applicable : Bool
@@ -49,8 +59,7 @@ pub(all) struct MoonTraceBatchReport {
 pub(all) struct MoonTraceEvent {
   timestamp_ms : Int64?
   name : String
-  data_strings : Array[String]
-  has_non_string_data : Bool
+  raw_json : @json.Json
 }
 
 #derive(Eq)
@@ -64,6 +73,8 @@ pub(all) struct MoonTraceFinding {
 
 pub(all) struct MoonTracePrivacyStats {
   mut strings_scanned : Int32
+  mut utf8_bytes_scanned : Int32
+  mut skipped_utf8_bytes : Int32
   mut ip_leaks : Int32
   mut email_leaks : Int32
   mut example_emails_observed : Int32
@@ -87,6 +98,7 @@ pub(all) struct MoonTraceRecord {
   end_time_ms : Int64?
   spans : Array[MoonTraceSpan]
   dup_span_keys : Int32
+  extension_fields : Array[(String, @json.Json)]
 }
 
 #derive(Eq)
@@ -102,11 +114,33 @@ pub(all) struct MoonTraceSpan {
   end_time_ms : Int64?
   duration_ms : Int64?
   status : String
-  input_str : String
-  output_str : String
-  error_message : String
-  metadata : Array[(String, String)]
-  events : Array[MoonTraceEvent]
+  input_json : @json.Json?
+  output_json : @json.Json?
+  error_message_json : @json.Json?
+  metadata_json : @json.Json?
+  events_raw : Array[@json.Json]
+  events_malformed : Bool
+  error_message_malformed : Bool
+  extension_fields : Array[(String, @json.Json)]
+}
+
+pub(all) struct PairedAuditReport {
+  verdict : String
+  verified_citations : Int32
+  failed_citations : Int32
+  unverifiable_citations : Int32
+  total_citations : Int32
+  bound_trace_idx : Int32
+  findings : Array[MoonTraceFinding]
+}
+
+pub(all) struct ScopedMappingStats {
+  unique_scoped_ids : Int32
+  scoped_id_collisions : Int32
+  cross_trace_local_id_reuses : Int32
+  within_trace_dup_span_ids : Int32
+  dup_trace_ids : Int32
+  reverse_mapping_verified : Bool
 }
 
 // Type aliases
