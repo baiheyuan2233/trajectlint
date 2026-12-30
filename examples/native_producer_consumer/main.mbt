@@ -130,13 +130,31 @@ fn emit_scenario_jsonl(sp : ScenarioSpec) -> String {
 ///|
 /// Ground-truth expectation computed independently from producer timestamps
 /// (NEVER derived from TrajectLint output).
+/// Unmatched/orphan citation targets, duplicate call IDs, and failed supporting calls
+/// NEVER fall through to GO.
 fn derive_expected(sp : ScenarioSpec) -> (String, String) {
   if !sp.has_citation || sp.cited_ids.length() == 0 {
     return ("HOLD", "R08-UNVERIFIABLE-EVIDENCE")
   }
+  let seen_ids : Map[String, Int] = Map([])
+  for c in sp.calls {
+    let prev = match seen_ids.get(c.call_id) {
+      Some(v) => v
+      None => 0
+    }
+    if prev >= 1 {
+      return ("HOLD", "R02-DUP-CALL-ID")
+    }
+    seen_ids.set(c.call_id, prev + 1)
+  }
   for cid in sp.cited_ids {
+    let mut matched = false
     for c in sp.calls {
       if c.call_id == cid {
+        matched = true
+        if c.status != "success" {
+          return ("HOLD", "R08-FAILED-EVIDENCE")
+        }
         let avail = if c.delivered_sec >= 0 {
           c.delivered_sec
         } else {
@@ -146,6 +164,9 @@ fn derive_expected(sp : ScenarioSpec) -> (String, String) {
           return ("HOLD", "R08-FUTURE-EVIDENCE")
         }
       }
+    }
+    if !matched {
+      return ("HOLD", "R08-ORPHAN-ANSWER-REF")
     }
   }
   ("GO", "")
@@ -432,6 +453,97 @@ fn main {
       expected_verdict: "HOLD",
       expected_rule: "R08-UNVERIFIABLE-EVIDENCE",
     },
+    {
+      id: "orphan_citation",
+      answer_sec: 10,
+      cited_ids: ["call_nonexistent"],
+      has_citation: true,
+      calls: [
+        {
+          call_id: "call_real_1",
+          tool_name: "http_fetch",
+          url: "https://docs.invalid/real",
+          status: "success",
+          started_sec: 2,
+          finished_sec: 5,
+          execution_mode: "sync",
+          delivered_sec: -1,
+          retry_of: "",
+          parallel_group: "",
+          body: clean_body,
+        },
+      ],
+      expected_verdict: "HOLD",
+      expected_rule: "R08-ORPHAN-ANSWER-REF",
+    },
+    {
+      id: "dup_call_id",
+      answer_sec: 10,
+      cited_ids: ["call_dup_1"],
+      has_citation: true,
+      calls: [
+        {
+          call_id: "call_dup_1",
+          tool_name: "http_fetch",
+          url: "https://docs.invalid/d1",
+          status: "success",
+          started_sec: 2,
+          finished_sec: 4,
+          execution_mode: "sync",
+          delivered_sec: -1,
+          retry_of: "",
+          parallel_group: "",
+          body: clean_body,
+        },
+        {
+          call_id: "call_dup_1",
+          tool_name: "http_fetch",
+          url: "https://docs.invalid/d2",
+          status: "success",
+          started_sec: 5,
+          finished_sec: 7,
+          execution_mode: "sync",
+          delivered_sec: -1,
+          retry_of: "",
+          parallel_group: "",
+          body: "Second distinct synthetic tool payload exceeding sixty-four UTF-8 bytes cleanly.",
+        },
+      ],
+      expected_verdict: "HOLD",
+      expected_rule: "R02-DUP-CALL-ID",
+    },
+    {
+      id: "failed_supporting_call",
+      answer_sec: 10,
+      cited_ids: ["call_fail_only"],
+      has_citation: true,
+      calls: [
+        {
+          call_id: "call_fail_only",
+          tool_name: "http_fetch",
+          url: "https://docs.invalid/fail",
+          status: "error",
+          started_sec: 2,
+          finished_sec: 5,
+          execution_mode: "sync",
+          delivered_sec: -1,
+          retry_of: "",
+          parallel_group: "",
+          body: "Synthetic failed tool call payload with no retry recovery present cleanly.",
+        },
+      ],
+      expected_verdict: "HOLD",
+      expected_rule: "R08-FAILED-EVIDENCE",
+    },
+    {
+      id: "unmatched_target",
+      answer_sec: 10,
+      cited_ids: ["call_other_target"],
+      has_citation: true,
+      calls: [],
+      expected_verdict: "HOLD",
+      expected_rule: "R08-ORPHAN-ANSWER-REF",
+    },
   ]
   let mut passed = 0
   for sp in scenarios {
@@ -440,9 +552,19 @@ fn main {
     }
   }
   if passed == scenarios.length() {
-    println("NATIVE_PRODUCER_CONSUMER_OK " + passed.to_string() + "/6")
+    println(
+      "NATIVE_PRODUCER_CONSUMER_OK " +
+      passed.to_string() +
+      "/" +
+      scenarios.length().to_string(),
+    )
   } else {
-    println("NATIVE_PRODUCER_CONSUMER_FAIL " + passed.to_string() + "/6")
+    println(
+      "NATIVE_PRODUCER_CONSUMER_FAIL " +
+      passed.to_string() +
+      "/" +
+      scenarios.length().to_string(),
+    )
     abort("native producer-consumer verification failed")
   }
 }

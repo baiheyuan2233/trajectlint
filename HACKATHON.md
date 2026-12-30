@@ -78,9 +78,9 @@ node review/new-13.mjs
 node review/followup-13.mjs
 ```
 
-## 6. 当前发布候选状态快照（`review-264c919` 轮次收口）
+## 6. 当前发布候选状态快照（`review-e41f511` 轮次收口）
 
-- **已实测**：`moon test` 75/75（6 组 WASM/JS 目标，Linux Native 由 CI 覆盖）、`verify_publishable_api` 27/27、`verify_native_producer_consumer` 6/6（自建示例，`independent_third_party_adoption: 0`，`js` & `wasm-gc`）、`verify_readme_examples` 5/5、`verify_openhands_review` 35/35（精确 `BigInt` 超几何 95% CI，12,300 个区间 `0` 边界差异）、`verify_acceptance_generator` 18/18（`docs/acceptance-plan.json` v3.0，**21** 项必需套件）、`verify_scale_curve_gate` 7/7 + 4 Oracle、`node scripts/run_release_candidate.mjs` 与 `node scripts/release_rehearsal.mjs` 离线演练。
+- **已实测**：`moon test` 核心 `75/75`（6 组 WASM/JS 目标；Linux Native 由 CI 覆盖）、适配器 `moon_trace` `84/84` & `openhands` `84/84`、`verify_paired_and_adapters` `60` 表驱动（源码 + 解压包）+ `200` 固定种子 `20261230` 对象（0 误放行、0 回显）、`verify_publishable_api` `27/27`、`verify_worker_isolation` 4 线程 × 20 轮 `1,280` 项检查（0 错误、0 回显）、`verify_native_producer_consumer` `10/10`（自建工程，`independent_third_party_adoption: 0`）、`demo_live_async_producer`（仓外中文空格目录真实双工具异步屏障演示）、`verify_evidence_index` 阴性自测 `5/5`、`verify_scale_curve_gate` `13` 故障 + `4` Oracle（父进程独立校验）、`verify_acceptance_generator` `28/28`（**25** 项必需套件，原子隔离、工具链/schema/dirty/归档完整性强制校验）、`verify_openhands_review` `35/35`（精确 `BigInt` 超几何 95% CI，12,300 个区间 `0` 边界差异）。详见 [docs/evidence-index.md](docs/evidence-index.md)。
 - **未运行 / 未完成**：`moon publish` 与注册表无 `moon.work` 干净安装冒烟（`registry_install: "not_run"`）、Windows Native（无 MSVC）、OpenHands 人工双审（`128` 命中 + `120` v1 + `120` v2 全部空白，`confirmed_n=0`、`formal_precision=null`、`formal_fn_rate=null`、`recall=null`）。
 - **外部采用边界**：独立第三方维护者采用数仍为 **`0`**；赛事申报书由参赛者本人独立撰写。
 

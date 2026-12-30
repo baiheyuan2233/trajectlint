@@ -135,6 +135,10 @@ jobs:
           node examples/consumer_ci/run_ci_check.mjs
           node scripts/verify_standalone_mbt_consumer.mjs
           node scripts/verify_native_producer_consumer.mjs
+          node scripts/verify_paired_and_adapters.mjs
+          node scripts/verify_worker_isolation.mjs
+          node scripts/verify_evidence_index.mjs
+          node scripts/demo_live_async_producer.mjs
           node scripts/verify_readme_examples.mjs
           node scripts/demo_60s_real_world.mjs
           node scripts/demo_controlled_comparison.mjs
@@ -203,7 +207,7 @@ jobs:
 
       - name: Verify canonical CLI bundle SHA-256 & run under Node ${{ matrix.node }}
         run: |
-          node -e "const fs=require('fs'),c=require('crypto');const m=JSON.parse(fs.readFileSync('_build/canonical/trajectlint-cli-0.2.0.files.json','utf8'));const h=c.createHash('sha256').update(fs.readFileSync('_build/canonical/trajectlint-cli-0.2.0.zip')).digest('hex');if(h!==m.zip_sha256)process.exit(1);console.log('CANONICAL_OK',h)"
+          node -e "const fs=require('fs'),c=require('crypto'),{spawnSync}=require('child_process'),os=require('os'),path=require('path');const m=JSON.parse(fs.readFileSync('_build/canonical/trajectlint-cli-0.2.0.files.json','utf8'));const z='_build/canonical/trajectlint-cli-0.2.0.zip';const h=c.createHash('sha256').update(fs.readFileSync(z)).digest('hex');if(h!==m.zip_sha256)process.exit(1);const d=fs.mkdtempSync(path.join(os.tmpdir(),'tl-canon-'));try{const u=spawnSync(process.platform==='win32'?'tar':'unzip',process.platform==='win32'?['-xf',z,'-C',d]:['-q',z,'-d',d],{encoding:'utf8'});if(u.status!==0)throw new Error(u.stderr);const r1=spawnSync(process.execPath,[path.join(d,'cli.mjs'),'--provenance-strict',path.join(d,'examples/future_evidence.jsonl')],{cwd:d,encoding:'utf8'});const r2=spawnSync(process.execPath,[path.join(d,'cli.mjs'),'--provenance-strict',path.join(d,'examples/future_evidence_fixed.jsonl')],{cwd:d,encoding:'utf8'});if(r1.status!==1||r2.status!==0)throw new Error('canonical run failed: '+r1.status+'/'+r2.status);console.log('CANONICAL_OK',h)}finally{fs.rmSync(d,{recursive:true,force:true})}"
 
       - name: Build root release JS bridge
         run: |

@@ -115,7 +115,7 @@
       "cmd": ["node", "scripts/verify_native_producer_consumer.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"scenarios_verified": 6}, "exact_fields": {"independent_third_party_adoption": 0}}
+      "required_counts": {"min_fields": {"scenarios_verified": 10}, "exact_fields": {"independent_third_party_adoption": 0}}
     },
     {
       "id": "verify_readme_examples_mjs",
@@ -129,14 +129,42 @@
       "cmd": ["node", "scripts/verify_scale_curve_gate.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"checks_passed": 7, "oracle_checks": 4}}
+      "required_counts": {"min_fields": {"checks_passed": 13, "oracle_checks": 4}}
     },
     {
       "id": "verify_acceptance_generator_mjs",
       "cmd": ["node", "scripts/verify_acceptance_generator.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"checks_passed": 18}}
+      "required_counts": {"min_fields": {"checks_passed": 28}}
+    },
+    {
+      "id": "verify_paired_and_adapters_mjs",
+      "cmd": ["node", "scripts/verify_paired_and_adapters.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"table_checks": 60, "fuzz_objects": 200}, "exact_fields": {"false_go": 0, "echo_count": 0}}
+    },
+    {
+      "id": "verify_worker_isolation_mjs",
+      "cmd": ["node", "scripts/verify_worker_isolation.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"checks": 1280}, "exact_fields": {"errorCount": 0, "echoes": 0}}
+    },
+    {
+      "id": "verify_evidence_index_mjs",
+      "cmd": ["node", "scripts/verify_evidence_index.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"negative_self_tests_passed": 5}, "exact_fields": {"confirmed_n": 0, "independent_third_party_adoption": 0}}
+    },
+    {
+      "id": "demo_live_async_producer_mjs",
+      "cmd": ["node", "scripts/demo_live_async_producer.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"exact_fields": {"independent_third_party_adoption": 0}}
     },
     {
       "id": "integration_moon_trace_js",
@@ -171,10 +199,11 @@
     "review/boundary-23.mjs R03 (sk-learn.models): conservative sk- prefix match"
   ],
   "duplicate_key_coverage_matrix": {
-    "trajectlint_full_b1_b2": "ALL decoded JSON keys per object (incl. Unicode escapes)",
+    "trajectlint_full_b1_b2": "ALL decoded JSON keys per object (incl. Unicode escapes, BOM strip, depth<=128)",
     "trajectlint_cli_and_unified": "ALL decoded JSON keys per object via shared trajectlint_validate.mjs pre-JSON.parse",
-    "moon_trace": "trace.spans raw duplicate key check (MT-DUP-SPAN-KEY) + duplicate trace_id",
-    "openhands": "JSON leaf traversal only (no general duplicate-key rejection claimed)",
+    "moon_trace": "Standalone preserves MT-DUP-SPAN-KEY inside trace.spans AND rejects all other duplicate keys & depth>128 pre-parse (CLI exit 2)",
+    "moon_trace_paired": "ALL decoded JSON keys & depth<=128 on BOTH trace and sidecar pre-parse + strict sidecar allowlists (exit 2) + sidecar privacy scan (exit 1, separated publishable fields)",
+    "openhands": "Pre-parse all-key duplicate isolation (dup_key_rows, incomplete=true, privacy_verdict!=GO); unified CLI exits 2 on dup_key_rows>0",
     "otlp": "JSON.parse projection only (no pre-parse duplicate-key rejection claimed)"
   },
   "external_or_manual_backlog": [

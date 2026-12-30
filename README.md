@@ -46,11 +46,12 @@ echo '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user
 | 原始引用边 vs 唯一证据 ID | `verified_citations` | `verified_citations` 按**原始引用边**计数（如 `["call_1","call_1"]` 或同时填写 `citations` 与 `cited_call_ids` 会各自计边），**不等同于去重后的唯一证据 ID 数** |
 | 失败重试 | `retry_of` | 显式 `retry_of` 须同目标 URL、同工具且按时间有序交付；未交付或晚于回答均不构成有效恢复 |
 
-- **重复键覆盖边界**（不笼统宣称全格式统一）：
-  - `trajectlint`（Full / B1 / B2 / `cli.mjs` / `audit_unified.mjs`）：在折叠前拒绝同一 JSON 对象内**全部**解码后重复键（含 `\uXXXX` 转义等价键，字符串值内嵌 JSON 不受影响）。
-  - `moon_trace`：检测 `trace.spans` 对象内重复键（`MT-DUP-SPAN-KEY`）及跨行重复 `trace_id`。
-  - `openhands`：叶值遍历，不声明通用重复键拦截。
+- **重复键覆盖边界**（不笼统宣称全格式统一；检测前提为**反序列化前的原始 JSON 文本**）：
+  - `trajectlint`（Full / B1 / B2 / `cli.mjs` / `audit_unified.mjs`）：在折叠前拒绝同一 JSON 对象内**全部**解码后重复键（含 `\uXXXX` 转义等价键、BOM 剥离、128 层嵌套上限；字符串值内嵌 JSON 与跨对象同名键合法）。
+  - `moon_trace` / `moon_trace_paired`：独立入口保留 `MT-DUP-SPAN-KEY`（`spans` 内）并在其他重复键/超深嵌套时预解析拒收（退出码 `2`）；配对入口对 trace 与 sidecar 双端执行全键检测 + sidecar 严格字段白名单（退出码 `2`）+ sidecar 隐私扫描（退出码 `1`，分离输出 `source_publishable` / `sidecar_publishable` / `pairing_verdict`）。
+  - `openhands`：预解析隔离重复键行（`dup_key_rows`、`incomplete: true`、`privacy_verdict != "GO"`）；`audit_unified.mjs` 遇 `dup_key_rows > 0` 退出码 `2`。
   - `OTLP`：经 `JSON.parse` 投影，不声明预解析重复键拦截。
+- **事实与证据索引**：关键数字与原始产物绑定见 [`docs/evidence-index.md`](docs/evidence-index.md)（校验：`node scripts/verify_evidence_index.mjs`）；真实双工具异步屏障演示：`node scripts/demo_live_async_producer.mjs`（仓外中文空格目录运行，自建集成，`independent_third_party_adoption: 0`）。
 ### MoonBit 核心库严格发布入口与低层 API 边界
 
 直接安装 MoonBit 核心库时，**默认推荐调用严格发布入口**（与 `cli.mjs` / `audit_unified.mjs` 1:1 对齐：拒绝未知字段、脏标识符、非整数/越界 Int32 与同对象全部重复 JSON 键，返回 `Err` 且零原值回显）：

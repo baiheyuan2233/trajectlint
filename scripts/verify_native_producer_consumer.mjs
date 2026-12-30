@@ -47,11 +47,11 @@ try {
   const targets = ['js', 'wasm-gc']
   for (const target of targets) {
     const out = runMoon(['run', '--target', target, '.'], appDir)
-    assert(out.includes('NATIVE_PRODUCER_CONSUMER_OK 6/6'), `${target} unexpected output:\n${out}`)
+    assert(out.includes('NATIVE_PRODUCER_CONSUMER_OK 10/10'), `${target} unexpected output:\n${out}`)
   }
   console.log(JSON.stringify({
     ok: true,
-    scenarios_verified: 6,
+    scenarios_verified: 10,
     apis: ['audit_publishable_jsonl', 'ProvenanceStreamSession::new_publishable', 'B2TwoPassSession::new_publishable'],
     targets,
     archive: `_build/publish/baiheyuan2233-trajectlint-${ver}.zip`,
