@@ -178,6 +178,9 @@ jobs:
           else python3 scripts/build_replay.py
           fi
 
+      - name: Check dataset, redaction and incident workflows against the staged CLI
+        run: node scripts/verify_workflows.mjs
+
       - name: Upload portable replay kit
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4

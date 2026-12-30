@@ -6,6 +6,10 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Language: MoonBit](https://img.shields.io/badge/Language-MoonBit-purple.svg)](https://www.moonbitlang.com/)
 [![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-green.svg)](moon.mod)
+**[安装 v0.2.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint)** · [发布源码](https://github.com/baiheyuan2233/trajectlint/tree/6cfddc6e603864f3dc6fd715275b1c2688181ec5) · [下载离线演示与 CLI](https://github.com/baiheyuan2233/trajectlint/actions/runs/52712910257#artifacts)（选择 `trajectlint-replay`，下载需登录 GitHub） · [三种使用场景与复验](docs/release-0.2.0.md)
+
+**工具已完成，助手就一定收到了结果吗？** 同一句“有货，售价 89 元”，价格回调在回答之后才交付，严格模式就会拦下这条引用。需要在脱敏时同时校验引用，请使用 `--provenance-strict` 和 `--redact`。单独脱敏不执行 R08。
+
 
 TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。
 
@@ -97,16 +101,16 @@ echo '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user
 | **已实现并已验证 (`v0.2.0`)** | JS Bridge、Node CLI、OTLP 单 span 投影与外部回归 CI | 仅在最终 `GO` 时以 `wx`/`0o600` 写出新文件；CI 显式构建 JS 桥并运行 `node scripts/verify_external.mjs`（**13/13**）、`node scripts/verify_package.mjs`（归档内容断言 + 独立解压测试）与 `native-ubuntu` 任务 |
 | **已实现并已验证 (`v0.2.0`)** | 三库联合消费与真实三库 60 秒对照演示 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 运行 `integration/consumer`（5 条对照场景）及 `integration/demo_60s`（真实调用 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0` 完整 5 拍对照） |
 | **已实现并已验证 (`Phase 2`)** | **Answer-level Evidence Provenance（回答级证据追溯）** | 纯 MoonBit [`provenance.mbt`](provenance.mbt) + `cli.mjs --provenance` / `--provenance-strict`：拦截跨轮未来证据引用（`R08-FUTURE-EVIDENCE`）、统一交付时间校验（违规引用不计入 `verified_citations`）、合法并行（`parallel_group`）、显式 `retry_of` 恢复/错序/跨目标/环检测、时钟偏差容忍及严格模式 `P0` 三态阻断；旧 `v0.2.0` 核心 API 保持不变（`integration/consumer/main.mbt` 零改动通过），Phase 2 增量 API 迁移说明见下文 |
-| **已实现并已验证 (`离线适配器`)** | **Moon Trace 离线适配器与冻结评测管线** ([`integration/moon_trace/`](integration/moon_trace/README.md)) | 面向 `guo-dong-123/moon-trace@0.1.3`（MIT）导出格式（Group A：32 条合成输入轨迹 / 64 个 Span，SHA256 已锁定）的纯 MoonBit 只读解析、作用域 ID 投影、结构/时序/隐私审计及显式 sidecar 对照；`scripts/eval_pipeline.mjs` 严格分离 **A/B/C/D** 四组（`C=0`、`D=0` 如实披露） |
-| **待完成（外部发布动作）** | **Mooncakes.io 正式发布** | `node scripts/verify_package.mjs` 已通过（含独立解压测试）；因本机尚未执行 `moon login`，`baiheyuan2233/trajectlint@0.2.0` **尚未发布到 mooncakes.io**（见 [`docs/release-checklist.md`](docs/release-checklist.md)） |
+| **已实现并已验证 (`离线适配器`)** | **Moon Trace 离线适配器与冻结评测管线** ([`integration/moon_trace/`](integration/moon_trace/README.md)) | 面向 `guo-dong-123/moon-trace@0.1.3`（MIT）导出格式（Group A：32 条合成输入轨迹 / 64 个 Span，SHA256 已锁定）的纯 MoonBit 只读解析、作用域 ID 投影、结构/时序/隐私审计及显式 sidecar 对照；`scripts/eval_pipeline.mjs` 严格分离 **A/B/C/D** 四组（该 Moon Trace 测试批次 C=0、D=0，OpenHands 公开样本另计） |
+| **已发布** | [Mooncakes v0.2.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint) | 2026-12-30 发布。独立工程从注册表安装，JS 与 WasmGC 均验证了 GO、HOLD 和非法输入拒收。见[版本与重现实验](docs/release-0.2.0.md)。 |
 
 ---
 
 ## 安装与消费（区分 MoonBit 库与 Node CLI）
 
-当前仓库 `baiheyuan2233/trajectlint@0.2.0` **尚未发布到 Mooncakes 注册表**（需维护者完成 `moon login && moon publish`）。
+在已有 MoonBit 工程中执行 `moon add baiheyuan2233/trajectlint@0.2.0`。参考[最小消费示例](examples/registry_smoke_consumer/main.mbt)与[安装复验](docs/release-0.2.0.md)。注册表制品内的 README 保存了发布前的状态，当前安装方式以此处及注册表为准。
 
-- **MoonBit 核心库（发布前本地 workspace 方式）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)。发布归档通过 [`.moonignore`](.moonignore) 排除了 `integration/`、`review/`、`scripts/`、`docs/` 等开发目录，确保安装包自身不携带嵌套模块或本地工作区依赖。
+- **MoonBit 核心库（本地 workspace 开发方式）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)。发布归档通过 [`.moonignore`](.moonignore) 排除了 `integration/`、`review/`、`scripts/`、`docs/` 等开发目录，确保安装包自身不携带嵌套模块或本地工作区依赖。
 - **Node CLI（从仓库检出目录运行）**：`cli.mjs` 不在 Mooncakes 归档内；发布归档 **包含** `cmd/bridge` 与 `cmd/main` 源码文件，排除了 `cli.mjs`、`cli.test.mjs`、`evaluate.mjs`、`integration/`、`review/`、`scripts/`、`docs/`、`AGENTS.md`、`HACKATHON.md` 等开发文件（由 `node scripts/verify_package.mjs` 自动断言并在独立解压目录验证）。在仓库根目录运行 `moon build --target js` 后通过 `node cli.mjs ...` 使用。
 - **邮件默认豁免策略迁移（P0 修复）**：
   - `find_email_leaks` 与 `redact_sensitive` 默认**仅豁免 RFC 2606 保留示例域名**（`example.com`、`example.org`、`example.net`）。真实组织域名（如 `ietf.org`、`w3.org`）及其子域名在默认模式下均被拦截并脱敏，不再默认原样落盘。
@@ -228,7 +232,7 @@ node scripts/generate_acceptance_manifest.mjs --run --strict
 - **两类独立发行归档（严格分离）**：
   - **纯 MoonBit 核心库归档**（Mooncakes 候选，零外部依赖）：`_build/publish/baiheyuan2233-trajectlint-0.2.0.zip`
   - **独立本地离线 CLI 归档**（**不在** Mooncakes 包内）：`_build/publish/trajectlint-cli-0.2.0.zip`
-- **明确未运行 / 待人工事项**：Windows Native（缺 MSVC，Linux Native 由 CI `native-ubuntu` 覆盖）、Mooncakes 正式发布与无 `moon.work` 注册表安装、人工双人复核、独立第三方采用（Group D = `0`）与个人申报书。
+- **明确未运行 / 待人工事项**：Windows Native（缺 MSVC，Linux Native 由 CI `native-ubuntu` 覆盖）、人工双人复核、独立第三方采用（Group D = `0`）与个人申报书。
 
 ### 历史记录（带日期快照，不再作为当前数字）
 

@@ -15,7 +15,7 @@
 | 真实执行重叠双工具异步演示（JS Promise 调度） | `measured`（自建） | `node scripts/demo_live_async_producer.mjs` | `_build/acceptance/real/raw/demo_live_async_producer_mjs.json` | 纯 MoonBit 审计引擎 + JS Promise 屏障调度（两工具均启动后才完成，`overlap_verified: true`）；仓外中文空格目录运行；`independent_third_party_adoption: 0` |
 | OpenHands 128 命中 / 120 v1 / 120 v2 复核 | `null`（未人工标注） | `node scripts/openhands_metrics.mjs` | `docs/openhands-review-sheet-61.csv`, `docs/openhands-review-sheet-67.csv`, `docs/openhands-negative-sample-v2-120.csv` | `61 + 67 = 128` 命中 + `120` v2 负样本；`confirmed_n = 0`, `formal_precision = null`, `formal_fn_rate = null`, `recall = null` |
 | 假设全 `CLEAN` 时 95% Bonferroni 超几何上界 `0.411657` | `synthetic_upper_bound` | `node scripts/verify_openhands_review.mjs` | `docs/openhands-negative-manifest-v2.json` | **仅限假设 120/120 全 `CLEAN` 的数学上界**（分母 `8,201`），绝非人工实测 |
-| Mooncakes 注册表无 `moon.work` 干净安装 | `not_run` | `node scripts/release_rehearsal.mjs --registry-smoke --version 0.2.0` | `scripts/release_rehearsal.mjs` | 须维护者自行 `moon login` / `moon publish` 后执行 |
+| Mooncakes 注册表无 `moon.work` 干净安装 | `verified 0.2.0` | `node scripts/release_rehearsal.mjs --registry-smoke --version 0.2.0` | [发布记录](release-0.2.0.md) | 2026-12-30，JS 与 WasmGC 均通过。自建消费测试，不计第三方采用 |
 | 独立第三方维护者采用数（Group D） | `measured` | `node scripts/verify_native_producer_consumer.mjs` | `docs/acceptance-plan.json` | **`0`** |
 | Windows Native 本地运行 | `not_run` | — | `docs/acceptance-plan.json` | 本机无 MSVC；Linux Native 已由 CI `native-ubuntu` 覆盖 |
 

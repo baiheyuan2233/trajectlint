@@ -1,3 +1,5 @@
+> **Published 2026-12-30.** See the [0.2.0 release record](release-0.2.0.md) for the registered checksum and clean install. The checks below document the historical pre-release state. Do not republish this version.
+
 # TrajectLint `v0.2.0` Release Rehearsal Checklist
 
 > [!IMPORTANT]
