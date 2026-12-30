@@ -340,3 +340,12 @@ pub fn compare_policies_split(
     Err(_) => ""
   }
 }
+
+///|
+#export_name("verify_field_bindings")
+pub fn verify_field_bindings(input : String) -> String {
+  match @lib.verify_field_bindings_json(input) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}

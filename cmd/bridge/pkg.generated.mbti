@@ -64,6 +64,8 @@ pub fn text_push(StringBuilder, Int32) -> Bool
 
 pub fn text_unit(String, Int32) -> Int32
 
+pub fn verify_field_bindings(String) -> String
+
 // Errors
 
 // Types and methods

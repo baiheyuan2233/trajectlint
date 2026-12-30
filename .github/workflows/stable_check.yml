@@ -75,6 +75,7 @@ jobs:
           node scripts/eval_wait_first_virtual.mjs
           node scripts/demo_staged_async_prediction.mjs
           node scripts/verify_external_pocketflow.mjs
+          node scripts/verify_field_binding_contract.mjs
           node scripts/demo_pocketflow_decision_tradeoff.mjs
           node scripts/verify_workbench.mjs
           node scripts/verify_cdp_launcher.mjs
@@ -115,6 +116,13 @@ jobs:
 
       - name: Genuine three-library 60s demo verification
         working-directory: integration/demo_60s
+        run: |
+          moon check --target js --deny-warn
+          moon run . --target js
+          moon run . --target wasm-gc
+
+      - name: Out-of-repo field-binding consumer contract verification
+        working-directory: integration/field_binding_consumer
         run: |
           moon check --target js --deny-warn
           moon run . --target js

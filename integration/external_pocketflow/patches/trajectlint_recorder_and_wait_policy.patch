@@ -1,6 +1,6 @@
 --- agent_baseline.py
 +++ agent_baseline.py
-@@ -1,20 +1,40 @@
+@@ -1,20 +1,44 @@
 -"""Offline dual-tool PocketFlow AsyncFlow baseline (NO TrajectLint instrumentation).
 -
 -Uses verbatim upstream `pocketflow` (The-Pocket/PocketFlow, MIT) at pinned SHA
@@ -20,8 +20,11 @@
 +  2. Derive answer text, structured `asserted_claims`, and `citations` STRICTLY
 +     from `decision_snapshot` (never reads `SYNTHETIC_CATALOG`, pending tasks,
 +     or failed tool payloads).
-+  3. Explicitly defer any claim whose required evidence is missing or failed.
-+  4. Subsequent `asyncio.gather` ONLY logs remaining calls for audit records;
++  3. Use strict 3-state stock (`in_stock` / `out_of_stock` / `unknown`); NEVER
++     infer `in_stock` when status is unknown, missing, conflicting, or negative.
++  4. Require matching `item_id` (and `target_item_id` if specified) before
++     composing an `atomic_bundle` claim.
++  5. Subsequent `asyncio.gather` ONLY logs remaining calls for audit records;
 +     it NEVER modifies the answer, `decision_snapshot`, or `citations`.
  """
  
@@ -30,6 +33,7 @@
 +import argparse
  import asyncio
 +import copy
++from decimal import Decimal, InvalidOperation
 +import json
  import os
 +import re
@@ -46,7 +50,7 @@
  
  
  SYNTHETIC_CATALOG: Dict[str, Dict[str, str]] = {
-@@ -34,14 +54,360 @@
+@@ -34,14 +58,531 @@
      },
  }
  
@@ -74,18 +78,69 @@
 +    "twenty": 20,
 +}
 +
-+_ITEM_RE = re.compile(r"\bitem\s+(\d+)\b", re.IGNORECASE)
-+_UNITS_RE = re.compile(r"\b(\d+|[a-z]+)\s+units?\b", re.IGNORECASE)
-+_PRICE_RE = re.compile(r"\b([A-Z]{3})\s+(\d+(?:\.\d{1,2})?)\b")
++_ITEM_RE = re.compile(r"\bitem\s+(\d+)(?!\d)", re.IGNORECASE)
++_UNITS_RE = re.compile(r"(?<![A-Za-z0-9])(-?\d+|[a-z]+)\s+units?\b", re.IGNORECASE)
++_PRICE_RE = re.compile(r"\b([A-Z]{3})\s+(-?\d+(?:\.\d+)?)(?!\d|\.\d)")
++_UNKNOWN_RE = re.compile(
++    r"\b(?:unknown|pending|recount|uncertain|unverified|undetermined|unavailable\s+status|status\s+is\s+unknown)\b",
++    re.IGNORECASE,
++)
++_OUT_OF_STOCK_RE = re.compile(
++    r"\b(?:out\s+of\s+stock|not\s+in\s+stock|not\s+available|unavailable)\b",
++    re.IGNORECASE,
++)
++_IN_STOCK_RE = re.compile(
++    r"(?<!not\s)(?<!not\sin\s)\b(?:in\s+stock|available)\b",
++    re.IGNORECASE,
++)
++
++
++def _format_decimal_clean(val: Any) -> str:
++    if isinstance(val, Decimal):
++        text = format(val, "f")
++        if "." in text:
++            text = text.rstrip("0").rstrip(".")
++        return text or "0"
++    return str(val)
++
++
++def _parse_nonneg_decimal(raw: Any) -> Optional[Decimal]:
++    if raw is None or isinstance(raw, bool):
++        return None
++    try:
++        dec = Decimal(str(raw))
++    except (InvalidOperation, ValueError):
++        return None
++    if not dec.is_finite() or dec < 0:
++        return None
++    return dec
++
++
++def _normalize_price_output(dec: Optional[Decimal]) -> Any:
++    if dec is None:
++        return None
++    if dec == dec.to_integral_value():
++        return int(dec)
++    return format(dec, "f")
 +
 +
 +def parse_structured_tool_content(tool_key: str, content: str) -> Dict[str, Any]:
-+    """Extract structured domain fields from a tool payload string.
++    """Extract structured domain fields from legacy catalog text.
 +
-+    General parser — contains zero special-cased test values.
++    Strict 3-state stock semantics: NEVER defaults unknown, missing, negative,
++    or conflicting text to `in_stock`. Zero special-cased test values.
 +    """
++    if not isinstance(content, str) or not content.strip():
++        if tool_key == "stock":
++            return {"item_id": None, "stock_status": "unknown", "stock_units": None}
++        if tool_key == "price":
++            return {"item_id": None, "currency": None, "price_amount": None}
++        return {"item_id": None}
++
 +    item_match = _ITEM_RE.search(content)
-+    item_id = int(item_match.group(1)) if item_match else None
++    item_id: Optional[int] = int(item_match.group(1)) if item_match else None
++    if item_id is not None and item_id <= 0:
++        item_id = None
 +
 +    if tool_key == "stock":
 +        lower = content.lower()
@@ -93,38 +148,58 @@
 +        units_match = _UNITS_RE.search(lower)
 +        if units_match:
 +            token = units_match.group(1)
-+            if token.isdigit():
++            if token.lstrip("-").isdigit():
 +                units = int(token)
 +            elif token in _NUMBER_WORDS:
 +                units = _NUMBER_WORDS[token]
-+        if (
-+            "out of stock" in lower
-+            or "unavailable" in lower
-+            or "not available" in lower
-+            or units == 0
-+        ):
-+            stock_status = "out_of_stock"
-+            if units is None:
-+                units = 0
-+        else:
-+            stock_status = "in_stock"
++
++        # Reject negative inventory immediately
++        if units is not None and units < 0:
++            return {"item_id": item_id, "stock_status": "unknown", "stock_units": None}
++
++        # Explicit unknown/pending markers force unknown state
++        if _UNKNOWN_RE.search(lower):
++            return {"item_id": item_id, "stock_status": "unknown", "stock_units": None}
++
++        has_out = bool(_OUT_OF_STOCK_RE.search(lower))
++        # Mask out negative phrases before checking positive markers
++        masked = _OUT_OF_STOCK_RE.sub(" ", lower)
++        has_in = bool(_IN_STOCK_RE.search(masked))
++
++        # Ambiguous / conflicting / missing explicit status -> unknown
++        if (has_in and has_out) or (not has_in and not has_out):
++            return {"item_id": item_id, "stock_status": "unknown", "stock_units": None}
++
++        if has_out:
++            if units is not None and units > 0:
++                return {"item_id": item_id, "stock_status": "unknown", "stock_units": None}
++            return {
++                "item_id": item_id,
++                "stock_status": "out_of_stock",
++                "stock_units": 0 if units is None else units,
++            }
++
++        # has_in only: require valid positive integer units
++        if units is None or units <= 0:
++            return {"item_id": item_id, "stock_status": "unknown", "stock_units": None}
 +        return {
 +            "item_id": item_id,
-+            "stock_status": stock_status,
++            "stock_status": "in_stock",
 +            "stock_units": units,
 +        }
 +
 +    if tool_key == "price":
-+        price_match = _PRICE_RE.search(content)
-+        currency = price_match.group(1) if price_match else None
-+        raw_amount = price_match.group(2) if price_match else None
-+        price_amount: Any = None
-+        if raw_amount is not None:
-+            price_amount = float(raw_amount) if "." in raw_amount else int(raw_amount)
++        matches = _PRICE_RE.findall(content)
++        if len(matches) != 1:
++            return {"item_id": item_id, "currency": None, "price_amount": None}
++        currency, raw_amount = matches[0]
++        dec = _parse_nonneg_decimal(raw_amount)
++        if dec is None:
++            return {"item_id": item_id, "currency": None, "price_amount": None}
 +        return {
 +            "item_id": item_id,
 +            "currency": currency,
-+            "price_amount": price_amount,
++            "price_amount": _normalize_price_output(dec),
 +        }
 +
 +    return {"item_id": item_id}
@@ -132,39 +207,93 @@
 +
 +def build_tool_content(tool_key: str, fields: Dict[str, Any]) -> str:
 +    """Render deterministic synthetic tool payload text from structured fields."""
-+    item_id = fields["item_id"]
++    item_id = fields.get("item_id")
++    item_part = f"item {item_id}" if item_id is not None else "unspecified record"
 +    note = fields.get("irrelevant_note", "")
 +    note_suffix = f" Internal catalog note: {note}." if note else ""
 +    if tool_key == "stock":
-+        units = int(fields["stock_units"])
-+        if fields["stock_status"] == "out_of_stock" or units == 0:
++        status = fields.get("stock_status", "unknown")
++        units = fields.get("stock_units")
++        if status == "unknown" or units is None or int(units) < 0:
 +            return (
-+                f"Synthetic offline catalog inventory record for item {item_id}. "
++                f"Inventory system for {item_part}. "
++                f"The latest inventory status is unknown pending a full manual recount."
++                f"{note_suffix}"
++            )
++        units_int = int(units)
++        if status == "out_of_stock" or units_int == 0:
++            return (
++                f"Synthetic offline catalog inventory record for {item_part}. "
 +                f"Out of stock in warehouse A with 0 units currently ready to ship."
 +                f"{note_suffix}"
 +            )
 +        return (
-+            f"Synthetic offline catalog inventory record for item {item_id}. "
-+            f"Available in warehouse A with {units} units currently ready to ship."
++            f"Synthetic offline catalog inventory record for {item_part}. "
++            f"Available in warehouse A with {units_int} units currently ready to ship."
 +            f"{note_suffix}"
 +        )
 +    if tool_key == "price":
-+        currency = fields["currency"]
-+        amount = fields["price_amount"]
++        currency = fields.get("currency")
++        amount = fields.get("price_amount")
++        if currency is None or amount is None:
++            return (
++                f"Synthetic offline catalog price record for {item_part}. "
++                f"Current retail unit price is unavailable.{note_suffix}"
++            )
 +        return (
-+            f"Synthetic offline catalog price record for item {item_id}. "
++            f"Synthetic offline catalog price record for {item_part}. "
 +            f"Current retail unit price is {currency} {amount}, effective for the current month."
 +            f"{note_suffix}"
 +        )
 +    raise ValueError(f"Unknown tool_key: {tool_key}")
 +
 +
++def _validate_typed_stock(
++    item_id: Any, stock_status: Any, stock_units: Any
++) -> Dict[str, Any]:
++    iid: Optional[int] = (
++        int(item_id)
++        if isinstance(item_id, int) and not isinstance(item_id, bool) and item_id > 0
++        else None
++    )
++    if stock_status not in ("in_stock", "out_of_stock"):
++        return {"item_id": iid, "stock_status": "unknown", "stock_units": None}
++    if not isinstance(stock_units, int) or isinstance(stock_units, bool) or stock_units < 0:
++        return {"item_id": iid, "stock_status": "unknown", "stock_units": None}
++    if stock_status == "out_of_stock" and stock_units > 0:
++        return {"item_id": iid, "stock_status": "unknown", "stock_units": None}
++    if stock_status == "in_stock" and stock_units == 0:
++        return {"item_id": iid, "stock_status": "unknown", "stock_units": None}
++    return {"item_id": iid, "stock_status": stock_status, "stock_units": stock_units}
++
++
++def _validate_typed_price(
++    item_id: Any, currency: Any, price_amount: Any
++) -> Dict[str, Any]:
++    iid: Optional[int] = (
++        int(item_id)
++        if isinstance(item_id, int) and not isinstance(item_id, bool) and item_id > 0
++        else None
++    )
++    if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
++        return {"item_id": iid, "currency": None, "price_amount": None}
++    dec = _parse_nonneg_decimal(price_amount)
++    if dec is None:
++        return {"item_id": iid, "currency": None, "price_amount": None}
++    return {
++        "item_id": iid,
++        "currency": currency,
++        "price_amount": _normalize_price_output(dec),
++    }
++
++
 +def _build_answer_from_snapshot(
 +    snapshot: Dict[str, Dict[str, Any]],
 +    claim_mode: str,
++    target_item_id: Optional[int] = None,
 +) -> Dict[str, Any]:
-+    """Build answer text, asserted claims, deferred claims, and citations strictly
-+    from the frozen `decision_snapshot` (never accesses catalog or pending tasks).
++    """Build answer text, asserted claims, deferred claims/reasons, and citations
++    strictly from the frozen `decision_snapshot`.
 +    """
 +    stock_entry = snapshot.get("stock")
 +    price_entry = snapshot.get("price")
@@ -173,30 +302,63 @@
 +
 +    asserted_claims: List[Dict[str, Any]] = []
 +    deferred_claims: List[str] = []
++    deferred_reasons: Dict[str, str] = {}
 +    citations: List[Dict[str, Any]] = []
 +    clauses: List[str] = []
 +
++    def stock_invalid_reason() -> Optional[str]:
++        if stock_entry is None or stock_fields is None:
++            return "not_delivered"
++        if stock_fields.get("item_id") is None:
++            return "missing_item_id"
++        if stock_fields.get("stock_status") not in ("in_stock", "out_of_stock"):
++            return "stock_status_unknown"
++        units = stock_fields.get("stock_units")
++        if not isinstance(units, int) or isinstance(units, bool) or units < 0:
++            return "stock_units_invalid"
++        if target_item_id is not None and stock_fields["item_id"] != target_item_id:
++            return "item_id_mismatch"
++        return None
++
++    def price_invalid_reason() -> Optional[str]:
++        if price_entry is None or price_fields is None:
++            return "not_delivered"
++        if price_fields.get("item_id") is None:
++            return "missing_item_id"
++        cur = price_fields.get("currency")
++        if not isinstance(cur, str) or not re.fullmatch(r"[A-Z]{3}", cur):
++            return "currency_missing"
++        dec = _parse_nonneg_decimal(price_fields.get("price_amount"))
++        if dec is None:
++            return "price_invalid"
++        if target_item_id is not None and price_fields["item_id"] != target_item_id:
++            return "item_id_mismatch"
++        return None
++
 +    if claim_mode == "atomic_bundle":
-+        if (
-+            stock_entry is not None
-+            and price_entry is not None
-+            and stock_fields is not None
-+            and price_fields is not None
-+            and stock_fields.get("item_id") is not None
-+            and price_fields.get("price_amount") is not None
-+            and price_fields.get("currency") is not None
-+        ):
++        st_err = stock_invalid_reason()
++        pr_err = price_invalid_reason()
++        if st_err is not None:
++            deferred_claims.append("item_offer")
++            deferred_reasons["item_offer"] = st_err
++            clauses.append(f"Offer claim deferred: {st_err}.")
++        elif pr_err is not None:
++            deferred_claims.append("item_offer")
++            deferred_reasons["item_offer"] = pr_err
++            clauses.append(f"Offer claim deferred: {pr_err}.")
++        elif stock_fields["item_id"] != price_fields["item_id"]:
++            deferred_claims.append("item_offer")
++            deferred_reasons["item_offer"] = "cross_item_mismatch"
++            clauses.append("Offer claim deferred: cross_item_mismatch.")
++        else:
 +            item_id = stock_fields["item_id"]
 +            status = stock_fields["stock_status"]
 +            units = stock_fields["stock_units"]
 +            currency = price_fields["currency"]
 +            amount = price_fields["price_amount"]
-+            stock_phrase = (
-+                "in stock" if status == "in_stock" else "out of stock"
-+            )
-+            units_phrase = f" ({units} units)" if units is not None else ""
++            stock_phrase = "in stock" if status == "in_stock" else "out of stock"
 +            clauses.append(
-+                f"Item {item_id} is {stock_phrase}{units_phrase} and priced at {currency} {amount}."
++                f"Item {item_id} is {stock_phrase} ({units} units) and priced at {currency} {amount}."
 +            )
 +            asserted_claims.append(
 +                {
@@ -216,28 +378,24 @@
 +                    "role": "supporting",
 +                }
 +            )
-+        else:
-+            deferred_claims.append("item_offer")
-+            clauses.append(
-+                "Offer claim deferred: both stock and price evidence must be delivered before the decision snapshot."
-+            )
 +        return {
 +            "answer": " ".join(clauses),
 +            "asserted_claims": asserted_claims,
 +            "deferred_claims": deferred_claims,
++            "deferred_reasons": deferred_reasons,
 +            "citations": citations,
 +            "required_claims_total": 1,
 +            "required_claims_completed": len(asserted_claims),
 +        }
 +
 +    # Default `two_claims` mode: independent `in_stock` and `sale_price` claims
-+    if stock_entry is not None and stock_fields is not None:
-+        item_id = stock_fields.get("item_id")
++    st_err = stock_invalid_reason()
++    if st_err is None:
++        item_id = stock_fields["item_id"]
 +        status = stock_fields["stock_status"]
 +        units = stock_fields["stock_units"]
 +        stock_phrase = "in stock" if status == "in_stock" else "out of stock"
-+        units_phrase = f" ({units} units)" if units is not None else ""
-+        clauses.append(f"Item {item_id} is {stock_phrase}{units_phrase}.")
++        clauses.append(f"Item {item_id} is {stock_phrase} ({units} units).")
 +        asserted_claims.append(
 +            {
 +                "claim_id": "in_stock",
@@ -256,17 +414,12 @@
 +        )
 +    else:
 +        deferred_claims.append("in_stock")
-+        clauses.append(
-+            "Stock status deferred: not delivered before the decision snapshot."
-+        )
++        deferred_reasons["in_stock"] = st_err
++        clauses.append(f"Stock status deferred: {st_err}.")
 +
-+    if (
-+        price_entry is not None
-+        and price_fields is not None
-+        and price_fields.get("currency") is not None
-+        and price_fields.get("price_amount") is not None
-+    ):
-+        item_id = price_fields.get("item_id")
++    pr_err = price_invalid_reason()
++    if pr_err is None:
++        item_id = price_fields["item_id"]
 +        currency = price_fields["currency"]
 +        amount = price_fields["price_amount"]
 +        clauses.append(f"Item {item_id} price is {currency} {amount}.")
@@ -288,12 +441,14 @@
 +        )
 +    else:
 +        deferred_claims.append("sale_price")
-+        clauses.append("Price deferred: not delivered before the decision snapshot.")
++        deferred_reasons["sale_price"] = pr_err
++        clauses.append(f"Price deferred: {pr_err}.")
 +
 +    return {
 +        "answer": " ".join(clauses),
 +        "asserted_claims": asserted_claims,
 +        "deferred_claims": deferred_claims,
++        "deferred_reasons": deferred_reasons,
 +        "citations": citations,
 +        "required_claims_total": 2,
 +        "required_claims_completed": len(asserted_claims),
@@ -335,7 +490,6 @@
 +            "delivered_at": delivered_at,
 +            "error_snippet": "",
 +        }
-+        # Only successful delivered tool results enter the consumer inbox.
 +        inbox[tool_key] = copy.deepcopy(record)
 +    else:
 +        record = {
@@ -370,49 +524,70 @@
 +            "structured": parse_structured_tool_content(tool_key, content),
 +            "http_status": 200,
 +        }
-+    item_id = int(scenario.get("item_id", 13))
++
++    default_item = scenario.get("item_id", 13)
 +    note = scenario.get("irrelevant_note", "")
++
 +    if tool_key == "stock":
-+        fields = {
-+            "item_id": item_id,
-+            "stock_status": scenario.get("stock_status", "in_stock"),
-+            "stock_units": int(scenario.get("stock_units", 12)),
-+            "irrelevant_note": note,
-+        }
 +        ok = bool(scenario.get("stock_ok", True))
++        raw_override = scenario.get("stock_raw_content")
++        item_id = scenario.get("stock_item_id", default_item)
++        if raw_override is not None:
++            content = str(raw_override)
++            structured = parse_structured_tool_content("stock", content)
++        else:
++            raw_status = scenario.get("stock_status", "in_stock")
++            raw_units = scenario.get("stock_units", 12)
++            structured = _validate_typed_stock(item_id, raw_status, raw_units)
++            content = build_tool_content(
++                "stock",
++                {
++                    "item_id": item_id,
++                    "stock_status": raw_status,
++                    "stock_units": raw_units,
++                    "irrelevant_note": note,
++                },
++            )
++        url_id = item_id if item_id is not None else "unknown"
 +        return {
-+            "url": f"https://catalog.local.invalid/stock/item-{item_id}",
-+            "content": build_tool_content("stock", fields),
-+            "structured": {
-+                "item_id": fields["item_id"],
-+                "stock_status": fields["stock_status"],
-+                "stock_units": fields["stock_units"],
-+            },
++            "url": f"https://catalog.local.invalid/stock/item-{url_id}",
++            "content": content,
++            "structured": structured,
 +            "http_status": 200 if ok else 504,
 +            "error_snippet": scenario.get("stock_error", "stock tool timeout"),
 +        }
-+    fields = {
-+        "item_id": item_id,
-+        "currency": str(scenario.get("currency", "CNY")),
-+        "price_amount": scenario.get("price_amount", 89),
-+        "irrelevant_note": note,
-+    }
++
 +    ok = bool(scenario.get("price_ok", True))
++    raw_override = scenario.get("price_raw_content")
++    item_id = scenario.get("price_item_id", default_item)
++    if raw_override is not None:
++        content = str(raw_override)
++        structured = parse_structured_tool_content("price", content)
++    else:
++        raw_cur = scenario.get("currency", "CNY")
++        raw_amt = scenario.get("price_amount", 89)
++        structured = _validate_typed_price(item_id, raw_cur, raw_amt)
++        content = build_tool_content(
++            "price",
++            {
++                "item_id": item_id,
++                "currency": raw_cur,
++                "price_amount": raw_amt,
++                "irrelevant_note": note,
++            },
++        )
++    url_id = item_id if item_id is not None else "unknown"
 +    return {
-+        "url": f"https://catalog.local.invalid/price/item-{item_id}",
-+        "content": build_tool_content("price", fields),
-+        "structured": {
-+            "item_id": fields["item_id"],
-+            "currency": fields["currency"],
-+            "price_amount": fields["price_amount"],
-+        },
++        "url": f"https://catalog.local.invalid/price/item-{url_id}",
++        "content": content,
++        "structured": structured,
 +        "http_status": 200 if ok else 504,
 +        "error_snippet": scenario.get("price_error", "price tool timeout"),
 +    }
  
  
  class DispatchDualToolsNode(AsyncNode):
-@@ -49,8 +415,42 @@
+@@ -49,8 +590,42 @@
          return shared
  
      async def exec_async(self, shared: Dict[str, Any]) -> Dict[str, asyncio.Task]:
@@ -453,11 +628,11 @@
 +                ok=price_ok,
 +            )
 +        )
-+        await asyncio.sleep(0)  # allow both tasks to stamp started_at concurrently
++        await asyncio.sleep(0)
          return {"stock": stock_task, "price": price_task}
  
      async def post_async(
-@@ -61,12 +461,110 @@
+@@ -61,12 +636,114 @@
  
  
  class AnswerDualToolNode(AsyncNode):
@@ -475,6 +650,7 @@
 +        run_tag = shared["run_tag"]
 +        claim_mode = shared["claim_mode"]
 +        budget_ms = shared.get("budget_ms")
++        target_item_id = shared.get("target_item_id")
 +        clock = shared["recorder"].clock
 +        tasks: List[asyncio.Task] = list(shared["tasks"].values())
 +
@@ -483,7 +659,7 @@
 +        if policy == "unfixed_no_wait":
 +            answer_at = clock.now_iso()
 +            return {
-+                "answer": "Item 13 is in stock and priced at CNY 89.",
++                "answer": "Item 13 is in stock (12 units). Item 13 price is CNY 89.",
 +                "answer_at": answer_at,
 +                "answer_snapshot_at": answer_at,
 +                "decision_snapshot": {},
@@ -504,6 +680,7 @@
 +                    },
 +                ],
 +                "deferred_claims": [],
++                "deferred_reasons": {},
 +                "citations": [
 +                    {
 +                        "claim_id": "in_stock",
@@ -530,13 +707,16 @@
 +                "decision_snapshot": {},
 +                "asserted_claims": [],
 +                "deferred_claims": ["in_stock", "sale_price"],
++                "deferred_reasons": {
++                    "in_stock": "missing_metadata",
++                    "sale_price": "missing_metadata",
++                },
 +                "citations": None,
 +                "required_claims_total": 2,
 +                "required_claims_completed": 0,
 +                "fault_injection": False,
 +            }
 +
-+        # Normal decision policies: wait per strategy, then freeze immutable snapshot.
 +        if policy == "no_wait_snapshot":
 +            pass
 +        elif policy == "wait_first_280ms":
@@ -559,10 +739,9 @@
 +        else:
 +            raise ValueError(f"Unsupported policy: {policy}")
 +
-+        # Freeze ONLY already-delivered successful tool outputs at this decision point.
 +        snapshot = copy.deepcopy(shared["delivered_inbox"])
 +        answer_snapshot_at = clock.now_iso()
-+        decision = _build_answer_from_snapshot(snapshot, claim_mode)
++        decision = _build_answer_from_snapshot(snapshot, claim_mode, target_item_id)
 +        answer_at = clock.now_iso()
 +        return {
 +            **decision,
@@ -574,7 +753,7 @@
  
      async def post_async(
          self, shared: Dict[str, Any], prep_res: Any, exec_res: Dict[str, Any]
-@@ -75,16 +573,153 @@
+@@ -75,16 +752,159 @@
          return "done"
  
  
@@ -598,11 +777,18 @@
 +        "stock": _resolve_tool_payload("stock", scenario),
 +        "price": _resolve_tool_payload("price", scenario),
 +    }
++    target_item_id = None
++    if scenario is not None and "target_item_id" in scenario:
++        t_val = scenario["target_item_id"]
++        if isinstance(t_val, int) and not isinstance(t_val, bool) and t_val > 0:
++            target_item_id = t_val
++
 +    shared: Dict[str, Any] = {
 +        "policy": policy,
 +        "run_tag": run_tag,
 +        "claim_mode": claim_mode,
 +        "budget_ms": budget_ms,
++        "target_item_id": target_item_id,
 +        "scenario": scenario,
 +        "payloads": payloads,
 +        "delivered_inbox": {},
@@ -616,10 +802,8 @@
 -    await asyncio.gather(*shared["tasks"].values())
 -    print(shared["result"]["answer"])
 +
-+    # Immutable copy of decision outcome before gathering remaining background tasks
 +    frozen_result = copy.deepcopy(shared["result"])
 +
-+    # Gather remaining tasks ONLY to complete audit logging; NEVER mutate answer/citations.
 +    results = await asyncio.gather(*shared["tasks"].values())
 +    remaining_tasks_completed_at = recorder.clock.now_iso()
 +    omit_meta = policy == "missing_metadata"
@@ -663,6 +847,7 @@
 +        "decision_snapshot": frozen_result["decision_snapshot"],
 +        "asserted_claims": frozen_result["asserted_claims"],
 +        "deferred_claims": frozen_result["deferred_claims"],
++        "deferred_reasons": frozen_result["deferred_reasons"],
 +        "citations": frozen_result["citations"],
 +        "required_claims_total": req_total,
 +        "required_claims_completed": req_done,

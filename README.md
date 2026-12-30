@@ -12,12 +12,15 @@
 请严格区分三个层次：
 1. **已交付（Delivered）**：异步工具的结果已在回答时刻前抵达消费端（`delivered_at <= answer_at`）。
 2. **已引用（Cited）**：助手在轨迹中显式声明了引用该 `call_id` 的主张（TrajectLint `--provenance-strict` 严格审计校验 **Delivered + Cited**，即 `R08`；单独脱敏不执行 `R08`）。
-3. **已使用（Used）**：回答正文确实由决策时刻冻结的证据快照生成，而非静态模板或后台目录。TrajectLint 的通用轨迹审计**不猜测自然语言事实**；在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中，维护方通过 `decision_snapshot` 与限定范围的确定性字段一致性检查器演示了 **Delivered + Cited + Used**：
-   - 先复现反例：等待全部结果、时序严格 `GO`，只把目录价格从 `89` 改为 `137`，静态答案仍答 `89`；
-   - 再验证修复：仅基于决策时刻已交付成功结果的快照生成答案与引用，答案随输入变为 `137`，未交付或失败字段显式暂缓（`independent_third_party_adoption = 0`）。
+3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；本仓库提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中通过三步对照演示（`independent_third_party_adoption = 0`）：
+   - **第 1 步**：工具新价格驱动回答动态变化（`GO` + MoonBit/Python 字段核验 `VERIFIED`）；
+   - **第 2 步**：保持时序正常、仅篡改正文或互换引用（时序仍 `GO`，而字段核验均拒绝 `MISMATCH`）；
+   - **第 3 步**：库存未知时仅断言有效价格并显式暂缓库存，完成率 `1/2`（`5000` bps）。
+   - 注意：结构化字段一致**不能证明模型内部实际使用过证据**，受控干预仅说明在测试场景中回答对输入敏感，不构成通用自然语言事实核查。
 
 ```sh
 node scripts/demo_pocketflow_decision_tradeoff.mjs
+node scripts/verify_field_binding_contract.mjs
 node scripts/verify_external_pocketflow.mjs
 ```
 

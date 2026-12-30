@@ -22,6 +22,7 @@ const REQUIRED_PATHS = [
   'dependency_slice.mbt',
   'minimizer.mbt',
   'recorder.mbt',
+  'field_binding.mbt',
   'cmd/bridge/bridge.mbt',
   'cmd/main/main.mbt',
 ]

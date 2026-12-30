@@ -61,6 +61,12 @@ node wait.mjs samples/02-on-time.jsonl
 - 分类声明：`maintainer_instrumented_external_oss_example`（**自建接入**，非仅格式兼容，且 `independent_third_party_adoption: 0`）。
 - 一键复现：`node scripts/verify_external_pocketflow.mjs`。
 
+### 可选纯 MoonBit 结构化主张-证据字段绑定 API（`field_binding.mbt`）
+
+- 在不改动既有公开接口与默认 `R08` / `GO` / `HOLD` 语义的前提下，新增独立可选入口 `verify_field_bindings` 与 `verify_field_bindings_json`（及可选 JS/WasmGC 桥导出 `verify_field_bindings`）。
+- 输入为预解析的类型化字段（`int`、归一化定点 `decimal`、`bool`、`enum`、`unknown`）与显式引用/主张绑定，分别输出 `temporal_available_ok`、`citation_matching_ok`、`value_consistency_ok`、匿名原因码与 `task_completion_rate_bps` / `abstention_rate_bps`（零原始 ID/值回显）。
+- **边界说明**：结构化字段一致性仅验证类型化记录之间的绑定与精确值一致，**不能证明模型内部实际使用过证据**，不构成通用自然语言事实核查；仓外消费者与双后端/Python 参考对照见 `integration/field_binding_consumer/` 与 `node scripts/verify_field_binding_contract.mjs`。
+
 模型未模拟排队、取消、资源争用、后续事件重排、重新生成答案或用户反馈；不构成上线延迟预测。模拟 GO 不证明原记录可发布或回答属实。
 
 ## 现场测量超时开销

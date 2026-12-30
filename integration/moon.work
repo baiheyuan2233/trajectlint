@@ -4,4 +4,5 @@ members = [
   "./demo_60s",
   "./moon_trace",
   "./openhands",
+  "./field_binding_consumer",
 ]

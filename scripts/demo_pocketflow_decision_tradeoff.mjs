@@ -1,38 +1,30 @@
-// Offline randomized decision-tradeoff demonstration for PocketFlow:
-// 1. Shows that a timing-valid (GO) static-answer trace can STILL report the
-//    wrong value when delivered evidence changes (delivered + cited != used).
-// 2. Runs a randomized synthetic price/stock scenario through the decision-snapshot
-//    PocketFlow agent across:
-//      - fault injection (`unfixed_no_wait`)
-//      - partial wait (`wait_first_280ms` -> 50% completion, field-consistent)
-//      - timeout deferral (`wait_first_280ms` tight timings -> 0% completion, HOLD)
-//      - re-run with `wait_all_required` -> 100% completion, GO, field-consistent
-// Outputs anonymized aggregate JSON to `_build/eval/pocketflow_decision_tradeoff.json`.
+// Three-step offline decision-tradeoff demo for PocketFlow + Pure MoonBit API:
+//   Step 1: Controlled tool price change drives answer change (GO + VERIFIED).
+//   Step 2: Valid timestamps kept; ONLY answer text or citations tampered ->
+//           strict temporal audit stays GO while MoonBit & Python field checks REJECT.
+//   Step 3: Unknown stock status -> generator completes 1/2 (5000 bps), defers
+//           in_stock with explicit reason, asserts valid price only.
+// Scope notice: deterministic structured field binding ONLY — NOT general fact-checking.
 import assert from 'node:assert/strict'
 import {spawnSync} from 'node:child_process'
 import {mkdirSync, writeFileSync} from 'node:fs'
 import {resolve} from 'node:path'
-import {audit_publishable} from '../_build/js/release/build/cmd/bridge/bridge.js'
+import {audit_publishable, verify_field_bindings} from '../_build/js/release/build/cmd/bridge/bridge.js'
 
 const dir = resolve('integration/external_pocketflow')
-function findPython() {
-  for (const bin of ['python3', 'python']) {
-    const r = spawnSync(bin, ['--version'], {encoding: 'utf8'})
-    if (!r.error && r.status === 0 && /Python 3\./.test(r.stdout + r.stderr)) return bin
-  }
-  throw new Error('Python 3 not found')
-}
-const pyBin = findPython()
+const pyBin = ['python3', 'python'].find(b => {
+  const r = spawnSync(b, ['--version'], {encoding: 'utf8'})
+  return !r.error && r.status === 0 && /Python 3\./.test(r.stdout + r.stderr)
+})
+if (!pyBin) throw new Error('Python 3 not found')
 
-function runPf(policy, tag, scenario, budgetMs = null) {
-  const args = ['-B', resolve(dir, 'agent_instrumented.py'), '--policy', policy, '--run-tag', tag, '--detailed', '--scenario-json', JSON.stringify(scenario)]
-  if (budgetMs !== null) args.push('--budget-ms', String(budgetMs))
-  const res = spawnSync(pyBin, args, {encoding: 'utf8'})
-  if (res.status !== 0) throw new Error(`PocketFlow run failed (${policy}): ${res.stderr}`)
+function runPf(policy, tag, scenario) {
+  const res = spawnSync(pyBin, ['-B', resolve(dir, 'agent_instrumented.py'), '--policy', policy, '--run-tag', tag, '--detailed', '--scenario-json', JSON.stringify(scenario)], {encoding: 'utf8'})
+  if (res.status !== 0) throw new Error(res.stderr)
   return JSON.parse(res.stdout)
 }
 
-function checkFc(detail) {
+function checkPyFc(detail) {
   const code = `
 import json, sys
 sys.path.insert(0, ${JSON.stringify(dir)})
@@ -40,127 +32,132 @@ from field_consistency import check_claim_field_consistency
 p = json.loads(sys.stdin.read())
 print(json.dumps(check_claim_field_consistency(p['jsonl'], p['asserted_claims'])))
 `
-  const res = spawnSync(pyBin, ['-B', '-c', code], {
-    input: JSON.stringify({jsonl: detail.jsonl, asserted_claims: detail.asserted_claims}),
-    encoding: 'utf8',
-  })
-  if (res.status !== 0) throw new Error(`field_consistency failed: ${res.stderr}`)
+  const res = spawnSync(pyBin, ['-B', '-c', code], {input: JSON.stringify({jsonl: detail.jsonl, asserted_claims: detail.asserted_claims}), encoding: 'utf8'})
+  if (res.status !== 0) throw new Error(res.stderr)
   return JSON.parse(res.stdout)
 }
 
-// Part 1: Timing-valid static answer (delivered + cited, NOT used)
-const staticDelivered = 137
-const staticStaleTrace = JSON.parse(runPf('wait_all_required', 'static_demo', {
-  item_id: 13, stock_status: 'in_stock', stock_units: 12, currency: 'CNY', price_amount: staticDelivered,
-  stock_compute_ms: 20, stock_delivery_ms: 30, price_compute_ms: 20, price_delivery_ms: 30,
-}).jsonl)
-// Deliberately replace answer text with stale 89 while keeping valid timestamps and citations
-staticStaleTrace.turns[1].content = 'Item 13 is in stock (12 units). Item 13 price is CNY 89.'
-const staleJsonl = JSON.stringify(staticStaleTrace) + '\n'
-const staleAudit = JSON.parse(audit_publishable(staleJsonl))
-const staleFc = checkFc({
-  jsonl: staleJsonl,
-  asserted_claims: [
-    {claim_id: 'in_stock', call_ids: ['pf_stock_static_demo'], item_id: 13, stock_status: 'in_stock', stock_units: 12},
-    {claim_id: 'sale_price', call_ids: ['pf_price_static_demo'], item_id: 13, currency: 'CNY', price_amount: 89},
-  ],
-})
-assert.equal(staleAudit.verdict, 'GO', 'timing audit alone passes stale static answer')
-assert.equal(staleFc.ok, false, 'deterministic field checker catches stale 89 vs delivered 137')
-
-// Part 2: Randomized synthetic scenario (no hardcoded price/units)
-const randPrice = 100 + Math.floor(Math.random() * 800)
-const randUnits = 1 + Math.floor(Math.random() * 50)
-const randItemId = 20 + Math.floor(Math.random() * 70)
-const baseScenario = {
-  item_id: randItemId,
-  stock_status: 'in_stock',
-  stock_units: randUnits,
-  currency: 'CNY',
-  price_amount: randPrice,
-  stock_compute_ms: 40,
-  stock_delivery_ms: 50,
-  price_compute_ms: 150,
-  price_delivery_ms: 270,
+function buildMoonBitInput(doc, claims, reqTotal, overrides = {}) {
+  const ans = doc.turns[1]
+  const evidence = ans.tool_calls.map(tc => ({
+    call_id: tc.call_id,
+    status: tc.status,
+    delivered_at: tc.delivered_at || '',
+    fields: tc.tool_name.startsWith('stock')
+      ? (overrides.stockFields || [])
+      : (overrides.priceFields || []),
+  }))
+  const assertions = claims.map(c => ({
+    claim_id: c.claim_id,
+    call_ids: c.call_ids,
+    expected_fields: c.claim_id === 'in_stock'
+      ? [
+          {key: 'item_id', type: 'int', value: c.item_id},
+          {key: 'stock_status', type: 'enum', value: c.stock_status},
+          {key: 'stock_units', type: 'int', value: c.stock_units},
+        ]
+      : [
+          {key: 'item_id', type: 'int', value: c.item_id},
+          {key: 'currency', type: 'enum', value: c.currency},
+          {key: 'price_amount', type: 'decimal', value: String(c.price_amount)},
+        ],
+  }))
+  return JSON.stringify({
+    answer_at: ans.timestamp,
+    required_claims_total: reqTotal,
+    has_unparsed_factual_text: Boolean(overrides.hasUnparsed),
+    citations: ans.citations || [],
+    assertions,
+    evidence,
+  })
 }
 
-const unfixed = runPf('unfixed_no_wait', 'd_unfixed', baseScenario)
-const unfixedAud = JSON.parse(audit_publishable(unfixed.jsonl))
-const unfixedFc = checkFc(unfixed)
-assert.equal(unfixedAud.verdict, 'HOLD')
-assert.equal(unfixedFc.ok, false)
+// Step 1: Tool price change drives answer change
+const newPrice = 100 + Math.floor(Math.random() * 800)
+const sc1 = {
+  item_id: 13, stock_status: 'in_stock', stock_units: 12, currency: 'CNY', price_amount: newPrice,
+  stock_compute_ms: 20, stock_delivery_ms: 20, price_compute_ms: 20, price_delivery_ms: 20,
+}
+const s1 = runPf('wait_all_required', 's1', sc1)
+const s1Aud = JSON.parse(audit_publishable(s1.jsonl))
+const s1PyFc = checkPyFc(s1)
+const s1MbFc = JSON.parse(verify_field_bindings(buildMoonBitInput(JSON.parse(s1.jsonl), s1.asserted_claims, 2, {
+  stockFields: [{key: 'item_id', type: 'int', value: 13}, {key: 'stock_status', type: 'enum', value: 'in_stock'}, {key: 'stock_units', type: 'int', value: 12}],
+  priceFields: [{key: 'item_id', type: 'int', value: 13}, {key: 'currency', type: 'enum', value: 'CNY'}, {key: 'price_amount', type: 'decimal', value: String(newPrice)}],
+})))
+assert.equal(s1Aud.verdict, 'GO')
+assert.equal(s1PyFc.verdict, 'VERIFIED')
+assert.equal(s1MbFc.verdict, 'VERIFIED')
+assert.ok(s1.answer.includes(`CNY ${newPrice}`))
 
-const partial = runPf('wait_first_280ms', 'd_partial', baseScenario)
-const partialAud = JSON.parse(audit_publishable(partial.jsonl))
-const partialFc = checkFc(partial)
-assert.equal(partialAud.verdict, 'GO')
-assert.equal(partialFc.ok, true)
-assert.equal(partial.task_completion_rate_bps, 5000)
+// Step 2: Timing stays valid (GO), tamper answer text & swapped citations -> rejected
+const s2TextDoc = JSON.parse(s1.jsonl)
+s2TextDoc.turns[1].content = s2TextDoc.turns[1].content.replace(`CNY ${newPrice}`, `CNY ${newPrice}0`)
+const s2TextAud = JSON.parse(audit_publishable(JSON.stringify(s2TextDoc) + '\n'))
+const s2TextPyFc = checkPyFc({jsonl: JSON.stringify(s2TextDoc), asserted_claims: s1.asserted_claims})
+assert.equal(s2TextAud.verdict, 'GO')
+assert.equal(s2TextPyFc.verdict, 'MISMATCH')
 
-const timeoutDeferred = runPf('wait_first_280ms', 'd_timeout', {
-  ...baseScenario,
-  stock_compute_ms: 180,
-  stock_delivery_ms: 220,
-  price_compute_ms: 180,
-  price_delivery_ms: 260,
+const s2SwapDoc = JSON.parse(s1.jsonl)
+const tmpIds = s2SwapDoc.turns[1].citations[0].call_ids
+s2SwapDoc.turns[1].citations[0].call_ids = s2SwapDoc.turns[1].citations[1].call_ids
+s2SwapDoc.turns[1].citations[1].call_ids = tmpIds
+const s2SwapAud = JSON.parse(audit_publishable(JSON.stringify(s2SwapDoc) + '\n'))
+const s2SwapPyFc = checkPyFc({jsonl: JSON.stringify(s2SwapDoc), asserted_claims: s1.asserted_claims})
+const s2SwapMbFc = JSON.parse(verify_field_bindings(buildMoonBitInput(s2SwapDoc, s1.asserted_claims, 2, {
+  stockFields: [{key: 'item_id', type: 'int', value: 13}, {key: 'stock_status', type: 'enum', value: 'in_stock'}, {key: 'stock_units', type: 'int', value: 12}],
+  priceFields: [{key: 'item_id', type: 'int', value: 13}, {key: 'currency', type: 'enum', value: 'CNY'}, {key: 'price_amount', type: 'decimal', value: String(newPrice)}],
+})))
+assert.equal(s2SwapAud.verdict, 'GO')
+assert.equal(s2SwapPyFc.verdict, 'MISMATCH')
+assert.equal(s2SwapMbFc.verdict, 'MISMATCH')
+
+// Step 3: Unknown stock -> reports valid price only, 1/2 completion (5000 bps)
+const s3 = runPf('wait_all_required', 's3', {
+  ...sc1,
+  stock_raw_content: 'Inventory system for item 13. The latest inventory status is unknown pending a full manual recount.',
 })
-const timeoutAud = JSON.parse(audit_publishable(timeoutDeferred.jsonl))
-assert.equal(timeoutAud.verdict, 'HOLD')
-assert.equal(timeoutDeferred.task_completion_rate_bps, 0)
-assert.equal(timeoutDeferred.abstention_rate_bps, 10000)
-
-const rerunAll = runPf('wait_all_required', 'd_all', baseScenario)
-const rerunAud = JSON.parse(audit_publishable(rerunAll.jsonl))
-const rerunFc = checkFc(rerunAll)
-assert.equal(rerunAud.verdict, 'GO')
-assert.equal(rerunFc.ok, true)
-assert.equal(rerunAll.task_completion_rate_bps, 10000)
-assert.ok(rerunAll.answer.includes(`CNY ${randPrice}`))
-assert.ok(rerunAll.answer.includes(`Item ${randItemId}`))
+const s3Aud = JSON.parse(audit_publishable(s3.jsonl))
+const s3PyFc = checkPyFc(s3)
+const s3MbFc = JSON.parse(verify_field_bindings(buildMoonBitInput(JSON.parse(s3.jsonl), s3.asserted_claims, 2, {
+  stockFields: [{key: 'item_id', type: 'int', value: 13}, {key: 'stock_status', type: 'unknown'}, {key: 'stock_units', type: 'unknown'}],
+  priceFields: [{key: 'item_id', type: 'int', value: 13}, {key: 'currency', type: 'enum', value: 'CNY'}, {key: 'price_amount', type: 'decimal', value: String(newPrice)}],
+})))
+assert.equal(s3Aud.verdict, 'GO')
+assert.equal(s3PyFc.verdict, 'VERIFIED')
+assert.equal(s3MbFc.verdict, 'VERIFIED')
+assert.equal(s3.required_claims_completed, 1)
+assert.equal(s3.task_completion_rate_bps, 5000)
+assert.equal(s3MbFc.task_completion_rate_bps, 5000)
 
 const summary = {
   ok: true,
   integration_kind: 'maintainer_instrumented_external_oss_example',
   independent_third_party_adoption: 0,
-  checker_scope: 'demo_deterministic_structured_field_checker_not_general_fact_checking',
-  part1_timing_valid_stale_answer: {
-    strict_audit_verdict: staleAudit.verdict,
-    field_consistency_ok: staleFc.ok,
-    inconsistent_claims: staleFc.inconsistent_claims,
-    lesson: 'delivered_and_cited_does_not_prove_used',
+  checker_scope: 'structured_field_binding_only_not_general_fact_checking',
+  step1_price_drives_answer: {
+    strict_audit_verdict: s1Aud.verdict,
+    python_field_verdict: s1PyFc.verdict,
+    moonbit_field_verdict: s1MbFc.verdict,
+    task_completion_rate_bps: s1.task_completion_rate_bps,
   },
-  part2_randomized_decision_snapshot: {
-    randomized_inputs_anonymous: true,
-    unfixed_no_wait_fault_injection: {
-      strict_audit_verdict: unfixedAud.verdict,
-      field_consistency_ok: unfixedFc.ok,
-      task_completion_rate_bps: unfixed.task_completion_rate_bps,
-      abstention_rate_bps: unfixed.abstention_rate_bps,
-      observed_wait_ms: unfixed.observed_wait_ms,
-    },
-    wait_first_280ms_partial: {
-      strict_audit_verdict: partialAud.verdict,
-      field_consistency_ok: partialFc.ok,
-      task_completion_rate_bps: partial.task_completion_rate_bps,
-      abstention_rate_bps: partial.abstention_rate_bps,
-      observed_wait_ms: partial.observed_wait_ms,
-    },
-    timeout_deferred: {
-      strict_audit_verdict: timeoutAud.verdict,
-      task_completion_rate_bps: timeoutDeferred.task_completion_rate_bps,
-      abstention_rate_bps: timeoutDeferred.abstention_rate_bps,
-      observed_wait_ms: timeoutDeferred.observed_wait_ms,
-    },
-    wait_all_required_rerun: {
-      strict_audit_verdict: rerunAud.verdict,
-      field_consistency_ok: rerunFc.ok,
-      task_completion_rate_bps: rerunAll.task_completion_rate_bps,
-      abstention_rate_bps: rerunAll.abstention_rate_bps,
-      observed_wait_ms: rerunAll.observed_wait_ms,
-    },
+  step2_valid_timing_tampered_text_and_citations: {
+    tampered_text_strict_audit: s2TextAud.verdict,
+    tampered_text_python_field_verdict: s2TextPyFc.verdict,
+    swapped_citation_strict_audit: s2SwapAud.verdict,
+    swapped_citation_python_field_verdict: s2SwapPyFc.verdict,
+    swapped_citation_moonbit_field_verdict: s2SwapMbFc.verdict,
+  },
+  step3_unknown_stock_partial_completion: {
+    strict_audit_verdict: s3Aud.verdict,
+    python_field_verdict: s3PyFc.verdict,
+    moonbit_field_verdict: s3MbFc.verdict,
+    deferred_claims: s3.deferred_claims,
+    required_claims_completed: s3.required_claims_completed,
+    required_claims_total: s3.required_claims_total,
+    task_completion_rate_bps: s3.task_completion_rate_bps,
   },
 }
-
 mkdirSync('_build/eval', {recursive: true})
 writeFileSync('_build/eval/pocketflow_decision_tradeoff.json', JSON.stringify(summary, null, 2))
 console.log(JSON.stringify(summary))

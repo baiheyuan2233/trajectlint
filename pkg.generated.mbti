@@ -141,6 +141,10 @@ pub fn utf8_byte_len(String) -> Int32
 
 pub fn validate_publishable_json_obj(Map[String, @json.Json], clean_id_cache? : Map[String, Bool]) -> Result[Unit, String]
 
+pub fn verify_field_bindings(AnswerFieldCheckInput) -> FieldBindingReport
+
+pub fn verify_field_bindings_json(String) -> Result[FieldBindingReport, String]
+
 // Errors
 
 // Types and methods
@@ -149,6 +153,16 @@ pub(all) struct AnswerCitation {
   claim_id : String
   call_ids : Array[String]
   role : ClaimRole
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AnswerFieldCheckInput {
+  answer_at : String
+  required_claims_total : Int32
+  has_unparsed_factual_text : Bool
+  citations : Array[CitationBinding]
+  assertions : Array[ClaimAssertion]
+  evidence : Array[EvidenceRecord]
 }
 
 #derive(Eq, @debug.Debug)
@@ -356,6 +370,30 @@ pub(all) struct CitationAuditResult {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct CitationBinding {
+  claim_id : String
+  role : String
+  call_ids : Array[String]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ClaimAssertion {
+  claim_id : String
+  call_ids : Array[String]
+  expected_fields : Array[TypedField]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct ClaimFieldCheckResult {
+  claim_pos : Int32
+  temporal_available : Bool
+  citation_matched : Bool
+  value_consistent : Bool
+  unverifiable_reasons : Array[String]
+  mismatch_reasons : Array[String]
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum ClaimRole {
   Supporting
   NegativeEvidence
@@ -385,6 +423,33 @@ pub(all) enum EpistemicClass {
   ProvableViolation
   CandidateRootCause
   InsufficientEvidence
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct EvidenceRecord {
+  call_id : String
+  status : String
+  delivered_at : String
+  fields : Array[TypedField]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct FieldBindingReport {
+  verdict : String
+  temporal_available_ok : Bool
+  citation_matching_ok : Bool
+  value_consistency_ok : Bool
+  required_claims_total : Int32
+  verified_claims : Int32
+  mismatched_claims : Int32
+  unverifiable_claims : Int32
+  deferred_claims : Int32
+  task_completion_rate_bps : Int32
+  abstention_rate_bps : Int32
+  unverifiable_reasons : Array[String]
+  mismatch_reasons : Array[String]
+  claim_results : Array[ClaimFieldCheckResult]
+  scope_notice : String
 }
 
 #derive(Eq, @debug.Debug)
@@ -756,6 +821,21 @@ pub(all) struct Turn {
 pub(all) struct TurnProvenanceMeta {
   turn_index : Int32
   citations : Array[AnswerCitation]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TypedField {
+  key : String
+  value : TypedFieldValue
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TypedFieldValue {
+  IntVal(Int64)
+  DecimalVal(Int64, Int32)
+  BoolVal(Bool)
+  EnumVal(String)
+  Unknown
 }
 
 #derive(Eq, @debug.Debug)
