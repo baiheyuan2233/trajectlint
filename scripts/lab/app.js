@@ -1,7 +1,7 @@
 const el = id => document.getElementById(id)
 const wasmBytes = () => Uint8Array.from(atob('__BINARY__'), c => c.charCodeAt(0))
 let nano = false
-let mode = 'timing', engine, worker, timeout, sample
+let mode = 'timing', engine, worker, timeout, sample, inputVersion = 0
 const reasons = {
   'R08-FUTURE-EVIDENCE':'证据迟于回答交付',
   'R08-ORPHAN-ANSWER-REF':'引用指向不存在的调用',
@@ -79,11 +79,13 @@ function update() {
   if (mode === 'email') reason = '用户消息保留了合成邮箱。即使时序正确，分享前仍要处理隐私。'
   render(report,base,reason)
   replayDemo(false)
+  globalThis.__tlWorkbench?.loadDirect(sample, 'order_demo', 'experiment_sample')
   el('fix').textContent = mode !== 'timing' ? (mode === 'missing' ? '修正引用' : '移除邮箱') :
     (nano || at > 6000 ? '提前至 5 秒' : '推迟至 8 秒')
   for (const b of el('cases').children) b.setAttribute('aria-pressed',b.dataset.case === mode)
 }
-function clearFile() {
+function clearFile(keepWb = false) {
+  inputVersion++
   drawReplay(null)
   el('paths').replaceChildren()
   el('bars').replaceChildren()
@@ -93,53 +95,69 @@ function clearFile() {
   el('progress').hidden = true
   el('status').textContent = ''
   render(null,null,'选择文件后，在这里查看审计结果。')
+  if (!keepWb) globalThis.__tlWorkbench?.clear('已清空，请先选择文件或内置样本。')
 }
-function fileDone(result, msg, replay) {
-  clearFile()
+function fileDone(ver, result, msg, replay, extra) {
+  if (ver !== inputVersion) return
+  clearFile(true)
   el('status').textContent = msg
   if (result) {
     if (replay) drawReplay(replay, "本地文件")
     render(result,null,result.verdict === 'GO' ? '通过本次严格检查。对外分享前仍需复核。' : '请先核实下列问题，再决定是否分享。')
+    globalThis.__tlWorkbench?.applyFileResult({
+      source: extra?.textForMin ? 'local_file' : 'local_file_stream_only',
+      label: extra?.textForMin ? 'local_file' : 'local_file_stream_only',
+      strict: result,
+      diag: extra?.diag || null,
+      policy: extra?.policy || null,
+      textForMin: extra?.textForMin || null,
+    })
   } else {
     el('result').dataset.tone = 'ERR'
     render(null,null,'ERR · 未生成发布结论。')
+    globalThis.__tlWorkbench?.clear('输入无效或审计失败，未生成可导出的诊断结果。')
   }
 }
 function auditFile(file) {
   clearFile()
-  if (!file || !file.size || file.size > 16*1024*1024) return fileDone(null,'请选择一个非空且不超过 16 MiB 的文件。')
+  const ver = ++inputVersion
+  if (!file || !file.size || file.size > 16*1024*1024) return fileDone(ver,null,'请选择一个非空且不超过 16 MiB 的文件。')
   el('status').textContent = '正在本地审计…'
   el('progress').hidden = false
   el('progress').value = 0
+  globalThis.__tlWorkbench?.clear('正在本地线程审计当前文件…')
   const script = new Blob(['const createAudit = ', createAudit.toString(), ';(', run.toString(), ')()'],{type:'text/javascript'})
   function run() {
     self.onmessage = async ({data}) => {
       try {
         const api = createAudit(data.bytes)
-        const result = await api.read(data.file, progress => self.postMessage({progress}))
-        let replay
+        const result = await api.read(data.file, progress => self.postMessage({version:data.version,progress}))
+        let replay = null, diag = null, policy = null, textForMin = null
         if (data.file.size <= 2097152) {
           try {
             const text = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await data.file.arrayBuffer())
-            replay = api.replay(text)
-          } catch { /* optional replay has tighter limits than streaming */ }
+            textForMin = text
+            try { replay = api.replay(text) } catch {}
+            try { diag = api.diagnose(text) } catch {}
+            try { policy = api.comparePolicies(text) } catch {}
+          } catch { /* optional analyses have tighter limits than streaming */ }
         }
-        self.postMessage({result,replay})
-      } catch (e) { self.postMessage({line: e.message === 'line'}) }
+        self.postMessage({version:data.version,result,replay,diag,policy,textForMin})
+      } catch (e) { self.postMessage({version:data.version,line: e.message === 'line'}) }
     }
   }
   const url = URL.createObjectURL(script)
   try {
     const current = worker = new Worker(url)
     current.onmessage = ({data}) => {
-      if (current !== worker) return
+      if (current !== worker || data.version !== inputVersion) return
       if ('progress' in data) el('progress').value = data.progress
-      else fileDone(data.result,data.result ? (data.replay ? '已完成本地审计及下方等待模拟。' : '已完成审计，未生成模拟（上限 2 MiB、1000 条）。') : data.line ? '单行超过 256 KiB。' : '输入无法审计，请检查 UTF-8、JSONL 格式和字段类型。',data.replay)
+      else fileDone(data.version,data.result,data.result ? (data.replay ? '已完成本地审计及下方等待模拟。' : '已完成审计，未生成模拟（上限 2 MiB、1000 条）。') : data.line ? '单行超过 256 KiB。' : '输入无法审计，请检查 UTF-8、JSONL 格式和字段类型。',data.replay,data)
     }
-    current.onerror = () => { if (current === worker) fileDone(null,'本地工作线程运行失败。') }
-    current.postMessage({file,bytes:wasmBytes()})
-    timeout = setTimeout(() => fileDone(null,'审计超时，请改用流式 CLI。'),30000)
-  } catch { fileDone(null,'当前浏览器不支持本地工作线程。') }
+    current.onerror = () => { if (current === worker) fileDone(ver,null,'本地工作线程运行失败。') }
+    current.postMessage({version:ver,file,bytes:wasmBytes()})
+    timeout = setTimeout(() => fileDone(ver,null,'审计超时，请改用流式 CLI。'),30000)
+  } catch { fileDone(ver,null,'当前浏览器不支持本地工作线程。') }
   finally { URL.revokeObjectURL(url) }
 }
 function select(local) {
@@ -179,7 +197,7 @@ try {
   el('trial').onclick = () => download(example(8000)+'\n','late.jsonl')
   el('lab').onclick = () => select(false)
   el('fileMode').onclick = () => select(true)
-  el('reset').onclick = clearFile
+  el('reset').onclick = () => clearFile(false)
   el('choose').onclick = () => {
     const input = document.createElement('input')
     input.type = 'file'

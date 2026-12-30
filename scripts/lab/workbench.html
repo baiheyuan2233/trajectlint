@@ -5,10 +5,11 @@
    <h2>故障诊断、最小复现与反事实策略工作台</h2>
   </div>
   <div class="tools" id="wbSamples">
+   <select id="wbRowSelect" aria-label="选择轨迹记录" hidden></select>
    <button data-sample="order">当前订单样本</button>
    <button data-sample="complex">重试超时复杂样本 (43 调用)</button>
    <button data-sample="stress">千级压力样本 (1,003 调用)</button>
-   <button class="primary" id="wbExport">导出脱敏诊断报告</button>
+   <button class="primary" id="wbExport" disabled>导出脱敏诊断报告</button>
   </div>
  </div>
  <div class="wb-flow" aria-label="六步评委演示流程">

@@ -1,5 +1,8 @@
 // Offline 5-Tab Fault Diagnosis Workbench powered purely by MoonBit WasmGC.
-// Zero network requests, zero telemetry, zero raw PII/URL/message display.
+// Single-source-of-truth versioned state: every file upload, reset, error, mode
+// switch, slider change, or sample switch immediately invalidates stale outputs
+// and disables export until fresh results for the active input version arrive.
+// Zero network requests, zero telemetry, zero filename/URL/user-content display.
 (function () {
   const wbEl = id => document.getElementById(id)
   const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -8,8 +11,11 @@
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v))
     return node
   }
+  let wbVersion = 0
   let activeJsonl = ''
-  let activeLabel = 'order_demo'
+  let activeLabel = ''
+  let activeSource = 'none'
+  let selectedRowIdx = 0
   let lastStrict = null
   let lastDiag = null
   let lastMin = null
@@ -20,6 +26,7 @@
   let selectedNodeId = -1
   let highlightedTurnPos = -1
   const PAGE_SIZE = 60
+  const DEFAULT_MIN_MSG = '点击“运行最小复现”后，纯 MoonBit 引擎将执行整批严格审计、反向依赖切片与确定性 ddmin。'
 
   function switchTab(name) {
     document.querySelectorAll('.wb-tabs [role=tab]').forEach(b =>
@@ -30,7 +37,7 @@
     })
     if (name === 'timeline') renderTimeline()
     if (name === 'graph') renderGraph()
-    if (name === 'policylab' && !lastPolicy) runPolicyLab()
+    if (name === 'policylab' && !lastPolicy && activeJsonl) runPolicyLab()
   }
 
   function epistemicBadge(cls) {
@@ -46,18 +53,90 @@
     return span
   }
 
+  function resetMinimizerPanel(msg = DEFAULT_MIN_MSG) {
+    lastMin = null
+    const box = wbEl('wbMinResult')
+    if (box) box.textContent = msg
+  }
+
+  function resetPolicyPanel(msg = '') {
+    lastPolicy = null
+    const tbody = wbEl('wbPolicyTable')?.querySelector('tbody')
+    if (tbody) tbody.replaceChildren()
+    wbEl('wbParetoSvg')?.replaceChildren()
+    const pct = wbEl('wbPctSummary')
+    if (pct) pct.textContent = msg
+  }
+
+  function clearState(msg = '请先选择本地文件或内置样本。') {
+    wbVersion++
+    activeJsonl = ''
+    activeLabel = ''
+    activeSource = 'none'
+    selectedRowIdx = 0
+    selectedNodeId = -1
+    highlightedTurnPos = -1
+    graphPage = 0
+    lastStrict = null
+    lastDiag = null
+    wbEl('wbExport').disabled = true
+    wbEl('wbRunMin').disabled = true
+    wbEl('wbRunPolicy').disabled = true
+    const rowSel = wbEl('wbRowSelect')
+    rowSel.replaceChildren()
+    rowSel.hidden = true
+    wbEl('wbKpis').replaceChildren()
+    wbEl('wbRules').replaceChildren()
+    const roots = wbEl('wbRoots')
+    roots.replaceChildren()
+    const note = document.createElement('div')
+    note.className = 'sub'
+    note.textContent = msg
+    roots.append(note)
+    wbEl('wbTimelineCanvas').replaceChildren()
+    wbEl('wbGraphSvg').replaceChildren()
+    wbEl('wbGraphPage').textContent = '0 / 0'
+    wbEl('wbNodeInfo').textContent = msg
+    resetMinimizerPanel(msg)
+    resetPolicyPanel(msg)
+  }
+
+  function currentRow() {
+    if (!lastDiag || !lastDiag.trajectories || !lastDiag.trajectories.length) return null
+    if (selectedRowIdx < 0 || selectedRowIdx >= lastDiag.trajectories.length) selectedRowIdx = 0
+    return lastDiag.trajectories[selectedRowIdx]
+  }
+
+  function syncRowSelector() {
+    const sel = wbEl('wbRowSelect')
+    sel.replaceChildren()
+    if (!lastDiag || !lastDiag.trajectories || lastDiag.trajectories.length <= 1) {
+      sel.hidden = true
+      return
+    }
+    lastDiag.trajectories.forEach((tr, idx) => {
+      const opt = document.createElement('option')
+      opt.value = String(idx)
+      const bad = (tr.root_causes || []).some(rc => rc.epistemic === 'ProvableViolation' || rc.epistemic === 'InsufficientEvidence')
+      opt.textContent = '记录 ' + tr.row + ' · ' + tr.trajectory_ref + (bad ? ' · HOLD' : ' · OK')
+      sel.append(opt)
+    })
+    sel.value = String(selectedRowIdx)
+    sel.hidden = false
+  }
+
   function renderOverview() {
     const kpis = wbEl('wbKpis')
     kpis.replaceChildren()
-    if (!lastStrict || !lastDiag) return
+    if (!lastStrict) return
     const p = lastStrict.provenance
     const items = [
       ['严格判定', lastStrict.verdict],
       ['轨迹 / 调用', lastStrict.total_trajectories + ' / ' + lastStrict.total_calls],
       ['已验证引用', p.verified_citations + ' / ' + p.total_citations],
-      ['可证明违规', lastDiag.total_provable_violations],
-      ['候选根因', lastDiag.total_candidate_root_causes],
-      ['证据不足', lastDiag.total_insufficient_evidence],
+      ['可证明违规', lastDiag ? lastDiag.total_provable_violations : '—'],
+      ['候选根因', lastDiag ? lastDiag.total_candidate_root_causes : '—'],
+      ['证据不足', lastDiag ? lastDiag.total_insufficient_evidence : '—'],
     ]
     for (const [label, val] of items) {
       const box = document.createElement('div')
@@ -74,6 +153,7 @@
     rules.replaceChildren()
     const rc = lastStrict.rule_counts || {}
     const entries = Object.entries(rc)
+    const sel = wbEl('wbTargetRule')
     if (!entries.length) {
       const d = document.createElement('div')
       d.className = 'sub'
@@ -91,8 +171,6 @@
         line.append(c, n)
         rules.append(line)
       }
-      // Populate target rule selector with real hits
-      const sel = wbEl('wbTargetRule')
       const existing = new Set([...sel.options].map(o => o.value))
       for (const [rid] of entries) {
         if (!existing.has(rid)) {
@@ -108,24 +186,45 @@
 
     const roots = wbEl('wbRoots')
     roots.replaceChildren()
-    const tr = lastDiag.trajectories[0]
-    if (!tr || !tr.root_causes.length) {
+    if (!lastDiag) {
+      const d = document.createElement('div')
+      d.className = 'sub'
+      d.textContent = activeSource === 'local_file_stream_only'
+        ? '当前大文件仅支持流式严格审计，已禁用因果图、最小复现与策略面板（未回落到演示数据）。'
+        : '当前输入未生成因果诊断图。'
+      roots.append(d)
+      return
+    }
+    const allRoots = []
+    lastDiag.trajectories.forEach((tr, rIdx) => {
+      for (const g of tr.root_causes || []) {
+        allRoots.push({tr, rIdx, g})
+      }
+    })
+    if (!allRoots.length) {
       const d = document.createElement('div')
       d.className = 'sub'
       d.textContent = '未检测到根因违规分组。'
       roots.append(d)
     } else {
-      for (const g of tr.root_causes.slice(0, 20)) {
+      for (const {tr, rIdx, g} of allRoots.slice(0, 40)) {
         const btn = document.createElement('button')
         btn.className = 'wb-root-btn'
+        btn.dataset.row = String(g.row)
         btn.append(epistemicBadge(g.epistemic))
         const txt = document.createElement('span')
-        txt.textContent = g.primary_rule + ' · ' + g.summary_code + ' (聚合 ' + g.grouped_alert_count + ' 条)'
+        txt.textContent = '记录 ' + g.row + ' · ' + g.primary_rule + ' · ' + g.summary_code + ' (归并 ' + g.grouped_alert_count + ' 条)'
         btn.append(txt)
         btn.onclick = () => {
+          selectedRowIdx = rIdx
+          wbEl('wbRowSelect').value = String(rIdx)
           selectedNodeId = g.first_violating_node >= 0 ? g.first_violating_node : g.upstream_root_node
           const node = (tr.nodes || []).find(nd => nd.id === selectedNodeId)
           highlightedTurnPos = node ? node.turn_pos : -1
+          const hiddenIds = (g.evidence_path_nodes || []).filter(id => id >= 500)
+          if (hiddenIds.length > 0) {
+            wbEl('wbNodeInfo').textContent = '记录 ' + g.row + ' 关键路径包含超出前 500 节点截断范围的匿名节点：#' + hiddenIds.slice(0, 12).join(', #') + '。全图统计精确，画布仅展示前 500 节点。'
+          }
           switchTab('graph')
         }
         roots.append(btn)
@@ -137,8 +236,13 @@
     const host = wbEl('wbTimelineCanvas')
     host.replaceChildren()
     wbEl('wbTlScale').textContent = tlZoom.toFixed(1) + 'x'
-    if (!lastDiag || !lastDiag.trajectories.length) return
-    const tr = lastDiag.trajectories[0]
+    const tr = currentRow()
+    if (!tr) {
+      host.textContent = activeSource === 'local_file_stream_only'
+        ? '大文件流式模式已禁用时间线面板。'
+        : '无可用时间线数据。'
+      return
+    }
     const nodes = (tr.nodes || []).filter(n => n.has_timestamp)
     if (!nodes.length) {
       host.textContent = '无带时间戳节点。'
@@ -201,7 +305,7 @@
     if (byCall.size > 60) {
       const note = document.createElement('div')
       note.className = 'sub'
-      note.textContent = '已虚拟分页展示前 60 条泳道（共 ' + byCall.size + ' 条）。'
+      note.textContent = '已截断：仅展示前 60 条泳道（当前截断视图共 ' + byCall.size + ' 条）。'
       inner.append(note)
     }
     host.append(inner)
@@ -210,8 +314,11 @@
   function renderGraph() {
     const svg = wbEl('wbGraphSvg')
     svg.replaceChildren()
-    if (!lastDiag || !lastDiag.trajectories.length) return
-    const tr = lastDiag.trajectories[0]
+    const tr = currentRow()
+    if (!tr) {
+      wbEl('wbGraphPage').textContent = '0 / 0'
+      return
+    }
     const allNodes = tr.nodes || []
     const allEdges = tr.edges || []
     const provNodes = new Set()
@@ -230,7 +337,9 @@
     const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
     if (graphPage >= totalPages) graphPage = totalPages - 1
     if (graphPage < 0) graphPage = 0
-    wbEl('wbGraphPage').textContent = (graphPage + 1) + ' / ' + totalPages + (tr.truncated_graph ? ' (已聚合)' : '')
+    wbEl('wbGraphPage').textContent =
+      (graphPage + 1) + ' / ' + totalPages +
+      (tr.truncated_graph ? ' (已截断: 仅展示前 500 节点 / 1,000 边，全图统计精确)' : '')
     const pageNodes = filtered.slice(graphPage * PAGE_SIZE, (graphPage + 1) * PAGE_SIZE)
     const idSet = new Set(pageNodes.map(n => n.id))
 
@@ -256,14 +365,13 @@
       if (!idSet.has(e.from) || !idSet.has(e.to)) continue
       const a = pos.get(e.from), b = pos.get(e.to)
       const isProv = provNodes.has(e.from) && provNodes.has(e.to)
-      const line = svgEl('line', {
+      svg.append(svgEl('line', {
         x1: a.x, y1: a.y, x2: b.x, y2: b.y,
         stroke: isProv ? '#b4233d' : (e.epistemic === 'Inferred' ? '#94a3b8' : '#6b8c91'),
         'stroke-width': isProv ? 2.4 : 1.2,
         'stroke-dasharray': e.epistemic === 'Inferred' ? '4 4' : 'none',
         opacity: isProv ? 0.95 : 0.65,
-      })
-      svg.append(line)
+      }))
     }
     for (const [id, info] of pos.entries()) {
       const fill = provNodes.has(id) ? '#b4233d' : candNodes.has(id) ? '#c27803' : insNodes.has(id) ? '#64748b' : '#16816d'
@@ -297,17 +405,24 @@
   function runMinimizer() {
     if (!activeJsonl || !engine) return
     const rule = wbEl('wbTargetRule').value || 'R08-FUTURE-EVIDENCE'
-    const seed = Number.parseInt(wbEl('wbSeed').value || '1337', 10) | 0
+    const seed = Number.parseInt(wbEl('wbSeed').value || '1337', 10)
+    if (!Number.isSafeInteger(seed) || seed < -2147483648 || seed > 2147483647) {
+      resetMinimizerPanel('随机种子必须为合法 32 位整数。')
+      return
+    }
+    const myVer = wbVersion
     const box = wbEl('wbMinResult')
     box.replaceChildren()
     try {
       const t0 = performance.now()
       const rep = engine.minimize(activeJsonl, rule, seed)
+      if (myVer !== wbVersion) return
       const ms = Math.round(performance.now() - t0)
       lastMin = rep
       const grid = document.createElement('div')
       grid.className = 'wb-kpis'
       const pairs = [
+        ['状态', rep.status],
         ['原始 → 最小调用', rep.original_calls + ' → ' + rep.minimized_calls],
         ['调用缩减率', (rep.call_reduction_bps / 100).toFixed(2) + '%'],
         ['字节缩减率', (rep.byte_reduction_bps / 100).toFixed(2) + '%'],
@@ -325,105 +440,152 @@
       }
       const note = document.createElement('p')
       note.className = 'sub'
-      note.textContent = '严格 Schema=' + rep.strict_schema_valid + ' · 目标保留=' + rep.target_preserved +
+      note.textContent = '目标=' + (rep.target_coordinate || '无') +
+        ' · 严格 Schema=' + rep.strict_schema_valid + ' · 目标保留=' + rep.target_preserved +
         ' · 逻辑引用绑定=' + rep.logical_binding_preserved + ' · 无新增合成错误=' + rep.no_new_synthetic_errors +
         ' · 全局最优已证明=' + rep.is_global_minimum_proven + '（仅宣称局部最小/依赖切片）。'
       box.append(grid, note)
     } catch {
-      box.textContent = '当前样本中未命中规则 ' + rule + ' 或无法缩减。'
+      resetMinimizerPanel('当前样本中无法执行目标规则 ' + rule + ' 的最小复现。')
     }
   }
 
-  function runPolicyLab() {
-    if (!activeJsonl || !engine) return
+  function renderPolicyReport(rep) {
     const tbody = wbEl('wbPolicyTable').querySelector('tbody')
     tbody.replaceChildren()
     const svg = wbEl('wbParetoSvg')
     svg.replaceChildren()
     const pctBox = wbEl('wbPctSummary')
     pctBox.replaceChildren()
+    if (!rep) {
+      pctBox.textContent = activeSource === 'local_file_stream_only'
+        ? '大文件流式模式已禁用策略模拟面板。'
+        : '当前输入不支持反事实策略模拟（检查 JSONL 大小与字段限制）。'
+      return
+    }
+    lastPolicy = rep
+    pctBox.textContent = 'Observed P50=' + rep.observed_latency_p50_ms + ' ms · P95=' + rep.observed_latency_p95_ms + ' ms · P99=' + rep.observed_latency_p99_ms + ' ms · 窗口=' + rep.percentile_budget_window_mode + ' · 真实结论 ' + rep.observed_verdict + '（模拟不可覆盖 HOLD）'
+    const maxX = Math.max(100, ...rep.policies.map(p => Number(p.latency_p95_ms)))
+    const maxY = Math.max(1, ...rep.policies.map(p => p.residual_violations))
+    const paretoPts = []
+    for (const p of rep.policies) {
+      const tr = document.createElement('tr')
+      if (p.pareto_optimal) tr.className = 'pareto-row'
+      const cells = [
+        p.policy_id, null, p.latency_p50_ms + 'ms', p.latency_p95_ms + 'ms', p.latency_p99_ms + 'ms',
+        (p.evidence_coverage_bps / 100).toFixed(1) + '%', (p.abstention_rate_bps / 100).toFixed(1) + '%',
+        p.timeout_cost_ms + 'ms', String(p.residual_violations), p.pareto_optimal ? '★ 最优' : '—',
+      ]
+      cells.forEach((v, i) => {
+        const td = document.createElement('td')
+        if (i === 1) td.append(epistemicBadge(p.epistemic_class))
+        else td.textContent = v
+        tr.append(td)
+      })
+      tbody.append(tr)
+      const cx = 42 + (Number(p.latency_p95_ms) / maxX) * 390
+      const cy = 215 - (p.residual_violations / maxY) * 180
+      const dot = svgEl('circle', {
+        cx, cy, r: p.pareto_optimal ? 6 : 4,
+        fill: p.epistemic_class === 'unverifiable_requires_rerun' ? '#94a3b8' : (p.pareto_optimal ? '#076953' : '#c27803'),
+      })
+      const tNode = svgEl('title')
+      tNode.textContent = p.policy_id + ' (P95=' + p.latency_p95_ms + 'ms, V=' + p.residual_violations + ')'
+      dot.append(tNode)
+      svg.append(dot)
+      if (p.pareto_optimal) paretoPts.push({x: cx, y: cy})
+    }
+    paretoPts.sort((a, b) => a.x - b.x)
+    if (paretoPts.length >= 2) {
+      svg.insertBefore(svgEl('polyline', {
+        points: paretoPts.map(pt => pt.x + ',' + pt.y).join(' '),
+        fill: 'none', stroke: '#076953', 'stroke-width': 2, 'stroke-dasharray': '5 3'
+      }), svg.firstChild)
+    }
+    const xLbl = svgEl('text', {x: 235, y: 242, 'text-anchor': 'middle', 'font-size': 11, fill: '#4a6065'})
+    xLbl.textContent = 'P95 等待延迟 (ms)'
+    const yLbl = svgEl('text', {x: 14, y: 125, 'text-anchor': 'middle', 'font-size': 11, fill: '#4a6065', transform: 'rotate(-90 14 125)'})
+    yLbl.textContent = '剩余违规'
+    svg.append(xLbl, yLbl)
+  }
+
+  function runPolicyLab() {
+    if (!activeJsonl || !engine) {
+      renderPolicyReport(lastPolicy)
+      return
+    }
     try {
-      const rep = engine.comparePolicies(activeJsonl)
-      lastPolicy = rep
-      pctBox.textContent = 'Observed P50=' + rep.observed_latency_p50_ms + ' ms · P95=' + rep.observed_latency_p95_ms + ' ms · P99=' + rep.observed_latency_p99_ms + ' ms · 真实结论 ' + rep.observed_verdict + '（模拟不可覆盖 HOLD）'
-      const maxX = Math.max(100, ...rep.policies.map(p => Number(p.latency_p95_ms)))
-      const maxY = Math.max(1, ...rep.policies.map(p => p.residual_violations))
-      const paretoPts = []
-      for (const p of rep.policies) {
-        const tr = document.createElement('tr')
-        if (p.pareto_optimal) tr.className = 'pareto-row'
-        const cells = [
-          p.policy_id, null, p.latency_p50_ms + 'ms', p.latency_p95_ms + 'ms', p.latency_p99_ms + 'ms',
-          (p.evidence_coverage_bps / 100).toFixed(1) + '%', (p.abstention_rate_bps / 100).toFixed(1) + '%',
-          p.timeout_cost_ms + 'ms', String(p.residual_violations), p.pareto_optimal ? '★ 最优' : '—',
-        ]
-        cells.forEach((v, i) => {
-          const td = document.createElement('td')
-          if (i === 1) td.append(epistemicBadge(p.epistemic_class))
-          else td.textContent = v
-          tr.append(td)
-        })
-        tbody.append(tr)
-        const cx = 42 + (Number(p.latency_p95_ms) / maxX) * 390
-        const cy = 215 - (p.residual_violations / maxY) * 180
-        const dot = svgEl('circle', {
-          cx, cy, r: p.pareto_optimal ? 6 : 4,
-          fill: p.epistemic_class === 'unverifiable_requires_rerun' ? '#94a3b8' : (p.pareto_optimal ? '#076953' : '#c27803'),
-        })
-        dot.append(svgEl('title'))
-        dot.lastChild.textContent = p.policy_id + ' (P95=' + p.latency_p95_ms + 'ms, V=' + p.residual_violations + ')'
-        svg.append(dot)
-        if (p.pareto_optimal) paretoPts.push({x: cx, y: cy})
-      }
-      paretoPts.sort((a, b) => a.x - b.x)
-      if (paretoPts.length >= 2) {
-        svg.insertBefore(svgEl('polyline', {
-          points: paretoPts.map(pt => pt.x + ',' + pt.y).join(' '),
-          fill: 'none', stroke: '#076953', 'stroke-width': 2, 'stroke-dasharray': '5 3'
-        }), svg.firstChild)
-      }
-      const xLbl = svgEl('text', {x: 235, y: 242, 'text-anchor': 'middle', 'font-size': 11, fill: '#4a6065'})
-      xLbl.textContent = 'P95 等待延迟 (ms)'
-      const yLbl = svgEl('text', {x: 14, y: 125, 'text-anchor': 'middle', 'font-size': 11, fill: '#4a6065', transform: 'rotate(-90 14 125)'})
-      yLbl.textContent = '剩余违规'
-      svg.append(xLbl, yLbl)
+      renderPolicyReport(engine.comparePolicies(activeJsonl))
     } catch {
-      pctBox.textContent = '当前输入不支持反事实策略模拟（检查 JSONL 大小与字段限制）。'
+      renderPolicyReport(null)
     }
   }
 
-  function loadText(text, label) {
-    if (!engine) return
-    activeJsonl = text
+  function applyResult({source, label, strict, diag, policy, textForMin}) {
+    wbVersion++
+    activeSource = source
     activeLabel = label
-    lastPolicy = null
+    activeJsonl = textForMin || ''
+    lastStrict = strict
+    lastDiag = diag
     lastMin = null
+    lastPolicy = policy || null
     graphPage = 0
     selectedNodeId = -1
-    try {
-      lastStrict = engine.strict(text)
-      lastDiag = engine.diagnose(text)
-      renderOverview()
-      renderTimeline()
-      renderGraph()
-      if (wbEl('wbPolicyTable').closest('.wb-pane') && !wbEl('wbPolicyTable').closest('.wb-pane').hidden) {
-        runPolicyLab()
-      }
-    } catch {
-      lastStrict = null
-      lastDiag = null
+    highlightedTurnPos = -1
+    selectedRowIdx = 0
+    if (diag && diag.trajectories) {
+      const badIdx = diag.trajectories.findIndex(tr =>
+        (tr.root_causes || []).some(rc => rc.epistemic === 'ProvableViolation' || rc.epistemic === 'InsufficientEvidence')
+      )
+      if (badIdx >= 0) selectedRowIdx = badIdx
     }
+    wbEl('wbExport').disabled = !lastStrict
+    wbEl('wbRunMin').disabled = !activeJsonl
+    wbEl('wbRunPolicy').disabled = !activeJsonl
+    resetMinimizerPanel(activeJsonl ? DEFAULT_MIN_MSG : '大文件流式模式已禁用最小复现面板。')
+    syncRowSelector()
+    renderOverview()
+    renderTimeline()
+    renderGraph()
+    renderPolicyReport(lastPolicy)
+  }
+
+  function loadDirect(text, label, source = 'builtin_sample') {
+    if (!engine) return
+    try {
+      const strict = engine.strict(text)
+      const diag = engine.diagnose(text)
+      applyResult({source, label, strict, diag, policy: null, textForMin: text})
+    } catch {
+      clearState('当前样本无法解析。')
+    }
+  }
+
+  // Expose versioned hook for app.js file upload / reset / mode switches
+  globalThis.__tlWorkbench = {
+    clear: clearState,
+    applyFileResult: applyResult,
+    loadDirect,
   }
 
   document.querySelectorAll('.wb-tabs [role=tab]').forEach(btn => {
     btn.onclick = () => switchTab(btn.dataset.tab)
   })
+  wbEl('wbRowSelect').onchange = e => {
+    selectedRowIdx = Number.parseInt(e.target.value, 10) || 0
+    selectedNodeId = -1
+    highlightedTurnPos = -1
+    graphPage = 0
+    renderTimeline()
+    renderGraph()
+  }
   document.querySelectorAll('#wbSamples [data-sample]').forEach(btn => {
     btn.onclick = () => {
       const k = btn.dataset.sample
-      if (k === 'order') loadText(typeof sample === 'string' && sample ? sample : example(8000), 'order_demo')
-      else if (k === 'complex') loadText(complexExample(40), 'complex_retry_43')
-      else if (k === 'stress') loadText(complexExample(1000), 'stress_1003')
+      if (k === 'order') loadDirect(typeof sample === 'string' && sample ? sample : example(8000), 'order_demo', 'builtin_sample')
+      else if (k === 'complex') loadDirect(complexExample(40), 'complex_retry_43', 'builtin_sample')
+      else if (k === 'stress') loadDirect(complexExample(1000), 'stress_1003', 'builtin_sample')
     }
   })
   wbEl('wbTlZoomIn').onclick = () => { tlZoom = Math.min(4, tlZoom * 1.5); renderTimeline() }
@@ -438,8 +600,12 @@
   wbEl('wbRunMin').onclick = runMinimizer
   wbEl('wbRunPolicy').onclick = runPolicyLab
   wbEl('wbExport').onclick = () => {
+    if (!lastStrict) return
     download(JSON.stringify({
+      input_version: wbVersion,
+      source: activeSource,
       label: activeLabel,
+      selected_row: selectedRowIdx + 1,
       sanitized: true,
       strict_audit: lastStrict,
       causal_diagnosis: lastDiag,
@@ -448,8 +614,8 @@
     }, null, 2), 'trajectlint-diagnosis-report.json')
   }
 
-  // Initial load once WasmGC engine is ready
-  if (engine) {
-    loadText(complexExample(40), 'complex_retry_43')
+  // Initial sync matches app.js initial visible Order Demo (never a disconnected demo!)
+  if (engine && typeof sample === 'string' && sample) {
+    loadDirect(sample, 'order_demo', 'experiment_sample')
   }
 })()
