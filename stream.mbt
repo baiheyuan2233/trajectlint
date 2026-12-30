@@ -42,6 +42,7 @@ pub struct ProvenanceStreamSession {
   mut failed_citations : Int32
   mut clock_skew_tolerated_count : Int32
   mut truncated_findings : Int32
+  rule_counts : Map[String, Int32]
   // B2 two-pass mode: when `known_dup_set` is present, skip recording first-owner edges completely!
   known_dup_mode : Bool
   known_dup_set : Map[String, Bool]
@@ -104,6 +105,7 @@ pub fn ProvenanceStreamSession::new(
     failed_citations: 0,
     clock_skew_tolerated_count: 0,
     truncated_findings: 0,
+    rule_counts: Map([]),
     known_dup_mode: false,
     known_dup_set: Map([]),
     seen_in_b2: Map([]),
@@ -221,6 +223,20 @@ pub fn ProvenanceStreamSession::truncated_findings_count(
 }
 
 ///|
+/// Return a snapshot of exact pre-truncation per-rule counts (accounting for retroactive revocations).
+pub fn ProvenanceStreamSession::rule_counts_snapshot(
+  self : ProvenanceStreamSession,
+) -> Map[String, Int32] {
+  let out : Map[String, Int32] = Map([])
+  for kv in self.rule_counts.iter() {
+    if kv.1 > 0 {
+      out.set(kv.0, kv.1)
+    }
+  }
+  out
+}
+
+///|
 /// Eagerly release all indexes and pending buffers (idempotent).
 pub fn ProvenanceStreamSession::abort(self : ProvenanceStreamSession) -> Unit {
   if !self.finished && self.failed_err is None {
@@ -260,6 +276,7 @@ fn ProvenanceStreamSession::poison(
   self.failed_err = Some(err)
   self.release_indexes()
   self.findings.clear()
+  self.rule_counts.clear()
   err
 }
 
@@ -273,6 +290,11 @@ fn ProvenanceStreamSession::push_finding(
   if is_rule_ignored(self.config.base.ignored_rules, f.rule_id) {
     return -3
   }
+  let prev = match self.rule_counts.get(f.rule_id) {
+    Some(n) => n
+    None => 0
+  }
+  self.rule_counts.set(f.rule_id, prev + 1)
   match f.severity {
     P0Critical => self.p0_count = self.p0_count + 1
     P1Warning => self.p1_count = self.p1_count + 1
@@ -293,9 +315,19 @@ fn ProvenanceStreamSession::remove_finding(
   self : ProvenanceStreamSession,
   fidx : Int32,
   sev : Severity,
+  rule_id : String,
 ) -> Unit {
   if fidx == -3 || fidx == -1 {
     return
+  }
+  match self.rule_counts.get(rule_id) {
+    Some(n) =>
+      if n > 1 {
+        self.rule_counts.set(rule_id, n - 1)
+      } else {
+        self.rule_counts.remove(rule_id)
+      }
+    None => ()
   }
   match sev {
     P0Critical => if self.p0_count > 0 { self.p0_count = self.p0_count - 1 }
@@ -340,7 +372,7 @@ fn ProvenanceStreamSession::revoke_edges(
       }
       match self.edge_skew_fidx.get(e) {
         Some(sfidx) => {
-          self.remove_finding(sfidx, P2Info)
+          self.remove_finding(sfidx, P2Info, "R08-CLOCK-SKEW-TOLERATED")
           self.edge_skew_fidx.remove(e)
         }
         None => ()
@@ -355,17 +387,21 @@ fn ProvenanceStreamSession::revoke_edges(
       if self.verified_citations > 0 {
         self.verified_citations = self.verified_citations - 1
       }
-    } else if base_kind == edge_kind_failed_future ||
-      base_kind == edge_kind_failed_body {
+    } else if base_kind == edge_kind_failed_future {
       if self.failed_citations > 0 {
         self.failed_citations = self.failed_citations - 1
       }
-      self.remove_finding(fidx, P0Critical)
+      self.remove_finding(fidx, P0Critical, "R08-FUTURE-EVIDENCE")
+    } else if base_kind == edge_kind_failed_body {
+      if self.failed_citations > 0 {
+        self.failed_citations = self.failed_citations - 1
+      }
+      self.remove_finding(fidx, P0Critical, "R08-FAILED-EVIDENCE")
     } else if base_kind == edge_kind_failed_stale {
       if self.failed_citations > 0 {
         self.failed_citations = self.failed_citations - 1
       }
-      self.remove_finding(fidx, P1Warning)
+      self.remove_finding(fidx, P1Warning, "R08-STALE-FAILED-REF")
     } else if base_kind == edge_kind_failed_lifecycle {
       if self.failed_citations > 0 {
         self.failed_citations = self.failed_citations - 1

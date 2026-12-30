@@ -223,23 +223,10 @@ fn parse_citation_obj(j : Json) -> Result[AnswerCitation, String] {
 }
 
 ///|
-/// Parse a single trajectory JSON string along with optional answer-level provenance fields.
-/// Existing v0.2.0 JSON inputs without provenance fields parse cleanly with empty metadata.
-pub fn parse_provenance_trajectory_json(
-  input : String,
+/// Parse provenance trajectory from an already-parsed JSON root object (avoids duplicate `@json.parse`).
+pub fn parse_provenance_from_json_obj(
+  m : Map[String, Json],
 ) -> Result[ProvenanceTrajectory, String] {
-  let clean_input = strip_bom(input)
-  match check_no_duplicate_structural_keys(clean_input) {
-    Ok(_) => ()
-    Err(e) => return Err("JSON parse error: " + e)
-  }
-  let parsed = @json.parse(clean_input) catch {
-    e => return Err("JSON parse error: " + e.to_string())
-  }
-  let m = match parsed {
-    Object(obj) => obj
-    _ => return Err("trajectory root must be a JSON object")
-  }
   let trajectory = match parse_trajectory_from_json_obj(m) {
     Ok(t) => t
     Err(e) => return Err(e)
@@ -359,6 +346,26 @@ pub fn parse_provenance_trajectory_json(
     trajectory,
     provenance: { trajectory_id: trajectory.id, call_meta, turn_meta, },
   })
+}
+
+///|
+/// Parse a single trajectory JSON string along with optional answer-level provenance fields.
+/// Existing v0.2.0 JSON inputs without provenance fields parse cleanly with empty metadata.
+pub fn parse_provenance_trajectory_json(
+  input : String,
+) -> Result[ProvenanceTrajectory, String] {
+  let clean_input = strip_bom(input)
+  match check_no_duplicate_structural_keys(clean_input) {
+    Ok(_) => ()
+    Err(e) => return Err("JSON parse error: " + e)
+  }
+  let parsed = @json.parse(clean_input) catch {
+    e => return Err("JSON parse error: " + e.to_string())
+  }
+  match parsed {
+    Object(obj) => parse_provenance_from_json_obj(obj)
+    _ => Err("trajectory root must be a JSON object")
+  }
 }
 
 ///|
@@ -1838,8 +1845,39 @@ pub fn render_provenance_markdown(report : ProvenanceAuditReport) -> String {
 }
 
 ///|
-/// Render a structured, non-echoing RFC 8259 JSON report for provenance audits.
-pub fn render_provenance_json(report : ProvenanceAuditReport) -> String {
+fn render_rule_counts_json(rule_counts : Map[String, Int32]) -> String {
+  let keys : Array[String] = []
+  for kv in rule_counts.iter() {
+    if kv.1 > 0 {
+      keys.push(kv.0)
+    }
+  }
+  keys.sort()
+  let buf = StringBuilder()
+  buf.write_char('{')
+  for i = 0; i < keys.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_char(',')
+    }
+    let k = keys[i]
+    let v = match rule_counts.get(k) {
+      Some(n) => n
+      None => 0
+    }
+    buf.write_string("\"" + escape_json_str(k) + "\":" + v.to_string())
+  }
+  buf.write_char('}')
+  buf.to_string()
+}
+
+///|
+/// Render a structured, non-echoing RFC 8259 JSON report with pre-truncation `rule_counts`
+/// and optional `truncated_findings` count.
+pub fn render_provenance_json_with_rule_counts(
+  report : ProvenanceAuditReport,
+  rule_counts : Map[String, Int32],
+  truncated_findings : Int32,
+) -> String {
   let buf = StringBuilder()
   let verdict_str = match report.verdict {
     Go => "GO"
@@ -1893,6 +1931,9 @@ pub fn render_provenance_json(report : ProvenanceAuditReport) -> String {
   )
   buf.write_string("\"not_applicable\":" + s.not_applicable.to_string())
   buf.write_string("},")
+  buf.write_string(
+    "\"rule_counts\":" + render_rule_counts_json(rule_counts) + ",",
+  )
   buf.write_string("\"findings\":[")
   for i = 0; i < report.findings.length(); i = i + 1 {
     if i > 0 {
@@ -1913,6 +1954,27 @@ pub fn render_provenance_json(report : ProvenanceAuditReport) -> String {
     buf.write_string("\"location\":\"" + escape_json_str(f.location) + "\",")
     buf.write_string("\"message\":\"" + escape_json_str(f.message) + "\"}")
   }
-  buf.write_string("]}")
+  buf.write_string("]")
+  if truncated_findings > 0 {
+    buf.write_string(
+      ",\"truncated_findings\":" + truncated_findings.to_string(),
+    )
+  }
+  buf.write_string("}")
   buf.to_string()
+}
+
+///|
+/// Render a structured, non-echoing RFC 8259 JSON report for provenance audits.
+pub fn render_provenance_json(report : ProvenanceAuditReport) -> String {
+  let rc : Map[String, Int32] = Map([])
+  for i = 0; i < report.findings.length(); i = i + 1 {
+    let rid = report.findings[i].rule_id
+    let prev = match rc.get(rid) {
+      Some(n) => n
+      None => 0
+    }
+    rc.set(rid, prev + 1)
+  }
+  render_provenance_json_with_rule_counts(report, rc, 0)
 }

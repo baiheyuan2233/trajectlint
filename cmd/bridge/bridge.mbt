@@ -97,20 +97,23 @@ pub fn stream_finish(handle : Int32) -> String {
     Some((sess, is_base)) => {
       stream_sessions.remove(handle)
       match sess.finish() {
-        Ok(r) => {
-          let base_json = if is_base {
-            @lib.render_json(r.base)
+        Ok(r) =>
+          if is_base {
+            let base_json = @lib.render_json(r.base)
+            let trunc = sess.truncated_findings_count()
+            if trunc > 0 && base_json.has_suffix("}") {
+              let trimmed = base_json[:base_json.length() - 1].to_owned()
+              trimmed + ",\"truncated_findings\":" + trunc.to_string() + "}"
+            } else {
+              base_json
+            }
           } else {
-            @lib.render_provenance_json(r)
+            @lib.render_provenance_json_with_rule_counts(
+              r,
+              sess.rule_counts_snapshot(),
+              sess.truncated_findings_count(),
+            )
           }
-          let trunc = sess.truncated_findings_count()
-          if trunc > 0 && base_json.has_suffix("}") {
-            let trimmed = base_json[:base_json.length() - 1].to_owned()
-            trimmed + ",\"truncated_findings\":" + trunc.to_string() + "}"
-          } else {
-            base_json
-          }
-        }
         Err(_) => ""
       }
     }
@@ -239,15 +242,12 @@ pub fn b2_finish(handle : Int32) -> String {
     Some(sess) => {
       b2_sessions.remove(handle)
       match sess.finish() {
-        Ok((r, trunc)) => {
-          let base_json = @lib.render_provenance_json(r)
-          if trunc > 0 && base_json.has_suffix("}") {
-            let trimmed = base_json[:base_json.length() - 1].to_owned()
-            trimmed + ",\"truncated_findings\":" + trunc.to_string() + "}"
-          } else {
-            base_json
-          }
-        }
+        Ok((r, trunc)) =>
+          @lib.render_provenance_json_with_rule_counts(
+            r,
+            sess.rule_counts_snapshot(),
+            trunc,
+          )
         Err(_) => ""
       }
     }

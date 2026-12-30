@@ -51,11 +51,15 @@ pub fn has_truncation_marker(String) -> Bool
 
 pub fn has_uncertain_redaction(String) -> Bool
 
+pub fn is_clean_identifier(String, allowed_domains? : Array[String]) -> Bool
+
 pub fn is_spa_or_challenge_shell(String) -> Bool
 
 pub fn parse_iso8601_ms(String) -> Result[Int64, String]
 
 pub fn parse_jsonl(String) -> Result[Array[Trajectory], String]
+
+pub fn parse_provenance_from_json_obj(Map[String, @json.Json]) -> Result[ProvenanceTrajectory, String]
 
 pub fn parse_provenance_jsonl(String) -> Result[Array[ProvenanceTrajectory], String]
 
@@ -72,6 +76,8 @@ pub fn render_json(AuditReport) -> String
 pub fn render_markdown(AuditReport) -> String
 
 pub fn render_provenance_json(ProvenanceAuditReport) -> String
+
+pub fn render_provenance_json_with_rule_counts(ProvenanceAuditReport, Map[String, Int32], Int32) -> String
 
 pub fn render_provenance_markdown(ProvenanceAuditReport) -> String
 
@@ -148,6 +154,7 @@ pub struct B2TwoPassSession {
   dup_set : Map[String, Bool]
   dup_list : Array[String]
   mut pass2_sess : ProvenanceStreamSession?
+  mut final_rule_counts : Map[String, Int32]
 }
 pub fn B2TwoPassSession::abort(Self) -> Unit
 pub fn B2TwoPassSession::begin_pass2(Self) -> Result[Unit, String]
@@ -156,6 +163,7 @@ pub fn B2TwoPassSession::feed_pass2(Self, String) -> Result[Unit, String]
 pub fn B2TwoPassSession::finish(Self) -> Result[(ProvenanceAuditReport, Int32), String]
 pub fn B2TwoPassSession::new(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn B2TwoPassSession::new_publishable(config? : ProvenanceConfig, max_findings? : Int32) -> Self
+pub fn B2TwoPassSession::rule_counts_snapshot(Self) -> Map[String, Int32]
 
 #derive(Eq, @debug.Debug)
 pub(all) enum CallExecutionMode {
@@ -274,6 +282,7 @@ pub struct ProvenanceStreamSession {
   mut failed_citations : Int32
   mut clock_skew_tolerated_count : Int32
   mut truncated_findings : Int32
+  rule_counts : Map[String, Int32]
   known_dup_mode : Bool
   known_dup_set : Map[String, Bool]
   seen_in_b2 : Map[String, Bool]
@@ -307,6 +316,7 @@ pub fn ProvenanceStreamSession::new_base(config? : AuditConfig, max_findings? : 
 pub fn ProvenanceStreamSession::new_publishable(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_with_known_dups(Array[String], config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn ProvenanceStreamSession::new_with_known_dups_snapshot(Array[String], Int64, UInt64, UInt64, config? : ProvenanceConfig, max_findings? : Int32, publishable_strict? : Bool) -> Self
+pub fn ProvenanceStreamSession::rule_counts_snapshot(Self) -> Map[String, Int32]
 pub fn ProvenanceStreamSession::truncated_findings_count(Self) -> Int32
 
 #derive(Eq, @debug.Debug)

@@ -1645,6 +1645,33 @@ pub fn extract_host(url : String) -> String {
 }
 
 ///|
+/// Single-pass clean-identifier privacy check equivalent to:
+///   `redact_sensitive(text) == text && !has_uncertain_redaction(text)`
+/// Avoids double `to_array()` and avoids constructing redacted output on clean strings.
+pub fn is_clean_identifier(
+  text : String,
+  allowed_domains~ : Array[String] = default_allowed_email_domains(),
+) -> Bool {
+  if text == "" {
+    return true
+  }
+  let chars = text.to_array()
+  let secret_res = scan_secrets_unified(chars)
+  if secret_res.uncertain {
+    return false
+  }
+  let has_any = secret_res.spans.length() > 0 ||
+    find_local_path_spans(chars).length() > 0 ||
+    find_ipv4_spans(chars).length() > 0 ||
+    find_email_spans(chars, allowed_domains).length() > 0
+  if !has_any {
+    return true
+  }
+  // Rare hit path: compare against exact redacted output to preserve literal-placeholder idempotence.
+  redact_sensitive(text, allowed_domains~) == text
+}
+
+///|
 /// Return true when text contains a sensitive construct whose end boundary cannot be
 /// determined reliably (e.g. truncated PEM private key without END marker, or an
 /// unclosed/malformed JSON string, array, or object under a sensitive key).

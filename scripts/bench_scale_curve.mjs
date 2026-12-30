@@ -3,63 +3,21 @@ import {createReadStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFil
 import os from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {performance} from 'node:perf_hooks'
-import {pathToFileURL, fileURLToPath} from 'node:url'
+import {fileURLToPath, pathToFileURL} from 'node:url'
 
-// Scale & resource curve benchmark + verifiable 18-point gate (`scripts/bench_scale_curve.mjs`).
+// Scale & resource curve benchmark + independent-oracle verifiable gate (`scripts/bench_scale_curve.mjs`).
+// - Default `--api publishable` (strict publishable API); supports `--api compat` explicitly.
+// - Independent oracle enumerates actual generated `call_id` multiset and citation references
+//   (works for ANY row count, including non-multiples of 100 — zero hardcoded `i%20` formula assumptions!).
+// - Reads pre-truncation `dup_call_p0.observed_total` directly from `rep.rule_counts['R02-DUP-CALL-ID']`
+//   and separates `{observed_total, returned, truncated, expected}`.
 // - Default output path: `_build/bench/scale-curve.json` (NEVER dirties `docs/`).
-// - `--profile light` (default): 1 call/row (`1k/10k/50k` x `0%/5%/20%` dup x `b1/b2` = 18 points).
-//   NOTE: 50k light rows (50k calls) is NOT equivalent to 10k multi6 rows (60k calls).
-// - `--profile multi6`: 6 calls/row equal-load structure (`--rows 1000,10000` default).
-// - `--verify`: fails non-zero unless ALL 18 distinct light points pass exact independent expectations.
-// - `--verify-file <json>`: validate a pre-recorded scale JSON (used by fault-injection tests).
 
 const BUDGET_KIB = 1536 * 1024
 const MAX_FINDINGS = 2000
 const bridgePath = resolve('_build/js/release/build/cmd/bridge/bridge.js')
 
-export function verifyLightScalePayload(payload) {
-  const results = payload?.results
-  if (!Array.isArray(results)) return {ok: false, reason: 'missing_results_array'}
-  const seen = new Set()
-  const failures = []
-  const expModes = ['b1', 'b2']
-  const expRows = [1000, 10000, 50000]
-  const expDups = [0, 5, 20]
-  const expectedTotal = expModes.length * expRows.length * expDups.length
-
-  for (const x of results) {
-    const key = `${x.mode}|${x.rows}|${x.dup_pct}`
-    if (seen.has(key)) { failures.push(`duplicate_point:${key}`); continue }
-    seen.add(key)
-    const n = x.rows, d = x.dup_pct
-    if (x.status !== 'ok') { failures.push(`non_ok:${key}:${x.status}`); continue }
-    if (!Number.isFinite(x.maxRSS_KiB) || x.maxRSS_KiB > BUDGET_KIB) failures.push(`over_budget:${key}:${x.maxRSS_KiB}`)
-    const expP0 = d === 0 ? 0 : d * (2 * (n / 100) - 1)
-    const expDupCall = d === 0 ? 0 : d * ((n / 100) - 1)
-    const expUnverif = d === 0 ? 0 : d * (n / 100)
-    const expVerdict = d === 0 ? 'GO' : 'HOLD'
-    const expFindings = Math.min(expP0, MAX_FINDINGS)
-    if (x.total_calls !== n) failures.push(`total_calls:${key}:${x.total_calls}!=${n}`)
-    if (x.verdict !== expVerdict) failures.push(`verdict:${key}:${x.verdict}!=${expVerdict}`)
-    if (x.p0_count !== expP0) failures.push(`p0_count:${key}:${x.p0_count}!=${expP0}`)
-    if (x.dup_call_p0 !== expDupCall) failures.push(`dup_call_p0:${key}:${x.dup_call_p0}!=${expDupCall}`)
-    if (x.unverifiable_citations !== expUnverif) failures.push(`unverifiable_citations:${key}:${x.unverifiable_citations}!=${expUnverif}`)
-    if (x.findings_returned !== expFindings) failures.push(`findings_returned:${key}:${x.findings_returned}!=${expFindings}`)
-    if (x.citation_conserved !== true) failures.push(`citation_not_conserved:${key}`)
-  }
-  for (const m of expModes) {
-    for (const r of expRows) {
-      for (const d of expDups) {
-        const key = `${m}|${r}|${d}`
-        if (!seen.has(key)) failures.push(`missing_point:${key}`)
-      }
-    }
-  }
-  if (seen.size !== expectedTotal) failures.push(`point_count:${seen.size}!=${expectedTotal}`)
-  return {ok: failures.length === 0, points_checked: seen.size, expected_points: expectedTotal, failures}
-}
-
-function makeLightRow(i, dupRate) {
+export function makeLightRow(i, dupRate) {
   const isDup = dupRate > 0 && ((i % 100) < dupRate)
   const cid = isDup ? `dup_${i % 20}` : `u_${i}`
   return JSON.stringify({
@@ -79,7 +37,7 @@ function makeTs(baseSec) {
   return new Date(Date.UTC(2026, 11, 29, 0, 0, 0) + baseSec * 1000).toISOString()
 }
 
-function makeMulti6Row(i, dupRate) {
+export function makeMulti6Row(i, dupRate) {
   const base = i * 30
   const isDup = dupRate > 0 && ((i % 100) < dupRate)
   const cidOk = isDup ? `dup_ok_${i % 20}` : `c_${i}_ok`
@@ -114,13 +72,86 @@ function makeMulti6Row(i, dupRate) {
   })
 }
 
-async function worker(mode, profile, rows, dupRate, filePath) {
+export function computeOracle(profile, rows, dupRate) {
+  const gen = profile === 'light' ? makeLightRow : makeMulti6Row
+  const counts = new Map()
+  const refs = []
+  let totalCalls = 0
+  for (let i = 0; i < rows; i++) {
+    const t = JSON.parse(gen(i, dupRate))
+    for (const turn of t.turns) {
+      for (const c of turn.tool_calls ?? []) {
+        totalCalls++
+        counts.set(c.call_id, (counts.get(c.call_id) ?? 0) + 1)
+      }
+      for (const c of turn.citations ?? []) refs.push(...c.call_ids)
+    }
+  }
+  const uniqueIds = counts.size
+  let dupCallP0 = 0
+  for (const n of counts.values()) if (n > 1) dupCallP0 += (n - 1)
+  const unverifiableCitations = refs.filter(id => (counts.get(id) ?? 0) > 1).length
+  const p0Count = dupCallP0 + unverifiableCitations
+  return {total_calls: totalCalls, unique_ids: uniqueIds, dup_call_p0: dupCallP0, unverifiable_citations: unverifiableCitations, p0_count: p0Count, verdict: p0Count > 0 ? 'HOLD' : 'GO'}
+}
+
+export function verifyScalePayload(payload, expectedProfile = 'light', expectedRowsList = null, expectedDupsList = [0, 5, 20]) {
+  if (payload?.profile !== expectedProfile) return {ok: false, reason: `profile_mismatch:${payload?.profile}!=${expectedProfile}`}
+  const results = payload?.results
+  if (!Array.isArray(results)) return {ok: false, reason: 'missing_results_array'}
+  const expRows = expectedRowsList ?? (expectedProfile === 'light' ? [1000, 10000, 50000] : [1000, 10000])
+  const expModes = ['b1', 'b2']
+  const expectedTotal = expModes.length * expRows.length * expectedDupsList.length
+  const seen = new Set()
+  const failures = []
+
+  for (const x of results) {
+    if (x.profile !== expectedProfile) { failures.push(`wrong_row_profile:${x.mode}|${x.rows}|${x.dup_pct}`); continue }
+    const key = `${x.mode}|${x.rows}|${x.dup_pct}`
+    if (seen.has(key)) { failures.push(`duplicate_point:${key}`); continue }
+    seen.add(key)
+    if (x.status !== 'ok') { failures.push(`non_ok:${key}:${x.status}`); continue }
+    if (!Number.isFinite(x.maxRSS_KiB) || x.maxRSS_KiB > BUDGET_KIB) failures.push(`over_budget:${key}:${x.maxRSS_KiB}`)
+    const oracle = computeOracle(expectedProfile, x.rows, x.dup_pct)
+    if (x.total_calls !== oracle.total_calls) failures.push(`total_calls:${key}:${x.total_calls}!=${oracle.total_calls}`)
+    if (x.unique_ids_expected !== oracle.unique_ids) failures.push(`unique_ids:${key}:${x.unique_ids_expected}!=${oracle.unique_ids}`)
+    if (x.verdict !== oracle.verdict) failures.push(`verdict:${key}:${x.verdict}!=${oracle.verdict}`)
+    if (x.p0_count !== oracle.p0_count) failures.push(`p0_count:${key}:${x.p0_count}!=${oracle.p0_count}`)
+    if (!x.dup_call_p0 || typeof x.dup_call_p0 !== 'object') { failures.push(`dup_call_p0_shape:${key}`); continue }
+    if (x.dup_call_p0.observed_total !== oracle.dup_call_p0) failures.push(`dup_observed:${key}:${x.dup_call_p0.observed_total}!=${oracle.dup_call_p0}`)
+    if (x.dup_call_p0.expected !== oracle.dup_call_p0) failures.push(`dup_expected:${key}:${x.dup_call_p0.expected}!=${oracle.dup_call_p0}`)
+    if (x.dup_call_p0.observed_total !== x.dup_call_p0.returned + x.dup_call_p0.truncated) failures.push(`dup_trunc_sum:${key}`)
+    if (x.unverifiable_citations !== oracle.unverifiable_citations) failures.push(`unverif:${key}:${x.unverifiable_citations}!=${oracle.unverifiable_citations}`)
+    const expFindings = Math.min(oracle.p0_count, MAX_FINDINGS)
+    if (x.findings_returned !== expFindings) failures.push(`findings_returned:${key}:${x.findings_returned}!=${expFindings}`)
+    if (x.citation_conserved !== true) failures.push(`citation_not_conserved:${key}`)
+  }
+  for (const m of expModes) {
+    for (const r of expRows) {
+      for (const d of expectedDupsList) {
+        const key = `${m}|${r}|${d}`
+        if (!seen.has(key)) failures.push(`missing_point:${key}`)
+      }
+    }
+  }
+  if (seen.size !== expectedTotal) failures.push(`point_count:${seen.size}!=${expectedTotal}`)
+  return {ok: failures.length === 0, profile: expectedProfile, points_checked: seen.size, expected_points: expectedTotal, failures}
+}
+
+export function verifyLightScalePayload(payload) {
+  return verifyScalePayload(payload, 'light', [1000, 10000, 50000], [0, 5, 20])
+}
+
+async function worker(mode, api, profile, rows, dupRate, filePath) {
   const m = await import(pathToFileURL(bridgePath))
+  const isPub = api === 'publishable'
   const t0 = performance.now()
   let out = ''
   let rssAfterLastChunk = 0
+  let apiFn = ''
   if (mode === 'b1') {
-    const h = m.stream_begin(true)
+    apiFn = isPub ? 'stream_begin_publishable' : 'stream_begin'
+    const h = isPub ? m.stream_begin_publishable() : m.stream_begin(true)
     const rs = createReadStream(filePath, {highWaterMark: 65536})
     const dec = new TextDecoder('utf-8', {fatal: true})
     let pending = ''
@@ -134,7 +165,7 @@ async function worker(mode, profile, rows, dupRate, filePath) {
       if (err !== '') throw new Error(err)
       if (process.resourceUsage().maxRSS > BUDGET_KIB) {
         m.stream_abort(h)
-        console.log(JSON.stringify({mode, profile, rows, dup_pct: dupRate, status: 'stopped_budget', maxRSS_KiB: process.resourceUsage().maxRSS}))
+        console.log(JSON.stringify({mode, api, api_fn: apiFn, profile, rows, dup_pct: dupRate, status: 'stopped_budget', maxRSS_KiB: process.resourceUsage().maxRSS}))
         return
       }
     }
@@ -143,7 +174,8 @@ async function worker(mode, profile, rows, dupRate, filePath) {
     rssAfterLastChunk = process.resourceUsage().maxRSS
     out = m.stream_finish(h)
   } else {
-    const h = m.b2_begin(true)
+    apiFn = isPub ? 'b2_begin_publishable' : 'b2_begin'
+    const h = isPub ? m.b2_begin_publishable() : m.b2_begin(true)
     const pass = async fn => {
       const rs = createReadStream(filePath, {highWaterMark: 65536})
       const dec = new TextDecoder('utf-8', {fatal: true})
@@ -162,10 +194,10 @@ async function worker(mode, profile, rows, dupRate, filePath) {
       if (rem) { const e = fn(h, rem); if (e !== '') throw new Error(e) }
       return true
     }
-    if (!await pass(m.b2_feed_pass1)) { m.b2_abort(h); console.log(JSON.stringify({mode, profile, rows, dup_pct: dupRate, status: 'stopped_budget', maxRSS_KiB: process.resourceUsage().maxRSS})); return }
+    if (!await pass(m.b2_feed_pass1)) { m.b2_abort(h); console.log(JSON.stringify({mode, api, api_fn: apiFn, profile, rows, dup_pct: dupRate, status: 'stopped_budget', maxRSS_KiB: process.resourceUsage().maxRSS})); return }
     const eb = m.b2_begin_pass2(h)
     if (eb !== '') throw new Error(eb)
-    if (!await pass(m.b2_feed_pass2)) { m.b2_abort(h); console.log(JSON.stringify({mode, profile, rows, dup_pct: dupRate, status: 'stopped_budget', maxRSS_KiB: process.resourceUsage().maxRSS})); return }
+    if (!await pass(m.b2_feed_pass2)) { m.b2_abort(h); console.log(JSON.stringify({mode, api, api_fn: apiFn, profile, rows, dup_pct: dupRate, status: 'stopped_budget', maxRSS_KiB: process.resourceUsage().maxRSS})); return }
     rssAfterLastChunk = process.resourceUsage().maxRSS
     out = m.b2_finish(h)
   }
@@ -173,22 +205,23 @@ async function worker(mode, profile, rows, dupRate, filePath) {
   const rep = JSON.parse(out)
   const ms = performance.now() - t0
   const p = rep.provenance
-  const dupCallP0 = rep.findings.filter(f => f.rule_id === 'R02-DUP-CALL-ID').length
-  // Exact dup_call_p0 when truncated: derive from total_p0 - unverifiable_citations for light profile
-  const effDupCallP0 = (rep.findings.length < rep.p0_count && profile === 'light')
-    ? rep.p0_count - p.unverifiable_citations
-    : dupCallP0
-  const uniqueIds = profile === 'light'
-    ? (dupRate === 0 ? rows : Math.round(rows * (1 - dupRate / 100)) + Math.min(20, Math.round(rows * dupRate / 100)))
-    : (dupRate === 0 ? rows * 6 : rows * 5 + Math.round(rows * (1 - dupRate / 100)) + Math.min(20, Math.round(rows * dupRate / 100)))
+  const observedDup = rep.rule_counts?.['R02-DUP-CALL-ID'] ?? 0
+  const returnedDup = rep.findings.filter(f => f.rule_id === 'R02-DUP-CALL-ID').length
+  const oracle = computeOracle(profile, rows, dupRate)
   console.log(JSON.stringify({
-    mode, profile, rows, dup_pct: dupRate, status: 'ok',
+    mode, api, api_fn: apiFn, profile, rows, dup_pct: dupRate, status: 'ok',
     total_calls: rep.total_calls,
-    unique_ids_expected: uniqueIds,
-    dup_call_p0: effDupCallP0,
+    unique_ids_expected: oracle.unique_ids,
+    dup_call_p0: {
+      observed_total: observedDup,
+      returned: returnedDup,
+      truncated: observedDup - returnedDup,
+      expected: oracle.dup_call_p0,
+    },
     unverifiable_citations: p.unverifiable_citations,
     p0_count: rep.p0_count,
     findings_returned: rep.findings.length,
+    truncated_findings: rep.truncated_findings ?? 0,
     citation_conserved: (p.verified_citations + p.failed_citations + p.unverifiable_citations) === p.total_citations,
     verdict: rep.verdict,
     ms: Number(ms.toFixed(2)),
@@ -202,12 +235,13 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLTo
 if (isMain) {
   const args = process.argv.slice(2)
   if (args[0] === '--worker') {
-    await worker(args[1], args[2], Number(args[3]), Number(args[4]), args[5])
+    await worker(args[1], args[2], args[3], Number(args[4]), Number(args[5]), args[6])
   } else {
     let outPath = '_build/bench/scale-curve.json'
     let verify = false
     let verifyFile = null
     let profile = 'light'
+    let api = 'publishable'
     let rowsList = null
     let dupsList = [0, 5, 20]
     for (let i = 0; i < args.length; i++) {
@@ -216,12 +250,15 @@ if (isMain) {
       else if (a === '--verify') verify = true
       else if (a === '--verify-file') verifyFile = args[++i]
       else if (a === '--profile') profile = args[++i]
+      else if (a === '--api') api = args[++i]
       else if (a === '--rows') rowsList = args[++i].split(',').map(Number)
       else if (a === '--dups') dupsList = args[++i].split(',').map(Number)
       else throw new Error(`unknown flag: ${a}`)
     }
+    if (api !== 'publishable' && api !== 'compat') throw new Error(`invalid --api: ${api}`)
     if (verifyFile) {
-      const res = verifyLightScalePayload(JSON.parse(readFileSync(verifyFile, 'utf8')))
+      const data = JSON.parse(readFileSync(verifyFile, 'utf8'))
+      const res = verifyScalePayload(data, data.profile ?? profile)
       console.log(JSON.stringify(res, null, 2))
       process.exit(res.ok ? 0 : 1)
     }
@@ -238,9 +275,9 @@ if (isMain) {
           writeFileSync(f, data, 'utf8')
           const bytes = Buffer.byteLength(data, 'utf8')
           for (const mode of ['b1', 'b2']) {
-            const p = spawnSync(process.execPath, [process.argv[1], '--worker', mode, profile, String(rows), String(dupRate), f], {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024})
+            const p = spawnSync(process.execPath, [process.argv[1], '--worker', mode, api, profile, String(rows), String(dupRate), f], {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024})
             if (p.status !== 0) {
-              results.push({mode, profile, rows, dup_pct: dupRate, bytes, status: 'error', error: (p.stderr || '').slice(0, 200)})
+              results.push({mode, api, profile, rows, dup_pct: dupRate, bytes, status: 'error', error: (p.stderr || '').slice(0, 200)})
             } else {
               results.push({bytes, ...JSON.parse(p.stdout.trim())})
             }
@@ -250,6 +287,7 @@ if (isMain) {
       }
       const payload = {
         env: {platform: os.platform(), arch: os.arch(), node: process.version},
+        api,
         profile,
         calls_per_row: profile === 'light' ? 1 : 6,
         memory_budget_KiB: BUDGET_KIB,
@@ -258,9 +296,8 @@ if (isMain) {
       }
       mkdirSync(dirname(outPath), {recursive: true})
       writeFileSync(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf8')
-      let gate = null
-      if (verify && profile === 'light') {
-        gate = verifyLightScalePayload(payload)
+      if (verify) {
+        const gate = verifyScalePayload(payload, profile, rowsList, dupsList)
         console.log(JSON.stringify({ok: gate.ok, out: outPath, gate}))
         if (!gate.ok) process.exit(1)
       } else {

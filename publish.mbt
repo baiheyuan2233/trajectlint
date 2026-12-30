@@ -107,7 +107,7 @@ fn check_clean_id(
   if cache.contains(value) {
     return Ok(())
   }
-  if redact_sensitive(value) != value || has_uncertain_redaction(value) {
+  if !is_clean_identifier(value) {
     return Err("publishable validation error: sensitive value in " + path)
   }
   if cache.length() < 4096 {
@@ -384,7 +384,7 @@ pub fn parse_publishable_trajectory_json(
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  parse_provenance_trajectory_json(clean_input)
+  parse_provenance_from_json_obj(m)
 }
 
 ///|

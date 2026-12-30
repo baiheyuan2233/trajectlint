@@ -436,6 +436,7 @@ pub struct B2TwoPassSession {
   dup_set : Map[String, Bool]
   dup_list : Array[String]
   mut pass2_sess : ProvenanceStreamSession?
+  mut final_rule_counts : Map[String, Int32]
 }
 
 ///|
@@ -460,6 +461,7 @@ pub fn B2TwoPassSession::new(
     dup_set: Map([]),
     dup_list: [],
     pass2_sess: None,
+    final_rule_counts: Map([]),
   }
 }
 
@@ -486,6 +488,7 @@ fn B2TwoPassSession::poison(self : B2TwoPassSession, err : String) -> String {
   self.p1_pending.clear()
   self.p1_pending_len = 0
   self.seen_buckets.clear()
+  self.final_rule_counts.clear()
   self.dup_set.clear()
   self.dup_list.clear()
   match self.pass2_sess {
@@ -667,6 +670,7 @@ pub fn B2TwoPassSession::begin_pass2(
   }
   // Eagerly release Pass-1 bucket set before starting Pass 2!
   self.seen_buckets.clear()
+  self.final_rule_counts.clear()
   self.dup_set.clear()
   let p2 = ProvenanceStreamSession::new_with_known_dups_snapshot(
     self.dup_list,
@@ -710,6 +714,20 @@ pub fn B2TwoPassSession::feed_pass2(
 }
 
 ///|
+/// Return a snapshot of exact pre-truncation per-rule counts after `finish()`.
+pub fn B2TwoPassSession::rule_counts_snapshot(
+  self : B2TwoPassSession,
+) -> Map[String, Int32] {
+  let out : Map[String, Int32] = Map([])
+  for kv in self.final_rule_counts.iter() {
+    if kv.1 > 0 {
+      out.set(kv.0, kv.1)
+    }
+  }
+  out
+}
+
+///|
 pub fn B2TwoPassSession::finish(
   self : B2TwoPassSession,
 ) -> Result[(ProvenanceAuditReport, Int32), String] {
@@ -729,7 +747,10 @@ pub fn B2TwoPassSession::finish(
       self.phase = 3
       self.pass2_sess = None
       match p2.finish() {
-        Ok(rep) => Ok((rep, p2.truncated_findings_count()))
+        Ok(rep) => {
+          self.final_rule_counts = p2.rule_counts_snapshot()
+          Ok((rep, p2.truncated_findings_count()))
+        }
         Err(e) => Err(self.poison(e))
       }
     }

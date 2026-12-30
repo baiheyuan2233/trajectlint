@@ -122,3 +122,18 @@ test "single-pass ASCII lower helpers handle non-ASCII, mixed case, short-circui
   assert_eq(@trajectlint.utf8_byte_len("A中🚀"), 8)
   assert_eq(@trajectlint.content_fingerprint("abc").length(), 16)
 }
+
+///|
+test "is_clean_identifier matches redact_sensitive equivalence across clean and dirty inputs" {
+  let samples = [
+    "", "call_123", "fetch_url", "https://example.com/docs", "中文标识符_01",
+    "contact@ietf.org", "user@example.com", "sk-proj-TEST123", "api_key=sk-learn",
+    "Bearer tok_1234567890", "email: bob@w3.org", "id_with_12345678901", "prefix_13812345678_suffix",
+    "prefix\ncontact@company.com", "foo_bar_baz-99.v1",
+  ]
+  for s in samples {
+    let expected = @trajectlint.redact_sensitive(s) == s &&
+      !@trajectlint.has_uncertain_redaction(s)
+    assert_eq(@trajectlint.is_clean_identifier(s), expected)
+  }
+}
