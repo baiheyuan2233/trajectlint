@@ -584,6 +584,7 @@
     btn.onclick = () => {
       const k = btn.dataset.sample
       if (k === 'order') loadDirect(typeof sample === 'string' && sample ? sample : example(8000), 'order_demo', 'builtin_sample')
+      else if (k === 'partial') loadDirect(partialExample(), 'partial_delivery_demo', 'builtin_sample')
       else if (k === 'complex') loadDirect(complexExample(40), 'complex_retry_43', 'builtin_sample')
       else if (k === 'stress') loadDirect(complexExample(1000), 'stress_1003', 'builtin_sample')
     }

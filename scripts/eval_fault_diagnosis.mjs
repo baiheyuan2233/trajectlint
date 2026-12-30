@@ -180,15 +180,25 @@ for (let i = 0; i < 1024; i++) {
   const expectGo = sc === 'valid_early' || sc === 'retry_timeout_early'
   assert.equal(diag.verdict, expectGo ? 'GO' : 'HOLD', `scenario=${sc} i=${i}`)
   const tr = diag.trajectories[0]
+  const nodeById = new Map(tr.nodes.map(nd => [nd.id, nd]))
   let semOk = true
   if (sc === 'retry_cycle') {
     semOk = !tr.is_dag && tr.cycle_count >= 1 && tr.root_causes.some(rc => rc.primary_rule === 'R08-RETRY-CYCLE')
   } else if (sc === 'retry_timeout_late') {
-    semOk = tr.is_dag &&
-      tr.root_causes.some(rc => rc.epistemic === 'ProvableViolation' && rc.primary_rule === 'R08-FUTURE-EVIDENCE' && rc.affected_answer_nodes.length === 1 && rc.evidence_path_nodes.length >= 2) &&
-      tr.root_causes.some(rc => rc.epistemic === 'CandidateRootCause' && rc.upstream_root_node >= 0 && rc.evidence_path_edges.includes('RetryChain'))
+    const prov = tr.root_causes.find(rc => rc.epistemic === 'ProvableViolation' && rc.primary_rule === 'R08-FUTURE-EVIDENCE')
+    const cand = tr.root_causes.find(rc => rc.epistemic === 'CandidateRootCause' && rc.upstream_root_node >= 0)
+    const upNode = cand && nodeById.get(cand.upstream_root_node)
+    const ansNode = prov && nodeById.get(prov.affected_answer_nodes[0])
+    semOk = tr.is_dag && Boolean(prov) && Boolean(cand) &&
+      upNode?.kind === 'ToolCallStart' && upNode?.status_tag === 'failed' &&
+      ansNode?.kind === 'AssistantAnswer' && ansNode?.turn_pos === 2 &&
+      cand.evidence_path_edges.includes('RetryChain') &&
+      cand.evidence_path_edges.every((e, idx) => idx === 0 || cand.evidence_path_edges[idx - 1] !== 'AnswerCites')
   } else if (sc === 'future_evidence' || sc === 'cross_turn_future') {
-    semOk = tr.root_causes.some(rc => rc.epistemic === 'ProvableViolation' && rc.primary_rule === 'R08-FUTURE-EVIDENCE' && rc.affected_answer_nodes.length === 1 && rc.first_violating_node >= 0)
+    const prov = tr.root_causes.find(rc => rc.epistemic === 'ProvableViolation' && rc.primary_rule === 'R08-FUTURE-EVIDENCE')
+    const vNode = prov && nodeById.get(prov.first_violating_node)
+    const ansNode = prov && nodeById.get(prov.affected_answer_nodes[0])
+    semOk = Boolean(prov) && vNode?.kind === 'ToolDelivery' && ansNode?.kind === 'AssistantAnswer' && ansNode?.turn_pos === 2
   } else if (sc === 'missing_delivery' || sc === 'missing_citations') {
     semOk = diag.total_provable_violations === 0 && diag.total_insufficient_evidence >= 1 && tr.root_causes.some(rc => rc.epistemic === 'InsufficientEvidence')
   } else {
@@ -198,6 +208,41 @@ for (let i = 0; i < 1024; i++) {
   oracleMatched++
   graphSemanticMatched++
 }
+
+// 1c. Mutation falsification self-tests: strict graph comparator MUST reject
+//     swapped root node, reversed edge path, and same-length swapped affected answers!
+const strictGraphCheck = (diag, exp) => {
+  const tr = diag.trajectories[0]
+  const cand = tr.root_causes.find(rc => rc.epistemic === 'CandidateRootCause')
+  if (!cand) return false
+  if (cand.upstream_root_node !== exp.upstream_root_node) return false
+  if (JSON.stringify(cand.evidence_path_edges) !== JSON.stringify(exp.evidence_path_edges)) return false
+  if (JSON.stringify(cand.affected_answer_nodes) !== JSON.stringify(exp.affected_answer_nodes)) return false
+  return true
+}
+const mutBase = JSON.parse(diagnose_causal(JSON.stringify({
+  id: 'mut_base', overall_status: 'success', unresolved_items: [], referenced_call_ids: ['p1', 'p2'],
+  turns: [
+    {turn_index: 1, role: 'user', timestamp: formatTz(0, 0), content: 'q'},
+    {turn_index: 2, role: 'assistant', timestamp: formatTz(5000, 0), content: 'a',
+      citations: [{claim_id: 'c', call_ids: ['p2'], role: 'supporting'}],
+      tool_calls: [
+        {call_id: 'p1', tool_name: 'p', url: 'https://m.invalid/p', status: 'failed', started_at: formatTz(500, 0), finished_at: formatTz(1500, 0), execution_mode: 'async', delivered_at: formatTz(1800, 0), http_status: 504, error_snippet: 'timeout'},
+        {call_id: 'p2', tool_name: 'p', url: 'https://m.invalid/p', status: 'success', started_at: formatTz(2000, 0), finished_at: formatTz(3000, 0), execution_mode: 'async', delivered_at: formatTz(8000, 0), retry_of: 'p1', http_status: 200, content: 'Synthetic mutation test body exceeding sixty-four UTF-8 bytes cleanly.'},
+      ]},
+  ],
+})))
+const mutExp = mutBase.trajectories[0].root_causes.find(rc => rc.epistemic === 'CandidateRootCause')
+assert.equal(strictGraphCheck(mutBase, mutExp), true)
+const mutSwapRoot = structuredClone(mutBase)
+mutSwapRoot.trajectories[0].root_causes.find(rc => rc.epistemic === 'CandidateRootCause').upstream_root_node = 0
+assert.equal(strictGraphCheck(mutSwapRoot, mutExp), false)
+const mutRevEdges = structuredClone(mutBase)
+mutRevEdges.trajectories[0].root_causes.find(rc => rc.epistemic === 'CandidateRootCause').evidence_path_edges.reverse()
+assert.equal(strictGraphCheck(mutRevEdges, mutExp), false)
+const mutSwapAns = structuredClone(mutBase)
+mutSwapAns.trajectories[0].root_causes.find(rc => rc.epistemic === 'CandidateRootCause').affected_answer_nodes = [0]
+assert.equal(strictGraphCheck(mutSwapAns, mutExp), false)
 
 // 1b. Small-graph exhaustive 2^k minimizer oracle (verifies 1-minimality vs true global minimum)
 const exhaustiveCalls = [
@@ -358,8 +403,9 @@ const summary = {
   ok: true,
   ci_mode: ciMode,
   oracle_cases: oracleMatched,
-  verdict_match_rate: +(oracleMatched / 1024).toFixed(4),
-  graph_semantic_match_rate: +(graphSemanticMatched / 1024).toFixed(4),
+  scenario_assertion_pass_rate: +(oracleMatched / 1024).toFixed(4),
+  exact_graph_oracle_pass_rate: +(graphSemanticMatched / 1024).toFixed(4),
+  mutation_falsification_checks: 3,
   wasm_js_parity_rate: +(diffMatched / 50).toFixed(4),
   small_graph_exhaustive_oracle: {subsets_checked: 15, global_min_calls: globalMinSize, minimizer_calls: minSmall.minimized_calls, matched_global_min: minSmall.minimized_calls === globalMinSize, note: 'synthetic benchmark only; NOT production reduction rate'},
   scenario_counts: scenarioCounts,

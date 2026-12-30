@@ -82,6 +82,14 @@ export function example(at, variant = 'timing', nano = false) {
   return JSON.stringify(row)
 }
 
+// Staged partial-delivery synthetic sample: stock delivers at +200ms, price at +2000ms.
+export function partialExample() {
+  const row = JSON.parse(example(8000, 'timing'))
+  row.id = 'partial_delivery_demo'
+  row.turns[1].tool_calls[0].delivered_at = new Date(Date.UTC(2026, 11, 1) + 6200).toISOString()
+  return JSON.stringify(row)
+}
+
 // Complex multi-branch synthetic trajectory with timeout -> retry -> late delivery
 // plus `noiseCalls` unrelated background parallel calls for Causal Graph & Minimizer demos.
 export function complexExample(noiseCalls = 40) {

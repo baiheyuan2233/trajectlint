@@ -57,8 +57,12 @@ for (const p of rep.policies.filter(x => x.family === 'fixed_wait' || x.family =
   assert.equal(p.projected_verdict, 'HOLD', `policy ${p.policy_id} must not clear email PII HOLD`)
 }
 
-// Independent Pareto dominance check over verifiable policies (Int64 JSON fields are decimal strings)
-const verifiable = rep.policies.filter(p => p.epistemic_class !== 'unverifiable_requires_rerun')
+// Independent Pareto dominance check over eligible verifiable policies (Int64 JSON fields are decimal strings)
+const isEligible = p =>
+  p.epistemic_class !== 'unverifiable_requires_rerun' &&
+  p.budget_window_mode !== 'in_sample_single_row_not_independent' &&
+  p.budget_window_mode !== 'non_independent_overlap_or_tie'
+const verifiable = rep.policies.filter(isEligible)
 for (const p of verifiable) {
   const dom = verifiable.some(q =>
     q !== p &&
