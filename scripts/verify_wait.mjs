@@ -60,6 +60,12 @@ for(const policy of sweep.policies) {
   assert.equal(policy.late_edges,remain)
   assert.equal(policy.shifted_answers,count)
   assert.equal(BigInt(policy.wait_upper_ms),cost)
+  const cap = BigInt(policy.budget_ms)
+  const modeled = deltas.filter(n=>n>0n && n<=60000000000n).map(n=>(n+999999n)/1000000n)
+  const timeouts = cap===0n ? 0 : modeled.filter(n=>n>cap).length
+  assert.equal(policy.timed_out_candidates,timeouts)
+  assert.equal(BigInt(policy.timeout_cost_ms),BigInt(timeouts)*cap)
+  assert.equal(BigInt(policy.modeled_total_ms),modeled.reduce((s,d)=>s+(d>cap?cap:d),0n))
   assert.equal(policy.p0,reference.p0_count)
   assert.equal(policy.verified,reference.provenance.verified_citations)
   assert.equal(policy.verdict,reference.verdict)

@@ -46,7 +46,7 @@ def stage(out):
     for name in ("TrajectLint.html", "LICENSE"):
         shutil.copyfile(BUILD / "lab" / name, out / name)
     require(rev in (out / "TrajectLint.html").read_text("utf8"), "Rebuild HTML for current HEAD")
-    for name in ("live.mjs", "wait.mjs", "verify.mjs", "README.md"):
+    for name in ("live.mjs", "experiment.mjs", "wait.mjs", "verify.mjs", "README.md"):
         shutil.copyfile(ROOT / "scripts/replay" / name, out / name)
     shutil.copyfile(ROOT / "scripts/lab/engine.mjs", out / "engine.mjs")
     # Use the same sample factory as the browser. The verifier supplies independent expectations.

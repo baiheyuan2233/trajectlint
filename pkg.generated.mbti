@@ -422,6 +422,9 @@ pub struct WaitPolicyResult {
   budget_ms : Int32
   shifted_answers : Int32
   wait_upper_ms : Int64
+  timed_out_candidates : Int32
+  timeout_cost_ms : Int64
+  modeled_total_ms : Int64
   late_edges : Int32
   verified : Int32
   unverifiable : Int32

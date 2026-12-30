@@ -190,6 +190,9 @@ jobs:
           path: _build/replay/
           if-no-files-found: error
 
+      - name: Cross-check paired asynchronous deliveries after packaging
+        run: node _build/replay/experiment.mjs
+
       - name: Generate REAL runtime acceptance evidence (all required suites + archive binding)
         run: node scripts/generate_acceptance_manifest.mjs --run --strict --require-archives --results-dir _build/acceptance/real/raw --out _build/acceptance/real/acceptance-manifest.json
 

@@ -37,6 +37,8 @@ function drawReplay(data, source) {
     el('edges').textContent = base.late_edges+' → '+p.late_edges
     el('changes').textContent = p.shifted_answers+' / '+data.answers
     el('cost').textContent = '≤ '+Number(p.wait_upper_ms).toLocaleString('en-US')+' ms'
+    const fmt = v => Number(v).toLocaleString('en-US')
+    el('timeoutCost').textContent = i ? '若等满再超时：'+p.timed_out_candidates+' 条 × '+fmt(p.budget_ms)+' ms，计入后合计约 '+fmt(p.modeled_total_ms)+' ms' : '基线：不增加等待时间'
     el('remaining').textContent = p.p0+' 项'
     el('policyNote').textContent = !i ? '原始数据保持不变。选择其他预算进行对照。' :
       p.late_edges ? '仍有迟交引用。超过预算或不符合回放条件的回答保留原样。' :

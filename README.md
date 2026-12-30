@@ -15,7 +15,7 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 
 ## 仓库新增 · 如果允许多等 500 毫秒，值得吗？
 
-在[最新通过的 CI](https://github.com/baiheyuan2233/trajectlint/actions/workflows/stable_check.yml) 下载 `trajectlint-replay`，解压后打开 TrajectLint.html，点击「等待模拟」。也可按下节两条命令本地构建。六条合成轨迹中，500 毫秒预算将迟交引用从 5 条降至 2 条；10 秒可以清零，但仍有一条邮箱阻止整批发布。支持导入自己的小批量轨迹。详见[模型、复验与限制](docs/wait-replay.md)。
+在[最新通过的 CI](https://github.com/baiheyuan2233/trajectlint/actions/workflows/stable_check.yml) 下载 `trajectlint-replay`，解压后打开 TrajectLint.html，点击「等待模拟」。也可按下节两条命令本地构建。六条合成轨迹中，500 毫秒预算将迟交引用从 5 条降至 2 条；10 秒可以清零，但仍有一条邮箱阻止整批发布。支持导入自己的小批量轨迹。在解压目录运行 `node experiment.mjs`，用 96 条合成订单比较模拟结果与本机真实超时开销。详见[模型、复验与限制](docs/wait-replay.md)。
 
 ![等待预算对照，10 秒档迟交清零但隐私风险仍然阻止发布](docs/wait-replay.png)
 

@@ -5,6 +5,9 @@ pub struct WaitPolicyResult {
   budget_ms : Int32
   shifted_answers : Int32
   wait_upper_ms : Int64
+  timed_out_candidates : Int32
+  timeout_cost_ms : Int64
+  modeled_total_ms : Int64
   late_edges : Int32
   verified : Int32
   unverifiable : Int32
@@ -289,10 +292,17 @@ pub fn replay_wait_jsonl(input : String) -> Result[WaitReplay, String] {
         late += 1
       }
     }
+    // A timeout consumes its entire cap even when it solves no citation.
+    // This cost model is separate from the all-or-nothing timestamp replay.
+    let timeouts = if cap == 0 { 0 } else { candidates - shifted }
+    let timeout_cost = timeouts.to_int64() * cap.to_int64()
     policies.push({
       budget_ms: cap,
       shifted_answers: shifted,
       wait_upper_ms: cost,
+      timed_out_candidates: timeouts,
+      timeout_cost_ms: timeout_cost,
+      modeled_total_ms: cost + timeout_cost,
       late_edges: late,
       verified: r.summary.verified_citations,
       unverifiable: r.summary.unverifiable_citations,
