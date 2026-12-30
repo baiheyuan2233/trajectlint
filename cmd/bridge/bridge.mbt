@@ -277,6 +277,15 @@ pub fn replay_wait(input : String) -> String {
 }
 
 ///|
+#export_name("replay_wait_partial")
+pub fn replay_wait_partial(input : String) -> String {
+  match @lib.replay_wait_partial_jsonl(input) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}
+
+///|
 #export_name("diagnose_causal")
 pub fn diagnose_causal(input : String) -> String {
   match @lib.diagnose_causal_jsonl(input) {
@@ -315,6 +324,18 @@ pub fn minimize_fault_repro(
 #export_name("compare_policies")
 pub fn compare_policies(input : String) -> String {
   match @lib.compare_policies_jsonl(input) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}
+
+///|
+#export_name("compare_policies_split")
+pub fn compare_policies_split(
+  history_jsonl : String,
+  eval_jsonl : String,
+) -> String {
+  match @lib.compare_policies_split_jsonl(history_jsonl, eval_jsonl) {
     Ok(r) => @json.to_json(r).stringify()
     Err(_) => ""
   }

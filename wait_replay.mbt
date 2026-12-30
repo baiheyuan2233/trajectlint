@@ -31,6 +31,7 @@ pub struct WaitDecision {
 ///|
 #derive(ToJson, Eq, Debug)
 pub struct WaitReplay {
+  wait_semantics : String
   rows : Int32
   answers : Int32
   candidates : Int32
@@ -164,9 +165,110 @@ fn plan_wait(
 }
 
 ///|
-/// Compare fixed wait caps for direct async citations. Each answer either waits
-/// until all declared results arrive, or stays unchanged. The zero-cap row is
-/// always the original verdict. No input IDs, text or absolute timestamps escape.
+/// Return the exact predecessor strictly before `t_next` at millisecond granularity
+/// (or strip sub-millisecond fractional digits if present).
+fn instant_strictly_before(t_next : AuditInstant) -> AuditInstant {
+  if t_next.tail != "" {
+    { ms: t_next.ms, tail: "", }
+  } else {
+    { ms: t_next.ms - 1L, tail: "", }
+  }
+}
+
+///|
+/// Partial-delivery planner used by `replay_wait_partial_jsonl` and
+/// `compare_policies*`. Unlike legacy all-or-nothing `plan_wait`, this returns
+/// BOTH the latest late instant and earliest late instant, and allows clamping
+/// strictly before `next_turn` so earlier citations can still be rescued.
+fn plan_partial_wait(
+  row : Int32,
+  k : Int32,
+  turns : Array[Turn],
+  citations : Array[AnswerCitation],
+  sources : Map[String, ReplaySource],
+) -> (WaitDecision, String, String, Bool) {
+  let blocked : WaitDecision = {
+    row,
+    turn: k + 1,
+    reason: "unsupported",
+    wait_ms: 0,
+    critical_turn: 0,
+    critical_call: 0,
+  }
+  let now = match parse_audit_instant(turns[k].timestamp) {
+    Ok(t) => t
+    _ => return (blocked, "", "", false)
+  }
+  if citations.is_empty() {
+    return (blocked, "", "", false)
+  }
+  let mut latest = now
+  let mut latest_stamp = ""
+  let mut has_earliest = false
+  let mut earliest = now
+  let mut earliest_stamp = ""
+  let mut ct = 0
+  let mut cc = 0
+  for c in citations {
+    if c.role is NegativeEvidence || c.call_ids.is_empty() {
+      return (blocked, "", "", false)
+    }
+    for id in c.call_ids {
+      let src = match sources.get(id) {
+        Some(s) => s
+        None => return (blocked, "", "", false)
+      }
+      if src.turn > k + 1 || (src.at > now && !src.async_mode) {
+        return (blocked, "", "", false)
+      }
+      if src.at > now {
+        if src.at > latest {
+          latest = src.at
+          latest_stamp = src.stamp
+          ct = src.turn
+          cc = src.call
+        }
+        if !has_earliest || src.at < earliest {
+          has_earliest = true
+          earliest = src.at
+          earliest_stamp = src.stamp
+        }
+      }
+    }
+  }
+  if latest_stamp == "" {
+    return ({ ..blocked, reason: "on_time", }, "", "", false)
+  }
+  let point = { ..blocked, critical_turn: ct, critical_call: cc, }
+  let mut next_blocked = false
+  if k + 1 < turns.length() {
+    match parse_audit_instant(turns[k + 1].timestamp) {
+      Ok(next) if next > latest => ()
+      _ => next_blocked = true
+    }
+  }
+  let delta = latest.ceil_delta(now)
+  let capped_ms = if delta > 60000L { 60000 } else { delta.to_int() }
+  let reason = if next_blocked {
+    "next_turn"
+  } else if delta > 60000L {
+    "over_limit"
+  } else {
+    "wait"
+  }
+  (
+    { ..point, reason, wait_ms: capped_ms, },
+    latest_stamp,
+    earliest_stamp,
+    next_blocked,
+  )
+}
+
+///|
+/// LEGACY (`legacy_all_or_nothing`): Compare fixed wait caps for direct async citations.
+/// Each answer either waits until ALL declared results arrive, or stays unchanged.
+/// Kept intact for backward compatibility. Prefer `replay_wait_partial_jsonl` for
+/// partial-delivery semantics aligned with `compare_policies_jsonl`.
 pub fn replay_wait_jsonl(input : String) -> Result[WaitReplay, String] {
   if input.length() > 2097152 || utf8_byte_len(input) > 2097152 {
     return Err("limit")
@@ -316,6 +418,112 @@ pub fn replay_wait_jsonl(input : String) -> Result[WaitReplay, String] {
     })
   }
   Ok({
+    wait_semantics: "legacy_all_or_nothing",
+    rows: items.length(),
+    answers,
+    candidates,
+    excluded,
+    policies,
+    details,
+    omitted: candidates + excluded - details.length(),
+  })
+}
+
+///|
+/// Partial-delivery replay using the exact same timestamp advancement and strict
+/// re-audit core as `compare_policies_jsonl`. At each budget cap, every eligible
+/// answer advances up to `min(latest_delivery, t_ans + cap)` (strictly before
+/// `next_turn`), rescuing citations that arrive within the cap while leaving later
+/// citations flagged.
+pub fn replay_wait_partial_jsonl(input : String) -> Result[WaitReplay, String] {
+  let items = match parse_policy_batch(input) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let cfg = ProvenanceConfig::strict()
+  let (_, per_row, dup_global) = audit_provenance_batch_detailed(
+    items,
+    config=cfg,
+  )
+  let (answer_stats, _, _, answers) = build_answer_timings(
+    items, per_row, dup_global, cfg,
+  )
+  let details : Array[WaitDecision] = []
+  let mut candidates = 0
+  let mut excluded = 0
+  for st in answer_stats {
+    if st.replayable_late_cits == 0 && st.unreplayable_late_cits == 0 {
+      continue
+    }
+    if st.all_late_replayable && st.needed_wait_ms > 0L {
+      candidates += 1
+    } else {
+      excluded += 1
+    }
+    if details.length() < 100 {
+      let wait_int = if st.needed_wait_ms > 60000L {
+        60000
+      } else {
+        st.needed_wait_ms.to_int()
+      }
+      details.push({
+        row: st.row_idx + 1,
+        turn: st.turn_pos,
+        reason: if st.all_late_replayable && st.needed_wait_ms > 0L {
+          st.plan_reason
+        } else {
+          "unsupported"
+        },
+        wait_ms: if st.all_late_replayable {
+          wait_int
+        } else {
+          0
+        },
+        critical_turn: st.critical_turn,
+        critical_call: st.critical_call,
+      })
+    }
+  }
+  let policies : Array[WaitPolicyResult] = []
+  for cap in [0, 100, 500, 2000, 10000, 60000] {
+    let (_, r, _, waits, timeout_cost, _, shifted, timeouts) = shift_batch_partial_delivery(
+      items,
+      answer_stats,
+      cap.to_int64(),
+      false,
+      cfg,
+    )
+    let mut cost = 0L
+    for w in waits {
+      cost = cost + w
+    }
+    let mut late = 0
+    for edge in r.citation_results {
+      if edge.status is Failed("R08-FUTURE-EVIDENCE") {
+        late = late + 1
+      }
+    }
+    policies.push({
+      budget_ms: cap,
+      shifted_answers: shifted,
+      wait_upper_ms: cost,
+      timed_out_candidates: timeouts,
+      timeout_cost_ms: timeout_cost,
+      modeled_total_ms: cost + timeout_cost,
+      late_edges: late,
+      verified: r.summary.verified_citations,
+      unverifiable: r.summary.unverifiable_citations,
+      failed: r.summary.failed_citations,
+      p0: r.p0_count,
+      verdict: if r.verdict is Go {
+        "GO"
+      } else {
+        "HOLD"
+      },
+    })
+  }
+  Ok({
+    wait_semantics: "partial_delivery",
     rows: items.length(),
     answers,
     candidates,
@@ -337,7 +545,12 @@ pub struct PolicyMetricRow {
   family : String
   budget_ms : Int64
   epistemic_class : String
+  evaluation_scope : String
+  budget_source : String
   budget_window_mode : String
+  eval_row_count : Int32
+  eval_answers : Int32
+  eval_total_citations : Int32
   observed_verdict : String
   projected_verdict : String
   cannot_override_observed_hold : Bool
@@ -345,6 +558,9 @@ pub struct PolicyMetricRow {
   late_evidence : Int32
   abstention_rate_bps : Int32
   abstained_answers : Int32
+  ready_claims : Int32
+  blocked_claims : Int32
+  rescued_claims : Int32
   latency_p50_ms : Int64
   latency_p95_ms : Int64
   latency_p99_ms : Int64
@@ -360,18 +576,41 @@ pub struct PolicyMetricRow {
 }
 
 ///|
-/// Independent chronological holdout evaluation where ALL candidate policies
-/// are scored against the exact same held-out evaluation rows using frozen
-/// budgets estimated ONLY from the strictly earlier training window.
+/// Same-cohort policy evaluation bundle. Every policy row inside a cohort
+/// shares the exact same `evaluation_scope`, denominator, and observed verdict.
+#derive(ToJson, Eq, Debug)
+pub struct PolicyEvaluationCohort {
+  evaluation_scope : String
+  row_count : Int32
+  answers : Int32
+  total_citations : Int32
+  observed_verdict : String
+  observed_p0 : Int32
+  budget_source_summary : String
+  policies : Array[PolicyMetricRow]
+  pareto_frontier_ids : Array[String]
+}
+
+///|
+/// Chronological holdout evaluation where ALL candidate policies are scored
+/// against the exact same held-out evaluation rows using frozen budgets
+/// estimated ONLY from the strictly earlier training window.
+/// Note: strict temporal non-overlap does NOT prove statistical independence.
 #derive(ToJson, Eq, Debug)
 pub struct HoldoutEvaluation {
+  evaluation_scope : String
   split_independent : Bool
+  temporal_non_overlap : Bool
+  statistical_independence_proven : Bool
   split_status : String
+  split_validation_reason : String
   train_row_count : Int32
   eval_row_count : Int32
   train_answers : Int32
   eval_answers : Int32
   eval_total_citations : Int32
+  eval_observed_verdict : String
+  eval_observed_p0 : Int32
   frozen_p90_budget_ms : Int64
   frozen_p95_budget_ms : Int64
   policies : Array[PolicyMetricRow]
@@ -381,6 +620,7 @@ pub struct HoldoutEvaluation {
 ///|
 #derive(ToJson, Eq, Debug)
 pub struct PolicyComparisonReport {
+  wait_semantics : String
   rows : Int32
   answers : Int32
   total_citations : Int32
@@ -393,6 +633,7 @@ pub struct PolicyComparisonReport {
   observed_latency_p95_ms : Int64
   observed_latency_p99_ms : Int64
   percentile_budget_window_mode : String
+  full_batch_evaluation : PolicyEvaluationCohort
   holdout_evaluation : HoldoutEvaluation
 }
 
@@ -430,29 +671,166 @@ priv struct AnswerCiteTiming {
   all_late_replayable : Bool
   ans_instant : AuditInstant?
   latest_instant : AuditInstant?
+  earliest_late_instant : AuditInstant?
   next_turn_instant : AuditInstant?
+  plan_reason : String
+  critical_turn : Int32
+  critical_call : Int32
 }
 
 ///|
-fn row_time_bounds(pt : ProvenanceTrajectory) -> (Int64, Int64, Bool) {
-  let mut lo = 9223372036854775807L
-  let mut hi = -9223372036854775808L
-  let mut found = false
-  for t in pt.trajectory.turns {
-    match parse_audit_instant(t.timestamp) {
-      Ok(inst) => {
-        found = true
-        if inst.ms < lo {
-          lo = inst.ms
-        }
-        if inst.ms > hi {
-          hi = inst.ms
-        }
+/// Compute exact complete time bounds covering every turn timestamp, every
+/// tool call `started_at` / `finished_at`, and every delivery timestamp
+/// (including retries). Returns `complete = false` if any required timestamp
+/// is missing or unparseable, or if an async call lacks `delivered_at`.
+fn row_complete_time_bounds(
+  pt : ProvenanceTrajectory,
+) -> (AuditInstant, AuditInstant, Bool) {
+  let zero = AuditInstant::from_millis(0L)
+  let turns = pt.trajectory.turns
+  if turns.is_empty() {
+    return (zero, zero, false)
+  }
+  let meta : Map[String, CallProvenanceMeta] = Map([])
+  for m in pt.provenance.call_meta {
+    meta.set(m.call_id, m)
+  }
+  let mut has_any = false
+  let mut lo = zero
+  let mut hi = zero
+  let mut complete = true
+  let record = fn(inst : AuditInstant) {
+    if !has_any {
+      has_any = true
+      lo = inst
+      hi = inst
+    } else {
+      if inst < lo {
+        lo = inst
       }
-      Err(_) => ()
+      if inst > hi {
+        hi = inst
+      }
     }
   }
-  (lo, hi, found)
+  for t in turns {
+    if t.timestamp == "" {
+      complete = false
+    } else {
+      match parse_audit_instant(t.timestamp) {
+        Ok(inst) => record(inst)
+        Err(_) => complete = false
+      }
+    }
+    for tc in t.tool_calls {
+      if tc.started_at == "" {
+        complete = false
+      } else {
+        match parse_audit_instant(tc.started_at) {
+          Ok(inst) => record(inst)
+          Err(_) => complete = false
+        }
+      }
+      if tc.finished_at == "" {
+        complete = false
+      } else {
+        match parse_audit_instant(tc.finished_at) {
+          Ok(inst) => record(inst)
+          Err(_) => complete = false
+        }
+      }
+      match meta.get(tc.call_id) {
+        Some(m) =>
+          if m.delivered_at != "" {
+            match parse_audit_instant(m.delivered_at) {
+              Ok(inst) => record(inst)
+              Err(_) => complete = false
+            }
+          } else if m.execution_mode is Async {
+            complete = false
+          }
+        None => ()
+      }
+    }
+  }
+  for m in pt.provenance.call_meta {
+    if m.delivered_at != "" {
+      match parse_audit_instant(m.delivered_at) {
+        Ok(inst) => record(inst)
+        Err(_) => complete = false
+      }
+    }
+  }
+  (lo, hi, has_any && complete)
+}
+
+///|
+/// Shared chronological time-window validator used by BOTH
+/// `compare_policies_jsonl` and `compare_policies_split_jsonl`.
+/// Checks complete event bounds (turns, starts, finishes, deliveries, retries)
+/// using exact `AuditInstant` ordering with zero string-equality checks.
+fn validate_chronological_window(
+  train_items : Array[ProvenanceTrajectory],
+  eval_items : Array[ProvenanceTrajectory],
+) -> (Bool, String, String) {
+  if train_items.is_empty() || eval_items.is_empty() {
+    return (false, "in_sample_single_row_not_independent", "empty_partition")
+  }
+  let mut has_tr = false
+  let mut tr_min = AuditInstant::from_millis(0L)
+  let mut tr_max = AuditInstant::from_millis(0L)
+  let mut all_ok = true
+  for pt in train_items {
+    let (lo, hi, ok) = row_complete_time_bounds(pt)
+    if !ok {
+      all_ok = false
+    } else if !has_tr {
+      has_tr = true
+      tr_min = lo
+      tr_max = hi
+    } else {
+      if lo < tr_min {
+        tr_min = lo
+      }
+      if hi > tr_max {
+        tr_max = hi
+      }
+    }
+  }
+  let mut has_ev = false
+  let mut ev_min = AuditInstant::from_millis(0L)
+  let mut ev_max = AuditInstant::from_millis(0L)
+  for pt in eval_items {
+    let (lo, hi, ok) = row_complete_time_bounds(pt)
+    if !ok {
+      all_ok = false
+    } else if !has_ev {
+      has_ev = true
+      ev_min = lo
+      ev_max = hi
+    } else {
+      if lo < ev_min {
+        ev_min = lo
+      }
+      if hi > ev_max {
+        ev_max = hi
+      }
+    }
+  }
+  if !all_ok || !has_tr || !has_ev {
+    return (
+      false, "non_independent_incomplete_timestamps", "incomplete_timestamps",
+    )
+  }
+  if tr_max < ev_min {
+    (true, "chronological_holdout", "strict_chronological_non_overlap")
+  } else if ev_max < tr_min {
+    (false, "non_independent_reverse_window", "reverse_future_train_past_eval")
+  } else {
+    (
+      false, "non_independent_overlap_or_tie", "overlap_or_tie_or_identical_window",
+    )
+  }
 }
 
 ///|
@@ -553,7 +931,13 @@ fn build_answer_timings(
       } else {
         cites.get(t.turn_index).unwrap_or([])
       }
-      let (decision, stamp) = plan_wait(i + 1, k, turns, refs, sources)
+      let (decision, stamp, earliest_stamp, _) = plan_partial_wait(
+        i + 1,
+        k,
+        turns,
+        refs,
+        sources,
+      )
       let mut rep_late_c = 0
       let mut unrep_late_c = 0
       for cr in row_cits {
@@ -589,6 +973,14 @@ fn build_answer_timings(
       } else {
         None
       }
+      let earliest_inst : AuditInstant? = if earliest_stamp != "" {
+        match parse_audit_instant(earliest_stamp) {
+          Ok(x) => Some(x)
+          Err(_) => None
+        }
+      } else {
+        None
+      }
       let next_inst : AuditInstant? = if k + 1 < turns.length() {
         match parse_audit_instant(turns[k + 1].timestamp) {
           Ok(x) => Some(x)
@@ -606,7 +998,11 @@ fn build_answer_timings(
         all_late_replayable: stamp != "" && unrep_late_c == 0 && !ambiguous,
         ans_instant: ans_inst,
         latest_instant: latest_inst,
+        earliest_late_instant: earliest_inst,
         next_turn_instant: next_inst,
+        plan_reason: decision.reason,
+        critical_turn: decision.critical_turn,
+        critical_call: decision.critical_call,
       })
     }
   }
@@ -645,14 +1041,160 @@ fn abstain_assistant_turn(
 }
 
 ///|
-/// Core evaluator: scores ALL 7 strategy families on `items` using real
+/// Shared partial-delivery advancement & strict re-audit core used by BOTH
+/// `replay_wait_partial_jsonl` and `evaluate_policy_suite`.
+/// - When `wait_first_only == false`: advances each eligible answer up to
+///   `min(latest_instant, t_ans + cap)`, clamped strictly before `next_turn`.
+/// - When `wait_first_only == true`: advances each eligible answer up to
+///   `min(earliest_late_instant, t_ans + cap)`, clamped strictly before `next_turn`.
+fn shift_batch_partial_delivery(
+  items : Array[ProvenanceTrajectory],
+  answer_stats : Array[AnswerCiteTiming],
+  cap : Int64,
+  wait_first_only : Bool,
+  cfg : ProvenanceConfig,
+) -> (
+  Array[ProvenanceTrajectory],
+  ProvenanceAuditReport,
+  Array[BatchRowProvenanceResult],
+  Array[Int64],
+  Int64,
+  Int32,
+  Int32,
+  Int32,
+) {
+  let turns_by_row : Array[Array[Turn]] = []
+  for pt in items {
+    turns_by_row.push(pt.trajectory.turns.copy())
+  }
+  let waits : Array[Int64] = []
+  let mut timeout_cost = 0L
+  let mut unrep_total = 0
+  let mut shifted_count = 0
+  let mut timeout_count = 0
+  for st in answer_stats {
+    unrep_total = unrep_total + st.unreplayable_late_cits
+    let goal_opt = if wait_first_only {
+      st.earliest_late_instant
+    } else {
+      st.latest_instant
+    }
+    if st.all_late_replayable && st.needed_wait_ms > 0L && cap > 0L {
+      match (st.ans_instant, goal_opt) {
+        (Some(t_ans), Some(t_goal)) => {
+          let cap_inst = t_ans.add_millis(cap)
+          let mut timed_out = t_goal > cap_inst
+          let mut target = if timed_out { cap_inst } else { t_goal }
+          let mut can_shift = target > t_ans
+          match st.next_turn_instant {
+            Some(t_next) =>
+              if target >= t_next {
+                let pred = instant_strictly_before(t_next)
+                timed_out = true
+                if pred > t_ans {
+                  target = pred
+                } else {
+                  can_shift = false
+                }
+              }
+            None => ()
+          }
+          if can_shift {
+            let k = st.turn_pos - 1
+            turns_by_row[st.row_idx][k] = {
+              ..turns_by_row[st.row_idx][k],
+              timestamp: target.to_iso8601_utc(),
+            }
+            let waited = target.ceil_delta(t_ans)
+            waits.push(if waited > 0L { waited } else { 0L })
+            shifted_count = shifted_count + 1
+          } else {
+            waits.push(0L)
+          }
+          if timed_out {
+            timeout_cost = timeout_cost + cap
+            timeout_count = timeout_count + 1
+          }
+        }
+        _ => waits.push(0L)
+      }
+    } else {
+      waits.push(0L)
+    }
+  }
+  let batch : Array[ProvenanceTrajectory] = []
+  for i, pt in items {
+    batch.push({
+      ..pt,
+      trajectory: { ..pt.trajectory, turns: turns_by_row[i], },
+    })
+  }
+  let (r, r_rows, _) = audit_provenance_batch_detailed(batch, config=cfg)
+  (
+    batch, r, r_rows, waits, timeout_cost, unrep_total, shifted_count, timeout_count,
+  )
+}
+
+///|
+/// Count claim-level readiness from a full strict batch audit. A claim is
+/// `ready` iff ALL of its declared citation edges are `Verified`.
+fn count_claim_readiness(
+  items : Array[ProvenanceTrajectory],
+  per_row : Array[BatchRowProvenanceResult],
+) -> (Int32, Int32) {
+  let mut ready = 0
+  let mut blocked = 0
+  for i, pt in items {
+    let row_cits = per_row[i].citation_results
+    let turns = pt.trajectory.turns
+    for k, t in turns {
+      if t.role != "assistant" {
+        continue
+      }
+      let turn_pos = k + 1
+      let mut has_meta = false
+      for tm in pt.provenance.turn_meta {
+        if tm.turn_index != t.turn_index {
+          continue
+        }
+        has_meta = true
+        for ci = 0; ci < tm.citations.length(); ci = ci + 1 {
+          let cit_pos = ci + 1
+          let mut saw_edge = false
+          let mut all_verified = true
+          for cr in row_cits {
+            if cr.turn_pos == turn_pos && cr.citation_pos == cit_pos {
+              saw_edge = true
+              if !(cr.status is Verified) {
+                all_verified = false
+              }
+            }
+          }
+          if saw_edge && all_verified {
+            ready = ready + 1
+          } else {
+            blocked = blocked + 1
+          }
+        }
+      }
+      if !has_meta {
+        ()
+      }
+    }
+  }
+  (ready, blocked)
+}
+
+///|
+/// Core evaluator: scores ALL 8 strategy families on `items` using real
 /// in-memory strict re-audits (zero manual P0 subtraction!).
-/// When `pct_override` is `Some((p90, p95, mode))`, percentile_budget uses
-/// those frozen budgets directly against `items` so holdout comparisons use
-/// identical denominators across every single policy.
+/// Every policy row inside the returned list shares the EXACT SAME
+/// `evaluation_scope`, denominator (`row_count`, `answers`, `total_citations`),
+/// and `observed_verdict`.
 fn evaluate_policy_suite(
   items : Array[ProvenanceTrajectory],
-  pct_override : (Int64, Int64, String)?,
+  evaluation_scope : String,
+  pct_override : (Int64, Int64, String, String)?,
 ) -> (
   ProvenanceAuditReport,
   Array[PolicyMetricRow],
@@ -662,9 +1204,9 @@ fn evaluate_policy_suite(
   Int64,
   Int32,
   Int32,
-  String,
 ) {
   let cfg = ProvenanceConfig::strict()
+  let n_rows = items.length()
   let (base_audit, per_row, dup_global) = audit_provenance_batch_detailed(
     items,
     config=cfg,
@@ -672,6 +1214,9 @@ fn evaluate_policy_suite(
   let obs_verdict = if base_audit.verdict is Go { "GO" } else { "HOLD" }
   let total_cits = base_audit.summary.total_citations
   let orig_unv_total = base_audit.summary.unverifiable_citations
+  let (base_ready_claims, base_blocked_claims) = count_claim_readiness(
+    items, per_row,
+  )
   let (answer_stats, observed_waits, max_needed_ms, answers) = build_answer_timings(
     items, per_row, dup_global, cfg,
   )
@@ -682,9 +1227,12 @@ fn evaluate_policy_suite(
   let obs_p95 = nearest_rank_percentile(sorted_obs, 95)
   let obs_p99 = nearest_rank_percentile(sorted_obs, 99)
 
-  let (pct_p90, pct_p95, pct_mode) = match pct_override {
+  let (pct_p90, pct_p95, pct_mode, pct_source) = match pct_override {
     Some(v) => v
-    None => (obs_p90, obs_p95, "in_sample_single_row_not_independent")
+    None =>
+      (
+        obs_p90, obs_p95, "in_sample_single_row_not_independent", "in_sample_full_batch",
+      )
   }
 
   let mut base_late_edges = 0
@@ -703,7 +1251,12 @@ fn evaluate_policy_suite(
     family: "immediate_answer",
     budget_ms: 0L,
     epistemic_class: "observed",
+    evaluation_scope,
+    budget_source: "observed",
     budget_window_mode: "observed",
+    eval_row_count: n_rows,
+    eval_answers: answers,
+    eval_total_citations: total_cits,
     observed_verdict: obs_verdict,
     projected_verdict: obs_verdict,
     cannot_override_observed_hold: true,
@@ -714,6 +1267,9 @@ fn evaluate_policy_suite(
     late_evidence: base_late_edges,
     abstention_rate_bps: 0,
     abstained_answers: 0,
+    ready_claims: base_ready_claims,
+    blocked_claims: base_blocked_claims,
+    rescued_claims: 0,
     latency_p50_ms: 0L,
     latency_p95_ms: 0L,
     latency_p99_ms: 0L,
@@ -728,71 +1284,6 @@ fn evaluate_policy_suite(
     pareto_optimal: false,
   })
 
-  // Advance every wait-eligible answer up to min(max_late_at, t_ans + cap),
-  // bounded by the next turn timestamp, and run a FULL REAL strict re-audit!
-  // On partial delivery (e.g. +200ms and +2000ms at cap=500ms), advancing to
-  // +500ms resolves the +200ms citation and leaves the +2000ms citation late.
-  let run_shifted_batch = fn(
-    cap : Int64,
-  ) -> (
-    Array[ProvenanceTrajectory],
-    ProvenanceAuditReport,
-    Array[BatchRowProvenanceResult],
-    Array[Int64],
-    Int64,
-    Int32,
-  ) {
-    let turns_by_row : Array[Array[Turn]] = []
-    for pt in items {
-      turns_by_row.push(pt.trajectory.turns.copy())
-    }
-    let waits : Array[Int64] = []
-    let mut timeout_cost = 0L
-    let mut unrep_total = 0
-    for st in answer_stats {
-      unrep_total = unrep_total + st.unreplayable_late_cits
-      if st.all_late_replayable && st.needed_wait_ms > 0L && cap > 0L {
-        match (st.ans_instant, st.latest_instant) {
-          (Some(t_ans), Some(t_late)) => {
-            let cap_inst = t_ans.add_millis(cap)
-            let timed_out = t_late > cap_inst
-            let target = if timed_out { cap_inst } else { t_late }
-            let blocked_by_next = match st.next_turn_instant {
-              Some(t_next) => target >= t_next
-              None => false
-            }
-            if blocked_by_next {
-              waits.push(0L)
-            } else {
-              let k = st.turn_pos - 1
-              turns_by_row[st.row_idx][k] = {
-                ..turns_by_row[st.row_idx][k],
-                timestamp: target.to_iso8601_utc(),
-              }
-              let waited = target.ceil_delta(t_ans)
-              waits.push(if waited > 0L { waited } else { 0L })
-              if timed_out {
-                timeout_cost = timeout_cost + cap
-              }
-            }
-          }
-          _ => waits.push(0L)
-        }
-      } else {
-        waits.push(0L)
-      }
-    }
-    let batch : Array[ProvenanceTrajectory] = []
-    for i, pt in items {
-      batch.push({
-        ..pt,
-        trajectory: { ..pt.trajectory, turns: turns_by_row[i], },
-      })
-    }
-    let (r, r_rows, _) = audit_provenance_batch_detailed(batch, config=cfg)
-    (batch, r, r_rows, waits, timeout_cost, unrep_total)
-  }
-
   let count_late_in_report = fn(r : ProvenanceAuditReport) -> Int32 {
     let mut late = 0
     for edge in r.citation_results {
@@ -803,20 +1294,35 @@ fn evaluate_policy_suite(
     late
   }
 
-  let eval_fixed_wait = fn(
+  let eval_shifted_policy = fn(
     policy_id : String,
     family : String,
     cap : Int64,
     window_mode : String,
+    budget_source : String,
+    wait_first_only : Bool,
   ) -> PolicyMetricRow {
-    let (_, r, _, waits, timeout_cost, unrep_total) = run_shifted_batch(cap)
+    let (shifted_batch, r, r_rows, waits, timeout_cost, unrep_total, _, _) = shift_batch_partial_delivery(
+      items, answer_stats, cap, wait_first_only, cfg,
+    )
+    let (ready_c, blocked_c) = count_claim_readiness(shifted_batch, r_rows)
+    let rescued_c = if ready_c > base_ready_claims {
+      ready_c - base_ready_claims
+    } else {
+      0
+    }
     waits.sort()
     {
       policy_id,
       family,
       budget_ms: cap,
       epistemic_class: "counterfactual_estimate",
+      evaluation_scope,
+      budget_source,
       budget_window_mode: window_mode,
+      eval_row_count: n_rows,
+      eval_answers: answers,
+      eval_total_citations: total_cits,
       observed_verdict: obs_verdict,
       projected_verdict: if r.verdict is Go {
         "GO"
@@ -828,6 +1334,9 @@ fn evaluate_policy_suite(
       late_evidence: count_late_in_report(r),
       abstention_rate_bps: 0,
       abstained_answers: 0,
+      ready_claims: ready_c,
+      blocked_claims: blocked_c,
+      rescued_claims: rescued_c,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
@@ -843,43 +1352,56 @@ fn evaluate_policy_suite(
     }
   }
 
-  // 2. fixed_wait
+  // 2. wait_first_delivery (waits until FIRST late async delivery, capped at 280ms)
+  raw_policies.push(
+    eval_shifted_policy(
+      "wait_first_delivery_280ms", "wait_first_delivery", 280L, "fixed", "fixed_cap",
+      true,
+    ),
+  )
+
+  // 3. fixed_wait
   for cap in [100L, 500L, 2000L, 10000L, 60000L] {
     raw_policies.push(
-      eval_fixed_wait(
+      eval_shifted_policy(
         "fixed_wait_" + cap.to_string() + "ms",
         "fixed_wait",
         cap,
         "fixed",
+        "fixed_cap",
+        false,
       ),
     )
   }
 
-  // 3. wait_all_required
+  // 4. wait_all_required
   let wait_all_cap = if max_needed_ms > 60000L { 60000L } else { max_needed_ms }
   raw_policies.push(
-    eval_fixed_wait(
-      "wait_all_required", "wait_all_required", wait_all_cap, "fixed",
+    eval_shifted_policy(
+      "wait_all_required", "wait_all_required", wait_all_cap, "fixed", "batch_max_required",
+      false,
     ),
   )
 
-  // 4. percentile_budget
+  // 5. percentile_budget (ALWAYS evaluated against THIS cohort's `items`!)
   raw_policies.push(
-    eval_fixed_wait(
-      "percentile_budget_p90", "percentile_budget", pct_p90, pct_mode,
+    eval_shifted_policy(
+      "percentile_budget_p90", "percentile_budget", pct_p90, pct_mode, pct_source,
+      false,
     ),
   )
   raw_policies.push(
-    eval_fixed_wait(
-      "percentile_budget_p95", "percentile_budget", pct_p95, pct_mode,
+    eval_shifted_policy(
+      "percentile_budget_p95", "percentile_budget", pct_p95, pct_mode, pct_source,
+      false,
     ),
   )
 
-  // 5. abstain_on_timeout (REAL in-memory re-audit; abstained answer turns become role="tool"
+  // 6. abstain_on_timeout (REAL in-memory re-audit; abstained answer turns become role="tool"
   //    so all tool calls remain audited for PII / R05 / R01 / R02!)
   for cap in [500L, 2000L, 10000L] {
-    let (shifted, _, shifted_rows, waits, timeout_cost, unrep_total) = run_shifted_batch(
-      cap,
+    let (shifted, _, shifted_rows, waits, timeout_cost, unrep_total, _, _) = shift_batch_partial_delivery(
+      items, answer_stats, cap, false, cfg,
     )
     let post_batch = shifted.copy()
     let mut abstained = 0
@@ -912,7 +1434,16 @@ fn evaluate_policy_suite(
         abstained = abstained + 1
       }
     }
-    let r_post = audit_provenance_trajectories(post_batch, config=cfg)
+    let (r_post, post_rows, _) = audit_provenance_batch_detailed(
+      post_batch,
+      config=cfg,
+    )
+    let (ready_c, rem_blocked_c) = count_claim_readiness(post_batch, post_rows)
+    let rescued_c = if ready_c > base_ready_claims {
+      ready_c - base_ready_claims
+    } else {
+      0
+    }
     waits.sort()
     let unv_dedup = orig_unv_total + deferred_cits
     raw_policies.push({
@@ -920,7 +1451,12 @@ fn evaluate_policy_suite(
       family: "abstain_on_timeout",
       budget_ms: cap,
       epistemic_class: "counterfactual_estimate",
+      evaluation_scope,
+      budget_source: "fixed_cap",
       budget_window_mode: "fixed",
+      eval_row_count: n_rows,
+      eval_answers: answers,
+      eval_total_citations: total_cits,
       observed_verdict: obs_verdict,
       projected_verdict: if r_post.verdict is Go &&
         abstained == 0 &&
@@ -937,6 +1473,9 @@ fn evaluate_policy_suite(
       late_evidence: count_late_in_report(r_post),
       abstention_rate_bps: ratio_bps(abstained, answers),
       abstained_answers: abstained,
+      ready_claims: ready_c,
+      blocked_claims: rem_blocked_c + deferred_clms,
+      rescued_claims: rescued_c,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
@@ -956,12 +1495,12 @@ fn evaluate_policy_suite(
     })
   }
 
-  // 6. delay_claim_on_partial (ATOMIC claim-level filtering + REAL in-memory re-audit!
+  // 7. delay_claim_on_partial (ATOMIC claim-level filtering + REAL in-memory re-audit!
   //    A single claim with multiple call_ids is NEVER split. Clean inputs with zero
   //    deferred claims return GO rather than a hardcoded HOLD!)
   for cap in [500L, 2000L] {
-    let (shifted, _, shifted_rows, waits, timeout_cost, unrep_total) = run_shifted_batch(
-      cap,
+    let (shifted, _, shifted_rows, waits, timeout_cost, unrep_total, _, _) = shift_batch_partial_delivery(
+      items, answer_stats, cap, false, cfg,
     )
     let post_batch = shifted.copy()
     let mut abstained = 0
@@ -1008,7 +1547,16 @@ fn evaluate_policy_suite(
         post_batch[st.row_idx] = abstain_assistant_turn(pt, st.turn_pos, kept)
       }
     }
-    let r_post = audit_provenance_trajectories(post_batch, config=cfg)
+    let (r_post, post_rows, _) = audit_provenance_batch_detailed(
+      post_batch,
+      config=cfg,
+    )
+    let (ready_c, rem_blocked_c) = count_claim_readiness(post_batch, post_rows)
+    let rescued_c = if ready_c > base_ready_claims {
+      ready_c - base_ready_claims
+    } else {
+      0
+    }
     waits.sort()
     let unv_dedup = orig_unv_total + deferred_cits
     raw_policies.push({
@@ -1016,7 +1564,12 @@ fn evaluate_policy_suite(
       family: "delay_claim_on_partial",
       budget_ms: cap,
       epistemic_class: "counterfactual_estimate",
+      evaluation_scope,
+      budget_source: "fixed_cap",
       budget_window_mode: "fixed",
+      eval_row_count: n_rows,
+      eval_answers: answers,
+      eval_total_citations: total_cits,
       observed_verdict: obs_verdict,
       projected_verdict: if r_post.verdict is Go &&
         deferred_clms == 0 &&
@@ -1034,6 +1587,9 @@ fn evaluate_policy_suite(
       late_evidence: count_late_in_report(r_post),
       abstention_rate_bps: ratio_bps(abstained, answers),
       abstained_answers: abstained,
+      ready_claims: ready_c,
+      blocked_claims: rem_blocked_c + deferred_clms,
+      rescued_claims: rescued_c,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
@@ -1053,7 +1609,7 @@ fn evaluate_policy_suite(
     })
   }
 
-  // 7. timeout_then_retry (strictly UNVERIFIABLE without re-executing tools/LLM)
+  // 8. timeout_then_retry (strictly UNVERIFIABLE without re-executing tools/LLM)
   for cap in [500L, 2000L] {
     let waits : Array[Int64] = []
     let mut retries = 0
@@ -1082,7 +1638,12 @@ fn evaluate_policy_suite(
       family: "timeout_then_retry",
       budget_ms: cap,
       epistemic_class: "unverifiable_requires_rerun",
+      evaluation_scope,
+      budget_source: "fixed_cap",
       budget_window_mode: "fixed",
+      eval_row_count: n_rows,
+      eval_answers: answers,
+      eval_total_citations: total_cits,
       observed_verdict: obs_verdict,
       projected_verdict: "HOLD",
       cannot_override_observed_hold: true,
@@ -1093,6 +1654,9 @@ fn evaluate_policy_suite(
       late_evidence: base_late_edges,
       abstention_rate_bps: 0,
       abstained_answers: 0,
+      ready_claims: base_ready_claims,
+      blocked_claims: base_blocked_claims,
+      rescued_claims: 0,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
@@ -1110,8 +1674,13 @@ fn evaluate_policy_suite(
 
   let eligible = fn(p : PolicyMetricRow) -> Bool {
     p.epistemic_class != "unverifiable_requires_rerun" &&
-    p.budget_window_mode != "in_sample_single_row_not_independent" &&
-    p.budget_window_mode != "non_independent_overlap_or_tie"
+    (
+      p.family != "percentile_budget" ||
+      (
+        p.evaluation_scope == "holdout_eval" &&
+        p.budget_window_mode == "chronological_holdout"
+      )
+    )
   }
   let policies : Array[PolicyMetricRow] = []
   let frontier_ids : Array[String] = []
@@ -1140,14 +1709,16 @@ fn evaluate_policy_suite(
   }
   (
     base_audit, policies, frontier_ids, obs_p50, obs_p95, obs_p99, answers, total_cits,
-    pct_mode,
   )
 }
 
 ///|
-/// Upgraded multi-policy counterfactual simulator comparing all 7 strategies on
-/// full-batch replay AND computing a strictly independent chronological holdout
-/// evaluation when `train_max_ts < eval_min_ts` (zero overlap/ties).
+/// Upgraded multi-policy counterfactual simulator comparing all 8 strategies on
+/// a single coherent `full_batch_evaluation` cohort AND computing a strictly
+/// non-overlapping chronological `holdout_evaluation` cohort when
+/// `train_max_complete < eval_min_complete`.
+/// Top-level `policies` ALWAYS equals `full_batch_evaluation.policies` so no
+/// mixed-cohort comparison can ever occur.
 pub fn compare_policies_jsonl(
   input : String,
 ) -> Result[PolicyComparisonReport, String] {
@@ -1159,6 +1730,7 @@ pub fn compare_policies_jsonl(
   let n = items.length()
   let mut split_independent = false
   let mut split_status = "in_sample_single_row_not_independent"
+  let mut split_reason = "single_row_batch"
   let mut train_items : Array[ProvenanceTrajectory] = []
   let mut eval_items : Array[ProvenanceTrajectory] = []
   let mut frozen_p90 = 0L
@@ -1166,49 +1738,52 @@ pub fn compare_policies_jsonl(
   let mut train_answers = 0
   let mut eval_answers = 0
   let mut eval_total_cits = 0
+  let mut eval_obs_verdict = ""
+  let mut eval_obs_p0 = 0
   let mut holdout_policies : Array[PolicyMetricRow] = []
   let mut holdout_frontier : Array[String] = []
 
   if n >= 2 {
-    let bounds : Array[(Int64, Int64, Bool, Int32)] = []
-    let mut all_timed = true
+    let bounds : Array[(AuditInstant, AuditInstant, Bool, Int32)] = []
     for i = 0; i < n; i = i + 1 {
-      let (lo, hi, ok) = row_time_bounds(items[i])
-      if !ok {
-        all_timed = false
-      }
+      let (lo, hi, ok) = row_complete_time_bounds(items[i])
       bounds.push((lo, hi, ok, i))
     }
     bounds.sort_by(fn(a, b) {
-      if a.0 == b.0 {
-        a.3.compare(b.3)
+      if a.2 != b.2 {
+        if a.2 {
+          -1
+        } else {
+          1
+        }
+      } else if a.0 == b.0 {
+        if a.1 == b.1 {
+          a.3.compare(b.3)
+        } else {
+          Compare::compare(a.1, b.1)
+        }
       } else {
-        a.0.compare(b.0)
+        Compare::compare(a.0, b.0)
       }
     })
     let train_cnt = (n + 1) / 2
-    let mut train_max = -9223372036854775808L
-    let mut eval_min = 9223372036854775807L
     train_items = []
     eval_items = []
     for i = 0; i < n; i = i + 1 {
-      let (_, hi, _, orig_idx) = bounds[i]
-      let (lo, _, _, _) = bounds[i]
+      let orig_idx = bounds[i].3
       if i < train_cnt {
         train_items.push(items[orig_idx])
-        if hi > train_max {
-          train_max = hi
-        }
       } else {
         eval_items.push(items[orig_idx])
-        if lo < eval_min {
-          eval_min = lo
-        }
       }
     }
-    if all_timed && !eval_items.is_empty() && train_max < eval_min {
-      split_independent = true
-      split_status = "chronological_holdout"
+    let (ind, st, reason) = validate_chronological_window(
+      train_items, eval_items,
+    )
+    split_independent = ind
+    split_status = st
+    split_reason = reason
+    if split_independent {
       let (_, tr_rows, tr_dup) = audit_provenance_batch_detailed(
         train_items,
         config=cfg,
@@ -1221,87 +1796,101 @@ pub fn compare_policies_jsonl(
       sw.sort()
       frozen_p90 = nearest_rank_percentile(sw, 90)
       frozen_p95 = nearest_rank_percentile(sw, 95)
-      let (_, h_pols, h_front, _, _, _, e_ans, e_cits, _) = evaluate_policy_suite(
+      let (e_base, h_pols, h_front, _, _, _, e_ans, e_cits) = evaluate_policy_suite(
         eval_items,
-        Some((frozen_p90, frozen_p95, "chronological_holdout")),
+        "holdout_eval",
+        Some(
+          (
+            frozen_p90, frozen_p95, "chronological_holdout", "frozen_train_window",
+          ),
+        ),
       )
       eval_answers = e_ans
       eval_total_cits = e_cits
+      eval_obs_verdict = if e_base.verdict is Go { "GO" } else { "HOLD" }
+      eval_obs_p0 = e_base.p0_count
       holdout_policies = h_pols
       holdout_frontier = h_front
-    } else {
-      split_status = "non_independent_overlap_or_tie"
     }
   }
 
+  let full_pct_override : (Int64, Int64, String, String)? = if split_independent {
+    Some(
+      (
+        frozen_p90, frozen_p95, "full_batch_replay_with_frozen_train_budget", "frozen_train_window",
+      ),
+    )
+  } else {
+    None
+  }
   let (
     base_audit,
-    full_policies,
+    full_policies_raw,
     full_frontier,
     obs_p50,
     obs_p95,
     obs_p99,
     answers,
     total_cits,
-    _,
-  ) = evaluate_policy_suite(items, None)
-
-  // Replace top-level percentile_budget rows with true independent holdout rows
-  // when split is strictly non-overlapping; never mix train into holdout metrics!
-  let policies : Array[PolicyMetricRow] = []
-  let frontier_ids : Array[String] = []
-  for p in full_policies {
-    if p.family == "percentile_budget" {
-      if split_independent {
-        match
-          holdout_policies
-          .iter()
-          .find_first(fn(hp) { hp.policy_id == p.policy_id }) {
-          Some(hp) => policies.push({ ..hp, pareto_optimal: false, })
-          None =>
-            policies.push({
-              ..p,
-              budget_window_mode: split_status,
-              pareto_optimal: false,
-            })
-        }
-      } else {
-        policies.push({
-          ..p,
-          budget_window_mode: split_status,
-          pareto_optimal: false,
-        })
-      }
+  ) = evaluate_policy_suite(items, "full_batch", full_pct_override)
+  let full_policies : Array[PolicyMetricRow] = []
+  for p in full_policies_raw {
+    if p.family == "percentile_budget" && !split_independent {
+      full_policies.push({
+        ..p,
+        budget_window_mode: split_status,
+        pareto_optimal: false,
+      })
     } else {
-      policies.push(p)
-      if p.pareto_optimal && full_frontier.contains(p.policy_id) {
-        frontier_ids.push(p.policy_id)
-      }
+      full_policies.push(p)
     }
   }
-
   let obs_verdict = if base_audit.verdict is Go { "GO" } else { "HOLD" }
+  let budget_summary = if split_independent {
+    "full_batch_replay_with_frozen_train_budget"
+  } else {
+    split_status
+  }
+  let full_cohort : PolicyEvaluationCohort = {
+    evaluation_scope: "full_batch",
+    row_count: n,
+    answers,
+    total_citations: total_cits,
+    observed_verdict: obs_verdict,
+    observed_p0: base_audit.p0_count,
+    budget_source_summary: budget_summary,
+    policies: full_policies,
+    pareto_frontier_ids: full_frontier,
+  }
   Ok({
+    wait_semantics: "partial_delivery",
     rows: n,
     answers,
     total_citations: total_cits,
     observed_verdict: obs_verdict,
     observed_p0: base_audit.p0_count,
     simulation_only: true,
-    policies,
-    pareto_frontier_ids: frontier_ids,
+    policies: full_policies,
+    pareto_frontier_ids: full_frontier,
     observed_latency_p50_ms: obs_p50,
     observed_latency_p95_ms: obs_p95,
     observed_latency_p99_ms: obs_p99,
     percentile_budget_window_mode: split_status,
+    full_batch_evaluation: full_cohort,
     holdout_evaluation: {
+      evaluation_scope: "holdout_eval",
       split_independent,
+      temporal_non_overlap: split_independent,
+      statistical_independence_proven: false,
       split_status,
+      split_validation_reason: split_reason,
       train_row_count: train_items.length(),
       eval_row_count: eval_items.length(),
       train_answers,
       eval_answers,
       eval_total_citations: eval_total_cits,
+      eval_observed_verdict: eval_obs_verdict,
+      eval_observed_p0: eval_obs_p0,
       frozen_p90_budget_ms: frozen_p90,
       frozen_p95_budget_ms: frozen_p95,
       policies: holdout_policies,
@@ -1311,9 +1900,12 @@ pub fn compare_policies_jsonl(
 }
 
 ///|
-/// Explicit separate history / evaluation split API: estimates frozen P90/P95
-/// budgets strictly on `history_jsonl` and scores ALL candidate policies on
-/// `eval_jsonl` with identical denominators.
+/// Explicit separate history / evaluation split API: validates strict complete
+/// chronological non-overlap (`train_max < eval_min`) using the EXACT SAME
+/// `validate_chronological_window` helper as `compare_policies_jsonl`.
+/// When invalid (identical, overlapping, reverse, or incomplete timestamps),
+/// marks `split_independent = false` and excludes percentile policies from the
+/// Pareto frontier.
 pub fn compare_policies_split_jsonl(
   history_jsonl : String,
   eval_jsonl : String,
@@ -1326,6 +1918,9 @@ pub fn compare_policies_split_jsonl(
     Ok(v) => v
     Err(e) => return Err(e)
   }
+  let (split_independent, split_status, split_reason) = validate_chronological_window(
+    train_items, eval_items,
+  )
   let cfg = ProvenanceConfig::strict()
   let (_, tr_rows, tr_dup) = audit_provenance_batch_detailed(
     train_items,
@@ -1338,6 +1933,11 @@ pub fn compare_policies_split_jsonl(
   sw.sort()
   let frozen_p90 = nearest_rank_percentile(sw, 90)
   let frozen_p95 = nearest_rank_percentile(sw, 95)
+  let pct_mode = if split_independent {
+    "chronological_holdout"
+  } else {
+    split_status
+  }
   let (
     base_audit,
     policies,
@@ -1347,13 +1947,25 @@ pub fn compare_policies_split_jsonl(
     obs_p99,
     eval_ans,
     eval_cits,
-    _,
   ) = evaluate_policy_suite(
     eval_items,
-    Some((frozen_p90, frozen_p95, "chronological_holdout")),
+    "holdout_eval",
+    Some((frozen_p90, frozen_p95, pct_mode, "frozen_train_window")),
   )
   let obs_verdict = if base_audit.verdict is Go { "GO" } else { "HOLD" }
+  let cohort : PolicyEvaluationCohort = {
+    evaluation_scope: "holdout_eval",
+    row_count: eval_items.length(),
+    answers: eval_ans,
+    total_citations: eval_cits,
+    observed_verdict: obs_verdict,
+    observed_p0: base_audit.p0_count,
+    budget_source_summary: pct_mode,
+    policies,
+    pareto_frontier_ids: frontier_ids,
+  }
   Ok({
+    wait_semantics: "partial_delivery",
     rows: eval_items.length(),
     answers: eval_ans,
     total_citations: eval_cits,
@@ -1365,15 +1977,22 @@ pub fn compare_policies_split_jsonl(
     observed_latency_p50_ms: obs_p50,
     observed_latency_p95_ms: obs_p95,
     observed_latency_p99_ms: obs_p99,
-    percentile_budget_window_mode: "chronological_holdout",
+    percentile_budget_window_mode: split_status,
+    full_batch_evaluation: cohort,
     holdout_evaluation: {
-      split_independent: true,
-      split_status: "chronological_holdout",
+      evaluation_scope: "holdout_eval",
+      split_independent,
+      temporal_non_overlap: split_independent,
+      statistical_independence_proven: false,
+      split_status,
+      split_validation_reason: split_reason,
       train_row_count: train_items.length(),
       eval_row_count: eval_items.length(),
       train_answers: tr_ans,
       eval_answers: eval_ans,
       eval_total_citations: eval_cits,
+      eval_observed_verdict: obs_verdict,
+      eval_observed_p0: base_audit.p0_count,
       frozen_p90_budget_ms: frozen_p90,
       frozen_p95_budget_ms: frozen_p95,
       policies,

@@ -28,6 +28,8 @@ pub fn b2_stream_begin(String, Bool) -> Int32
 
 pub fn compare_policies(String) -> String
 
+pub fn compare_policies_split(String, String) -> String
+
 pub fn diagnose_causal(String) -> String
 
 pub fn minimize_fault(String, String, Int32) -> String
@@ -37,6 +39,8 @@ pub fn minimize_fault_repro(String, String, Int32) -> String
 pub fn redact(String) -> String
 
 pub fn replay_wait(String) -> String
+
+pub fn replay_wait_partial(String) -> String
 
 pub fn stream_abort(Int32) -> Unit
 
