@@ -65,6 +65,7 @@ jobs:
           moon build --target wasm-gc --release
           node scripts/build_lab.mjs
           node scripts/verify_lab.mjs
+          node scripts/verify_delivery_pairs.mjs
 
       - name: Upload offline audit lab
         if: matrix.os == 'ubuntu-latest'

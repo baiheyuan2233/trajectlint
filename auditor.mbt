@@ -100,13 +100,13 @@ fn audit_single_trajectory_base(
   let seen_content_by_fp : Map[String, Array[String]] = Map([])
   let traj_domains : Map[String, Bool] = Map([])
   let response_deltas : Array[Int64] = []
-  let mut last_user_ms : Int64? = None
-  let mut prev_turn_ms : Int64? = None
+  let mut last_user_ms : AuditInstant? = None
+  let mut prev_turn_ms : AuditInstant? = None
   let mut prev_turn_index = 0
   let mut has_partial_call = false
-  let failed_calls : Array[(String, String, Int64?)] = []
+  let failed_calls : Array[(String, String, AuditInstant?)] = []
   // O(C) index keyed by (tool_name, url) replacing previous O(F * S) nested recovery scan
-  let max_success_start_by_target : Map[String, Int64] = Map([])
+  let max_success_start_by_target : Map[String, AuditInstant] = Map([])
   let mut valid_user_turns = 0
   let mut all_event_turns = traj.turns.length() > 0
   let mut any_tool_calls = false
@@ -179,7 +179,7 @@ fn audit_single_trajectory_base(
     }
 
     // Parse turn timestamp
-    let turn_ms : Int64? = match parse_iso8601_ms(turn.timestamp) {
+    let turn_ms : AuditInstant? = match parse_audit_instant(turn.timestamp) {
       Ok(ms) => Some(ms)
       Err(_) => {
         findings.push({
@@ -220,7 +220,7 @@ fn audit_single_trajectory_base(
       match (last_user_ms, turn_ms) {
         (Some(u_ms), Some(a_ms)) =>
           if a_ms >= u_ms {
-            response_deltas.push(a_ms - u_ms)
+            response_deltas.push(a_ms.ms - u_ms.ms)
           }
         _ => ()
       }
@@ -253,7 +253,7 @@ fn audit_single_trajectory_base(
     }
 
     // Audit each tool call in this turn
-    let mut prev_call_end : Int64? = None
+    let mut prev_call_end : AuditInstant? = None
     let mut prev_call_group = ""
     for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
       let tc = turn.tool_calls[ci]
@@ -282,8 +282,8 @@ fn audit_single_trajectory_base(
       traj_call_ids.set(tc.call_id, true)
 
       // R01: Causal timestamps for tool calls
-      let start_res = parse_iso8601_ms(tc.started_at)
-      let end_res = parse_iso8601_ms(tc.finished_at)
+      let start_res = parse_audit_instant(tc.started_at)
+      let end_res = parse_audit_instant(tc.finished_at)
       match (start_res, end_res) {
         (Ok(s_ms), Ok(e_ms)) => {
           if e_ms < s_ms {
@@ -486,7 +486,7 @@ fn audit_single_trajectory_base(
         }
         Partial => has_partial_call = true
         Failed => {
-          let fail_end : Int64? = match end_res {
+          let fail_end : AuditInstant? = match end_res {
             Ok(ms) => Some(ms)
             Err(_) => None
           }

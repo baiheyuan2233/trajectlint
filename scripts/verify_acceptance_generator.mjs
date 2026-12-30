@@ -212,7 +212,7 @@ try {
 
   // 21. Stage C (review-1987b75/counts.py): strict non-negative safe ints, min_total, archive size,
   //     worker product math, and nested demo assertions
-  const d21f = join(tmp, 'cfrac'); seedAll(d21f, s => s.id === 'moon_test_js' ? {counts: {total: 75.5, passed: 75.5, failed: 0}} : null)
+  const d21f = join(tmp, 'cfrac'); seedAll(d21f, s => s.id === 'moon_test_js' ? {counts: {total: 77.5, passed: 77.5, failed: 0}} : null)
   check(invoke(d21f, join(tmp, 'o21f.json'), ['--allow-dirty']).status === 1, 'counts_fraction')
   const d21o = join(tmp, 'cone'); seedAll(d21o, s => s.id === 'moon_test_js' ? {counts: {total: 1, passed: 1, failed: 0}} : null)
   check(invoke(d21o, join(tmp, 'o21o.json'), ['--allow-dirty']).status === 1, 'counts_one')

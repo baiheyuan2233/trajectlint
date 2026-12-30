@@ -55,6 +55,8 @@ pub fn is_clean_identifier(String, allowed_domains? : Array[String]) -> Bool
 
 pub fn is_spa_or_challenge_shell(String) -> Bool
 
+pub fn parse_audit_instant(String) -> Result[AuditInstant, String]
+
 pub fn parse_iso8601_ms(String) -> Result[Int64, String]
 
 pub fn parse_jsonl(String) -> Result[Array[Trajectory], String]
@@ -122,6 +124,15 @@ pub(all) struct AuditConfig {
   ignored_rules : Array[String]
 }
 pub fn AuditConfig::default() -> Self
+
+#derive(Eq)
+pub struct AuditInstant {
+  ms : Int64
+  tail : String
+}
+pub fn AuditInstant::delay_label(Self, Self) -> String
+pub fn AuditInstant::from_millis(Int64) -> Self
+pub impl Compare for AuditInstant
 
 #derive(Eq, @debug.Debug)
 pub(all) struct AuditReport {

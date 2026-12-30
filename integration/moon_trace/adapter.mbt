@@ -429,7 +429,7 @@ fn new_empty_privacy_stats() -> MoonTracePrivacyStats {
 priv struct SpanBindingRecord {
   expected_tool_name : String?
   expected_end_time_ms : Int64?
-  delivered_at_ms : Int64?
+  delivered_at_ms : @tl.AuditInstant?
   allow_empty_output : Bool
   expected_output_fingerprint : String?
   invalid : Bool
@@ -2131,10 +2131,10 @@ pub fn audit_moon_trace_with_sidecar(
             message: "Invalid expected_end_time_ms in sidecar span binding",
           })
         }
-        let delivered_at_ms : Int64? = match bo.get("delivered_at") {
+        let delivered_at_ms : @tl.AuditInstant? = match bo.get("delivered_at") {
           None | Some(Null) => None
           Some(String(ds)) =>
-            match @tl.parse_iso8601_ms(ds) {
+            match @tl.parse_audit_instant(ds) {
               Ok(ms) => Some(ms)
               Err(_) => {
                 entry_invalid = true
@@ -2360,9 +2360,9 @@ pub fn audit_moon_trace_with_sidecar(
       continue
     }
     assistant_turns = assistant_turns + 1
-    let ans_ms : Int64? = match to.get("timestamp") {
+    let ans_ms : @tl.AuditInstant? = match to.get("timestamp") {
       Some(String(ts)) =>
-        match @tl.parse_iso8601_ms(ts) {
+        match @tl.parse_audit_instant(ts) {
           Ok(ms) => Some(ms)
           Err(_) => None
         }
@@ -2655,12 +2655,12 @@ pub fn audit_moon_trace_with_sidecar(
 
         match (ans_ms, sp.end_time_ms) {
           (Some(a_ms), Some(e_ms)) => {
-            let mut avail_ms = e_ms
+            let mut avail_ms = @tl.AuditInstant::from_millis(e_ms)
             match binding_opt {
               Some(b) =>
                 match b.delivered_at_ms {
                   Some(d_ms) =>
-                    if d_ms < e_ms {
+                    if d_ms < avail_ms {
                       // NEVER mask pre-finish delivery with max(d_ms, e_ms)!
                       is_failed = true
                       findings.push({
@@ -2679,14 +2679,14 @@ pub fn audit_moon_trace_with_sidecar(
             }
             if avail_ms > a_ms {
               is_failed = true
-              let delta = avail_ms - a_ms
+              let delta = avail_ms.delay_label(a_ms)
               findings.push({
                 rule_id: "R08-FUTURE-EVIDENCE",
                 severity: "P0",
                 trace_idx: bound.trace_idx,
                 location: cloc,
                 message: "Future evidence violation: bound span became available " +
-                delta.to_string() +
+                delta +
                 " ms after assistant turn timestamp",
               })
             }

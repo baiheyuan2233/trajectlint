@@ -9,14 +9,14 @@
       "cmd": ["moon", "test", "--target", "js"],
       "cwd": ".",
       "parser": "moon_test",
-      "required_counts": {"min_total": 75}
+      "required_counts": {"min_total": 77}
     },
     {
       "id": "moon_test_wasm_gc",
       "cmd": ["moon", "test", "--target", "wasm-gc"],
       "cwd": ".",
       "parser": "moon_test",
-      "required_counts": {"min_total": 75}
+      "required_counts": {"min_total": 77}
     },
     {
       "id": "cli_test_mjs",
@@ -185,14 +185,14 @@
       "cmd": ["moon", "test", "--target", "js"],
       "cwd": "integration/moon_trace",
       "parser": "moon_test",
-      "required_counts": {"min_total": 84}
+      "required_counts": {"min_total": 86}
     },
     {
       "id": "integration_openhands_js",
       "cmd": ["moon", "test", "--target", "js"],
       "cwd": "integration/openhands",
       "parser": "moon_test",
-      "required_counts": {"min_total": 84}
+      "required_counts": {"min_total": 86}
     }
   ],
   "ci_coverage_mapping": {

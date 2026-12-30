@@ -27,6 +27,7 @@ for (const variant of ['timing','email','missing']) {
     cases++
   }
 }
+assert.equal(engine.strict(example(6000,'timing',true)).verdict,'HOLD')
 const good = example(5500).replace('有货，','有货📚，')
 const stream = '\uFEFF' + good + '\r\n' + example(8000).replaceAll('stock','goods').replaceAll('price','cost')
 for (const width of [1,2,7,4096]) {

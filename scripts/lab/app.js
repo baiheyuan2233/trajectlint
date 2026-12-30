@@ -1,6 +1,7 @@
 const el = id => document.getElementById(id)
 const wasmBytes = () => Uint8Array.from(atob('__BINARY__'), c => c.charCodeAt(0))
-let mode = 'timing', engine, worker, timeout, sample, latest
+let nano = false
+let mode = 'timing', engine, worker, timeout, sample
 const reasons = {
   'R08-FUTURE-EVIDENCE':'证据迟于回答交付',
   'R08-ORPHAN-ANSWER-REF':'引用指向不存在的调用',
@@ -59,31 +60,31 @@ function render(r, base, explanation) {
 }
 function update() {
   const at = el('at').valueAsNumber
-  sample = example(at,mode)
+  sample = example(at,mode,nano)
   const report = engine.strict(sample)
   const base = engine.base(sample)
   el('question').textContent = JSON.parse(sample).turns[0].content
-  el('seconds').textContent = (at/1000).toFixed(1)+' s'
-  el('timeline').setAttribute('aria-label','库存 2.5 秒交付，价格 '+at/1000+' 秒交付，回答在 6 秒。')
+  el('seconds').textContent = nano ? '6.000000001 s' : (at/1000).toFixed(1)+' s'
+  el('timeline').setAttribute('aria-label','库存 2.5 秒交付，价格 '+(nano ? '6.000000001' : at/1000)+' 秒交付，回答在 6 秒。')
   el('dot').style.left = at/100+'%'
   el('lag').style.width = (at-3500)/100+'%'
-  el('price').dataset.tone = el('range').dataset.tone = at > 6000 ? 'HOLD' : 'GO'
+  el('price').dataset.tone = el('range').dataset.tone = nano || at > 6000 ? 'HOLD' : 'GO'
   const delta = Math.abs(at-6000)/1000
   let reason = at > 6000 ? '助手报出 89 元时，距离收到价格还有 '+delta+' 秒。' :
     at === 6000 ? '价格与回答同时到达。当前规则允许交付时间等于回答时间。' :
     '助手在回答前 '+delta+' 秒就收到了价格。'
+  if (nano) reason = '仅晚 1 纳秒也会被拦截。图上两点重合，原始记录保留了完整小数。'
   if (mode === 'missing') reason = '价格引用指向不存在的调用。只调整交付时间无法修复引用。'
   if (mode === 'email') reason = '用户消息保留了合成邮箱。即使时序正确，分享前仍要处理隐私。'
   render(report,base,reason)
   el('fix').textContent = mode !== 'timing' ? (mode === 'missing' ? '修正引用' : '移除邮箱') :
-    (at > 6000 ? '提前至 5 秒' : '推迟至 8 秒')
+    (nano || at > 6000 ? '提前至 5 秒' : '推迟至 8 秒')
   for (const b of el('cases').children) b.setAttribute('aria-pressed',b.dataset.case === mode)
 }
 function clearFile() {
   clearTimeout(timeout)
   worker?.terminate()
   worker = null
-  latest = null
   el('progress').hidden = true
   el('status').textContent = ''
   render(null,null,'选择文件后，在这里查看审计结果。')
@@ -92,8 +93,7 @@ function fileDone(result, msg) {
   clearFile()
   el('status').textContent = msg
   if (result) {
-    latest = result
-    render(latest,null,latest.verdict === 'GO' ? '通过本次严格检查。对外分享前仍需复核。' : '请先核实下列问题，再决定是否分享。')
+    render(result,null,result.verdict === 'GO' ? '通过本次严格检查。对外分享前仍需复核。' : '请先核实下列问题，再决定是否分享。')
   } else {
     el('result').dataset.tone = 'ERR'
     render(null,null,'ERR · 未生成发布结论。')
@@ -142,18 +142,21 @@ function select(local) {
 }
 try {
   engine = createAudit(wasmBytes())
-  el('at').oninput = update
+  el('at').oninput = () => { nano = false; update() }
   for (const b of el('cases').children) b.onclick = () => {
+    nano = false
     mode = b.dataset.case
     el('at').value = mode === 'timing' ? 8000 : 5000
     update()
   }
   el('fix').onclick = () => {
-    if (mode === 'timing') el('at').value = el('at').valueAsNumber > 6000 ? 5000 : 8000
+    if (mode === 'timing') el('at').value = nano || el('at').valueAsNumber > 6000 ? 5000 : 8000
+    nano = false
     mode = 'timing'
     update()
   }
-  el('equal').onclick = () => { el('at').value = 6000; update() }
+  el('nano').onclick = () => { nano = true; mode = 'timing'; el('at').value = 6000; update() }
+  el('equal').onclick = () => { nano = false; el('at').value = 6000; update() }
   el('sample').onclick = () => download(sample+'\n','sample.jsonl')
   el('trial').onclick = () => download(example(8000)+'\n','late.jsonl')
   el('lab').onclick = () => select(false)

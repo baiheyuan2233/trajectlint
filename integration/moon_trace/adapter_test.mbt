@@ -289,6 +289,20 @@ test "real Trace+Sidecar pairing catches wrong trace, altered time, missing span
     Err(e) => fail(e)
   }
 
+  // Intrinsic span times are integer ms. Sidecar delivery can be much finer.
+  let late = sidecar.replace_all(
+    old="1798538403000}",
+    new="1798538403000,\"delivered_at\":\"2026-12-29T10:00:05.000000001Z\"}",
+  )
+  match @trajectlint_moon_trace.audit_moon_trace_with_sidecar(good, late) {
+    Ok(r) => {
+      assert_eq(r.verdict, "HOLD")
+      assert_true(has_paired_rule(r, "R08-FUTURE-EVIDENCE"))
+      assert_eq(r.verified_citations, 0)
+    }
+    Err(e) => fail(e)
+  }
+
   // (b) Wrong trace -> HOLD PAIRED-TRACE-MISMATCH
   let wrong_trace =
     #|{"id":"trace_other","root_span_id":"span_1","start_time_ms":1798538400000,"end_time_ms":1798538404000,"spans":{"span_1":{"id":"span_1","parent_id":null,"trace_id":"trace_other","name":"agent.run","start_time_ms":1798538400000,"end_time_ms":1798538404000,"duration_ms":4000,"input":"q","output":"a","status":"Ok","error_message":null,"metadata":{},"events":[]},"span_2":{"id":"span_2","parent_id":"span_1","trace_id":"trace_other","name":"tool.fetch","start_time_ms":1798538401000,"end_time_ms":1798538403000,"duration_ms":2000,"input":"clean","output":"ok","status":"Ok","error_message":null,"metadata":{},"events":[]}}}

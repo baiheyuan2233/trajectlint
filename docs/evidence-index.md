@@ -5,8 +5,8 @@
 | 指标 / 声明 | 类别 | 验证命令 | 原始产物 / 路径 | 分母与事实口径 |
 | :--- | :--- | :--- | :--- | :--- |
 | 计划必需套件总数 | `measured` | `node scripts/run_release_candidate.mjs` | `_build/acceptance/real/acceptance-manifest.json` | `25` 项（含 `1` 项 `R02`/`R03` 声明例外） |
-| MoonBit 核心单元测试 | `measured` | `moon test --target {js,wasm-gc,wasm}` (debug & `--release`) | `_build/acceptance/real/raw/moon_test_js.json` | `75/75`（6 组 WASM/JS 目标；Linux Native 由 CI `native-ubuntu` 覆盖） |
-| 适配器单元测试（Moon Trace & OpenHands） | `measured` | `moon test --target js` | `_build/acceptance/real/raw/integration_moon_trace_js.json`, `_build/acceptance/real/raw/integration_openhands_js.json` | `84/84` / `84/84` |
+| MoonBit 核心单元测试 | `measured` | `moon test --target {js,wasm-gc,wasm}` (debug & `--release`) | `_build/acceptance/real/raw/moon_test_js.json` | `77/77`（6 组 WASM/JS 目标；Linux Native 由 CI `native-ubuntu` 覆盖） |
+| 适配器单元测试（Moon Trace & OpenHands） | `measured` | `moon test --target js` | `_build/acceptance/real/raw/integration_moon_trace_js.json`, `_build/acceptance/real/raw/integration_openhands_js.json` | `86/86` / `86/86` |
 | 严格发布 API 一致性 | `measured` | `node scripts/verify_publishable_api.mjs` | `_build/acceptance/real/raw/verify_publishable_api_mjs.json` | `27` 案例 × 5 模式（Full / B1 / B2 / CLI / Unified） |
 | 配对入口 & 跨适配器防重复键/字段覆盖 | `measured` | `node scripts/verify_paired_and_adapters.mjs` | `_build/acceptance/real/raw/verify_paired_and_adapters_mjs.json` | 全量表驱动（源码 + 解压包，含 `fields.mjs` 完整 schema 与类型校验）+ `200` 固定种子 `20261230` 对象 |
 | 外部回归与磁盘残留检查 | `declared_exception` | `node scripts/verify_external.mjs` | `_build/acceptance/real/raw/verify_external_mjs.json` | `13/13` 脚本检查，8 组评审 **106/108**（仅既有 `R02`/`R03` 声明例外，0 残留，0 回显） |
@@ -21,4 +21,4 @@
 
 ## 自动校验约束
 
-- `node scripts/verify_evidence_index.mjs` 校验全部 `docs/...` 文件存在、全部 `_build/acceptance/real/raw/<id>.json` 与计划套件 ID 一一对应、关键分母（`25`、`75/75`、`84/84`、`61`、`67`、`128`、`120`、`0.411657`、`R02`/`R03`）一致、演示锚点齐全，且人工未标注与第三方采用数为 `0`。
+- `node scripts/verify_evidence_index.mjs` 校验全部 `docs/...` 文件存在、全部 `_build/acceptance/real/raw/<id>.json` 与计划套件 ID 一一对应、关键分母（`25`、`77/77`、`86/86`、`61`、`67`、`128`、`120`、`0.411657`、`R02`/`R03`）一致、演示锚点齐全，且人工未标注与第三方采用数为 `0`。

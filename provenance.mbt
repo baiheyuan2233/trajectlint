@@ -160,9 +160,9 @@ priv struct IndexedCall {
   call : ToolCall
   turn_pos : Int32
   call_pos : Int32
-  start_ms : Int64?
-  finish_ms : Int64?
-  avail_ms : Int64?
+  start_ms : AuditInstant?
+  finish_ms : AuditInstant?
+  avail_ms : AuditInstant?
   is_valid_success : Bool
   lifecycle_invalid : Bool
   execution_mode : CallExecutionMode
@@ -434,11 +434,11 @@ fn sort_indexed_calls_by_start(arr : Array[IndexedCall]) -> Array[IndexedCall] {
       while i < mid && j < right {
         let si = match src[i].start_ms {
           Some(v) => v
-          None => 0L
+          None => AuditInstant::from_millis(0L)
         }
         let sj = match src[j].start_ms {
           Some(v) => v
-          None => 0L
+          None => AuditInstant::from_millis(0L)
         }
         if si <= sj {
           dst[k] = src[i]
@@ -472,14 +472,17 @@ fn sort_indexed_calls_by_start(arr : Array[IndexedCall]) -> Array[IndexedCall] {
 ///|
 /// Binary search for the first element with start_ms >= target_ms in a sorted bucket.
 /// Returns `bucket.length()` if no such element exists.
-fn lower_bound_start(bucket : Array[IndexedCall], target_ms : Int64) -> Int32 {
+fn lower_bound_start(
+  bucket : Array[IndexedCall],
+  target_ms : AuditInstant,
+) -> Int32 {
   let mut lo = 0
   let mut hi = bucket.length()
   while lo < hi {
     let mid = lo + (hi - lo) / 2
     let sm = match bucket[mid].start_ms {
       Some(v) => v
-      None => 0L
+      None => AuditInstant::from_millis(0L)
     }
     if sm < target_ms {
       lo = mid + 1
@@ -534,9 +537,9 @@ fn compute_earliest_recovery(
   retry_children : Map[String, Array[String]],
   call_index : Map[String, IndexedCall],
   in_cycle : Map[String, Bool],
-  memo : Map[String, Int64?],
+  memo : Map[String, AuditInstant?],
   visited : Map[String, Bool],
-) -> Int64? {
+) -> AuditInstant? {
   match memo.get(id) {
     Some(res) => return res
     None => ()
@@ -546,7 +549,7 @@ fn compute_earliest_recovery(
     _ => ()
   }
   visited.set(id, true)
-  let mut best : Int64? = None
+  let mut best : AuditInstant? = None
   match retry_children.get(id) {
     Some(children) =>
       for i = 0; i < children.length(); i = i + 1 {
@@ -735,11 +738,11 @@ fn audit_single_trajectory_provenance(
   let retry_parent : Map[String, String] = Map([])
   let retry_children : Map[String, Array[String]] = Map([])
   let success_buckets : Map[String, Array[IndexedCall]] = Map([])
-  let max_success_avail_by_tool : Map[String, Int64] = Map([])
+  let max_success_avail_by_tool : Map[String, AuditInstant] = Map([])
   let failed_or_partial_calls : Array[IndexedCall] = []
   let mut has_partial_call = false
   let mut traj_assistant_turns = 0
-  let mut last_assistant_ms : Int64? = None
+  let mut last_assistant_ms : AuditInstant? = None
   let all_call_ids : Array[String] = []
 
   for k = 0; k < traj.turns.length(); k = k + 1 {
@@ -747,7 +750,7 @@ fn audit_single_trajectory_provenance(
     let turn_pos = k + 1
     if turn.role == "assistant" {
       traj_assistant_turns = traj_assistant_turns + 1
-      match parse_iso8601_ms(turn.timestamp) {
+      match parse_audit_instant(turn.timestamp) {
         Ok(a_ms) =>
           match last_assistant_ms {
             Some(prev_max) =>
@@ -772,18 +775,19 @@ fn audit_single_trajectory_provenance(
         Some(cm) => (cm.execution_mode, cm.delivered_at, cm.retry_of)
         None => (Unspecified, "", "")
       }
-      let start_ms : Int64? = match parse_iso8601_ms(tc.started_at) {
+      let start_ms : AuditInstant? = match parse_audit_instant(tc.started_at) {
         Ok(ms) => Some(ms)
         Err(_) => None
       }
-      let finish_ms : Int64? = match parse_iso8601_ms(tc.finished_at) {
+      let finish_ms : AuditInstant? = match
+        parse_audit_instant(tc.finished_at) {
         Ok(ms) => Some(ms)
         Err(_) => None
       }
       // Unified delivery timestamp validation across Sync, Async, and Unspecified modes
       let mut lifecycle_invalid = false
-      let avail_ms : Int64? = if delivered_at != "" {
-        match parse_iso8601_ms(delivered_at) {
+      let avail_ms : AuditInstant? = if delivered_at != "" {
+        match parse_audit_instant(delivered_at) {
           Err(_) => {
             lifecycle_invalid = true
             let _ = emit_finding({
@@ -994,7 +998,7 @@ fn audit_single_trajectory_provenance(
   }
 
   // Memoize earliest explicit recovery avail_ms for valid DAG nodes (O(C))
-  let recovery_memo : Map[String, Int64?] = Map([])
+  let recovery_memo : Map[String, AuditInstant?] = Map([])
   let recovery_visiting : Map[String, Bool] = Map([])
   for ci = 0; ci < all_call_ids.length(); ci = ci + 1 {
     let cid = all_call_ids[ci]
@@ -1005,15 +1009,18 @@ fn audit_single_trajectory_provenance(
 
   // Sort each (tool_name, url) success bucket & compute suffix minimum avail_ms (O(C log C))
   let sorted_buckets : Map[String, Array[IndexedCall]] = Map([])
-  let suffix_min_avail : Map[String, Array[Int64]] = Map([])
+  let suffix_min_avail : Map[String, Array[AuditInstant]] = Map([])
   success_buckets.each(fn(bkey, raw_arr) {
     let sorted = sort_indexed_calls_by_start(raw_arr)
-    let smin : Array[Int64] = Array::make(sorted.length(), 0L)
+    let smin : Array[AuditInstant] = Array::make(
+      sorted.length(),
+      AuditInstant::from_millis(0L),
+    )
     let mut i = sorted.length() - 1
     while i >= 0 {
       let cur_av = match sorted[i].avail_ms {
         Some(v) => v
-        None => 0L
+        None => AuditInstant::from_millis(0L)
       }
       if i == sorted.length() - 1 {
         smin[i] = cur_av
@@ -1038,7 +1045,7 @@ fn audit_single_trajectory_provenance(
       match recovery_memo.get(fc.call.call_id) {
         Some(Some(rec_av)) =>
           match last_assistant_ms {
-            Some(la) => if rec_av <= la + skew { recovered = true }
+            Some(la) => if rec_av.ceil_delta(la) <= skew { recovered = true }
             None => recovered = true
           }
         _ => ()
@@ -1052,7 +1059,10 @@ fn audit_single_trajectory_provenance(
                 let idx = lower_bound_start(bucket, f_end)
                 if idx < smin.length() {
                   match last_assistant_ms {
-                    Some(la) => if smin[idx] <= la + skew { recovered = true }
+                    Some(la) =>
+                      if smin[idx].ceil_delta(la) <= skew {
+                        recovered = true
+                      }
                     None => recovered = true
                   }
                 }
@@ -1134,7 +1144,7 @@ fn audit_single_trajectory_provenance(
     }
     let turn_pos = k + 1
     total_assistant_turns = total_assistant_turns + 1
-    let turn_ms : Int64? = match parse_iso8601_ms(turn.timestamp) {
+    let turn_ms : AuditInstant? = match parse_audit_instant(turn.timestamp) {
       Ok(ms) => Some(ms)
       Err(_) => None
     }
@@ -1306,7 +1316,7 @@ fn audit_single_trajectory_provenance(
                 )
               }
               (Some(t_ans), Some(t_avail)) => {
-                let delta = t_avail - t_ans
+                let delta = t_avail.ceil_delta(t_ans)
                 if delta > skew {
                   failed_citations = failed_citations + 1
                   match citation_results_out {
@@ -1328,7 +1338,7 @@ fn audit_single_trajectory_provenance(
                     message: "Future evidence violation: cited call (turn " +
                     ic.turn_pos.to_string() +
                     ") became available " +
-                    delta.to_string() +
+                    t_avail.delay_label(t_ans) +
                     " ms after assistant turn " +
                     turn_pos.to_string() +
                     " timestamp",
@@ -1395,7 +1405,7 @@ fn audit_single_trajectory_provenance(
                       trajectory_id: traj.id,
                       location: make_citation_loc(turn_pos, cit_pos, ref_pos),
                       message: "Cited call timestamp trails answer by " +
-                      delta.to_string() +
+                      t_avail.delay_label(t_ans) +
                       " ms (within configured clock skew tolerance)",
                     })
                   }
@@ -1430,7 +1440,7 @@ fn audit_single_trajectory_provenance(
                     let mut recovered_before_answer = false
                     match recovery_memo.get(cid) {
                       Some(Some(rec_avail)) =>
-                        if rec_avail <= t_ans + skew {
+                        if rec_avail.ceil_delta(t_ans) <= skew {
                           recovered_before_answer = true
                         }
                       _ => ()
@@ -1449,7 +1459,7 @@ fn audit_single_trajectory_provenance(
                             (Some(bucket), Some(smin)) => {
                               let idx = lower_bound_start(bucket, f_end)
                               if idx < smin.length() &&
-                                smin[idx] <= t_ans + skew {
+                                smin[idx].ceil_delta(t_ans) <= skew {
                                 recovered_before_answer = true
                               }
                             }

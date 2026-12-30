@@ -40,7 +40,7 @@ const lines = [
   '',
   '## 自动校验约束',
   '',
-  '- `node scripts/verify_evidence_index.mjs` 校验全部 `docs/...` 文件存在、全部 `_build/acceptance/real/raw/<id>.json` 与计划套件 ID 一一对应、关键分母（`25`、`75/75`、`84/84`、`61`、`67`、`128`、`120`、`0.411657`、`R02`/`R03`）一致、演示锚点齐全，且人工未标注与第三方采用数为 `0`。',
+  '- `node scripts/verify_evidence_index.mjs` 校验全部 `docs/...` 文件存在、全部 `_build/acceptance/real/raw/<id>.json` 与计划套件 ID 一一对应、关键分母（`25`、`' + coreMin + '/' + coreMin + '`、`' + mtMin + '/' + mtMin + '`、`61`、`67`、`128`、`120`、`0.411657`、`R02`/`R03`）一致、演示锚点齐全，且人工未标注与第三方采用数为 `0`。',
   '',
 ]
 

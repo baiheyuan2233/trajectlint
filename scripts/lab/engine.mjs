@@ -54,7 +54,7 @@ export function createAudit(wasm) {
 }
 
 // Synthetic event clock in milliseconds. Only the delivery time is varied by the slider.
-export function example(at, variant = 'timing') {
+export function example(at, variant = 'timing', nano = false) {
   const iso = ms => new Date(Date.UTC(2026, 11, 1) + ms).toISOString()
   const calls = ['stock', 'price'].map((id, i) => ({
     call_id: id, tool_name: id + '_lookup', url: 'https://shop.invalid/' + id,
@@ -64,6 +64,7 @@ export function example(at, variant = 'timing') {
     content: i ? 'Synthetic price record for item 13. Current retail price is CNY 89, effective for this month.' :
       'Synthetic inventory record for item 13. Available in warehouse A, with twelve units in stock.'
   }))
+  if (nano) calls[1].delivered_at = iso(6000).replace('.000Z','.000000001Z')
   const row = {id:'order_demo',overall_status:'success',unresolved_items:[],referenced_call_ids:['stock','price'],
     turns:[
       {turn_index:1,role:'user',timestamp:iso(0),content:'13 号商品有货吗？多少钱？'},

@@ -59,6 +59,64 @@ fn days_from_civil(year : Int32, month : Int32, day : Int32) -> Int64 {
 /// - "2026-12-28T15:44:20.225Z"
 /// - "2026-12-28T23:44:20+08:00"
 pub fn parse_iso8601_ms(ts : String) -> Result[Int64, String] {
+  match parse_audit_instant(ts) {
+    Ok(t) => Ok(t.ms)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// UTC milliseconds plus canonical decimal digits below a millisecond.
+/// Lexicographic ordering of digit strings is exact after stripping trailing
+/// zeros. Fractions retain leading zeros; no floating point or epoch-ns overflow.
+#derive(Eq)
+pub struct AuditInstant {
+  ms : Int64
+  tail : String
+}
+
+///|
+/// String's default ordering is length-first. Decimal tails require digit-first
+/// order: .0000999 precedes .0001 even though it has more digits.
+pub impl Compare for AuditInstant with fn compare(a, b) {
+  if a.ms == b.ms {
+    a.tail.lexical_compare(b.tail)
+  } else {
+    a.ms.compare(b.ms)
+  }
+}
+
+///|
+/// For comparing integer milliseconds from an external trace with an RFC 3339 instant.
+pub fn AuditInstant::from_millis(ms : Int64) -> AuditInstant {
+  { ms, tail: "", }
+}
+
+///|
+/// Signed difference rounded toward positive infinity, for integer-ms tolerance.
+/// Only used on parsed four-digit years (the difference fits in Int64).
+fn AuditInstant::ceil_delta(
+  self : AuditInstant,
+  earlier : AuditInstant,
+) -> Int64 {
+  self.ms -
+  earlier.ms +
+  (if self.tail.lexical_compare(earlier.tail) > 0 { 1L } else { 0L })
+}
+
+///|
+/// A positive delay in milliseconds. Mark non-integral values as upper bounds.
+pub fn AuditInstant::delay_label(
+  self : AuditInstant,
+  earlier : AuditInstant,
+) -> String {
+  (if self.tail == earlier.tail { "" } else { "<" }) +
+  self.ceil_delta(earlier).to_string()
+}
+
+///|
+/// Parse the same timestamp syntax as parse_iso8601_ms, retaining fractional order.
+pub fn parse_audit_instant(ts : String) -> Result[AuditInstant, String] {
   let chars = ts.to_array()
   let n = chars.length()
   if n < 20 {
@@ -126,6 +184,14 @@ pub fn parse_iso8601_ms(ts : String) -> Result[Int64, String] {
     }
   }
 
+  // Index 23 is the first digit after the three millisecond digits.
+  // All characters in the consumed prefix have already been checked as ASCII.
+  let mut stop = idx
+  while stop > 23 && chars[stop - 1] == '0' {
+    stop = stop - 1
+  }
+  let tail = if stop > 23 { ts[23:stop].to_owned() } else { "" }
+
   // Timezone designator: Z / z / +HH:MM / -HH:MM
   if idx >= n {
     return Err("missing timezone suffix: " + ts)
@@ -164,5 +230,29 @@ pub fn parse_iso8601_ms(ts : String) -> Result[Int64, String] {
     hour.to_int64() * 3600L +
     minute.to_int64() * 60L +
     second.to_int64()
-  Ok(secs * 1000L + ms.to_int64() - tz_offset_ms)
+  Ok({ ms: secs * 1000L + ms.to_int64() - tz_offset_ms, tail, })
+}
+
+///|
+test "sub-millisecond order is numeric even for unequal decimal lengths" {
+  let a = parse_audit_instant("2026-12-01T00:00:06.0000999Z").unwrap()
+  let b = parse_audit_instant("2026-12-01T00:00:06.0001Z").unwrap()
+  let c = parse_audit_instant("2026-12-01T05:30:06.0001000000+05:30").unwrap()
+  assert_true(a < b && b == c)
+  assert_eq(a.ms, b.ms)
+  assert_eq(b.delay_label(a), "<1")
+  assert_eq(b.ceil_delta(a), 1L)
+  assert_eq(a.ceil_delta(b), 0L)
+}
+
+///|
+test "integer tolerance allows equality but not one nanosecond more" {
+  let a = parse_audit_instant("1969-12-31T23:59:59.999999998Z").unwrap()
+  let b = parse_audit_instant("1970-01-01T00:00:00.000999998Z").unwrap()
+  let c = parse_audit_instant("1970-01-01T00:00:00.000999999Z").unwrap()
+  assert_eq(b.ceil_delta(a), 1L)
+  assert_eq(c.ceil_delta(a), 2L)
+  assert_eq(b.delay_label(a), "1")
+  assert_eq(c.delay_label(a), "<2")
+  assert_eq(parse_iso8601_ms("1969-12-31T23:59:59.999999998Z").unwrap(), -1L)
 }
