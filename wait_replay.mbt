@@ -337,12 +337,14 @@ pub struct PolicyMetricRow {
   family : String
   budget_ms : Int64
   epistemic_class : String
+  budget_window_mode : String
   observed_verdict : String
   projected_verdict : String
   cannot_override_observed_hold : Bool
   evidence_coverage_bps : Int32
   late_evidence : Int32
   abstention_rate_bps : Int32
+  abstained_answers : Int32
   latency_p50_ms : Int64
   latency_p95_ms : Int64
   latency_p99_ms : Int64
@@ -350,6 +352,9 @@ pub struct PolicyMetricRow {
   timeout_cost_ms : Int64
   residual_violations : Int32
   unverifiable_count : Int32
+  original_unverifiable_citations : Int32
+  deferred_citations : Int32
+  unreplayable_late_citations : Int32
   pareto_optimal : Bool
 }
 
@@ -367,6 +372,7 @@ pub struct PolicyComparisonReport {
   observed_latency_p50_ms : Int64
   observed_latency_p95_ms : Int64
   observed_latency_p99_ms : Int64
+  percentile_budget_window_mode : String
 }
 
 ///|
@@ -391,15 +397,32 @@ fn ratio_bps(num : Int32, den : Int32) -> Int32 {
 }
 
 ///|
+/// Disjoint per-answer citation accounting derived from ONE whole-batch strict
+/// audit. Every citation edge belongs to EXACTLY ONE bucket so no violation can
+/// silently vanish and no counter can ever exceed `total_citations`.
 priv struct AnswerCiteTiming {
   row_idx : Int32
   turn_pos : Int32
-  early_cits : Int32
-  late_cits : Int32
+  verified_cits : Int32
+  replayable_late_cits : Int32
+  unreplayable_late_cits : Int32
+  orig_unverifiable_cits : Int32
+  orig_other_failed_cits : Int32
   needed_wait_ms : Int64
-  replayable : Bool
-  max_wait_allowed : Bool
+  all_late_replayable : Bool
   wait_stamp : String
+}
+
+///|
+fn earliest_row_ms(pt : ProvenanceTrajectory) -> Int64 {
+  let mut best = 9223372036854775807L
+  for t in pt.trajectory.turns {
+    match parse_audit_instant(t.timestamp) {
+      Ok(inst) => if inst.ms < best { best = inst.ms }
+      Err(_) => ()
+    }
+  }
+  best
 }
 
 ///|
@@ -416,21 +439,13 @@ fn dominates(a : PolicyMetricRow, b : PolicyMetricRow) -> Bool {
 }
 
 ///|
-/// Upgraded multi-policy counterfactual simulator comparing all 7 strategies:
-/// `immediate_answer`, `fixed_wait`, `wait_all_required`, `percentile_budget`,
-/// `abstain_on_timeout`, `delay_claim_on_partial`, and `timeout_then_retry`.
-/// Computes exact integer nearest-rank P50/P95/P99 latencies and Pareto frontier
-/// over verifiable policies. Never echoes raw IDs, text, or absolute timestamps.
-pub fn compare_policies_jsonl(
+fn parse_policy_batch(
   input : String,
-) -> Result[PolicyComparisonReport, String] {
+) -> Result[Array[ProvenanceTrajectory], String] {
   if input.length() > 2097152 || utf8_byte_len(input) > 2097152 {
     return Err("limit")
   }
-  let cfg = ProvenanceConfig::strict()
   let items : Array[ProvenanceTrajectory] = []
-  let ids : Map[String, Bool] = Map([])
-  let dup : Map[String, Bool] = Map([])
   let cache : Map[String, Bool] = Map([])
   for line in strip_bom(input).split("\n") {
     let raw = line.trim().to_owned()
@@ -440,43 +455,28 @@ pub fn compare_policies_jsonl(
     if items.length() >= 1000 || utf8_byte_len(raw) > 262144 {
       return Err("limit")
     }
-    let pt = match
-      parse_publishable_trajectory_json(raw, clean_id_cache=cache) {
-      Ok(t) => t
+    match parse_publishable_trajectory_json(raw, clean_id_cache=cache) {
+      Ok(t) => items.push(t)
       Err(_) => return Err("invalid")
-    }
-    items.push(pt)
-    for turn in pt.trajectory.turns {
-      for tc in turn.tool_calls {
-        if ids.contains(tc.call_id) {
-          dup.set(tc.call_id, true)
-        }
-        ids.set(tc.call_id, true)
-      }
     }
   }
   if items.is_empty() {
     return Err("empty")
   }
+  Ok(items)
+}
 
-  // Baseline real strict audit (immutable observed truth)
-  let base_audit = audit_provenance_trajectories(items, config=cfg)
-  let obs_verdict = if base_audit.verdict is Go { "GO" } else { "HOLD" }
-  let obs_p0 = base_audit.p0_count
-  let total_cits = base_audit.summary.total_citations
-
-  let mut non_timing_p0 = 0
-  for f in base_audit.findings {
-    if f.severity is P0Critical && f.rule_id != "R08-FUTURE-EVIDENCE" {
-      non_timing_p0 = non_timing_p0 + 1
-    }
-  }
-
-  // Collect per-answer timing statistics and replay plans
+///|
+fn build_answer_timings(
+  items : Array[ProvenanceTrajectory],
+  per_row : Array[BatchRowProvenanceResult],
+  dup_global : Map[String, Bool],
+  cfg : ProvenanceConfig,
+) -> (Array[AnswerCiteTiming], Array[Int64], Int64, Int32) {
   let answer_stats : Array[AnswerCiteTiming] = []
   let observed_waits : Array[Int64] = []
-  let mut answers = 0
   let mut max_needed_ms = 0L
+  let mut answers = 0
 
   for i, pt in items {
     let meta : Map[String, CallProvenanceMeta] = Map([])
@@ -497,7 +497,7 @@ pub fn compare_policies_jsonl(
       }
       seen.set(t.turn_index, true)
       for j, tc in t.tool_calls {
-        if !dup.contains(tc.call_id) && tc.call_id != "" {
+        if !dup_global.contains(tc.call_id) && tc.call_id != "" {
           if replay_source(
               tc,
               k + 1,
@@ -511,10 +511,12 @@ pub fn compare_policies_jsonl(
         }
       }
     }
+    let row_cits = per_row[i].citation_results
     for k, t in turns {
       if t.role != "assistant" {
         continue
       }
+      let turn_pos = k + 1
       answers = answers + 1
       let refs = if ambiguous {
         []
@@ -522,35 +524,28 @@ pub fn compare_policies_jsonl(
         cites.get(t.turn_index).unwrap_or([])
       }
       let (decision, stamp) = plan_wait(i + 1, k, turns, refs, sources)
-      let mut early_c = 0
-      let mut late_c = 0
-      let mut ans_max_ms = 0L
-      match parse_audit_instant(t.timestamp) {
-        Ok(now) =>
-          for c in refs {
-            for cid in c.call_ids {
-              match sources.get(cid) {
-                Some(src) =>
-                  if src.at <= now {
-                    early_c = early_c + 1
-                  } else {
-                    late_c = late_c + 1
-                    let d = src.at.ceil_delta(now)
-                    if d > ans_max_ms {
-                      ans_max_ms = d
-                    }
-                  }
-                None => ()
-              }
+      let mut ver_c = 0
+      let mut rep_late_c = 0
+      let mut unrep_late_c = 0
+      let mut orig_unv_c = 0
+      let mut orig_other_fail_c = 0
+      for cr in row_cits {
+        if cr.turn_pos != turn_pos {
+          continue
+        }
+        match cr.status {
+          Verified => ver_c = ver_c + 1
+          Unverifiable(_) => orig_unv_c = orig_unv_c + 1
+          Failed("R08-FUTURE-EVIDENCE") =>
+            if stamp != "" && !ambiguous {
+              rep_late_c = rep_late_c + 1
+            } else {
+              unrep_late_c = unrep_late_c + 1
             }
-          }
-        Err(_) => ()
+          Failed(_) => orig_other_fail_c = orig_other_fail_c + 1
+        }
       }
-      let wait_ms = if stamp != "" {
-        decision.wait_ms.to_int64()
-      } else {
-        ans_max_ms
-      }
+      let wait_ms = if stamp != "" { decision.wait_ms.to_int64() } else { 0L }
       if wait_ms > 0L {
         observed_waits.push(wait_ms)
         if wait_ms > max_needed_ms {
@@ -559,30 +554,102 @@ pub fn compare_policies_jsonl(
       }
       answer_stats.push({
         row_idx: i,
-        turn_pos: k + 1,
-        early_cits: early_c,
-        late_cits: late_c,
+        turn_pos,
+        verified_cits: ver_c,
+        replayable_late_cits: rep_late_c,
+        unreplayable_late_cits: unrep_late_c,
+        orig_unverifiable_cits: orig_unv_c,
+        orig_other_failed_cits: orig_other_fail_c,
         needed_wait_ms: wait_ms,
-        replayable: stamp != "",
-        max_wait_allowed: stamp != "",
+        all_late_replayable: stamp != "" && unrep_late_c == 0 && !ambiguous,
         wait_stamp: stamp,
       })
     }
   }
+  (answer_stats, observed_waits, max_needed_ms, answers)
+}
+
+///|
+/// Upgraded multi-policy counterfactual simulator comparing all 7 strategies:
+/// `immediate_answer`, `fixed_wait`, `wait_all_required`, `percentile_budget`,
+/// `abstain_on_timeout`, `delay_claim_on_partial`, and `timeout_then_retry`.
+///
+/// Trustworthiness guarantees:
+/// - Disjoint per-citation classification from ONE whole-batch strict audit
+/// - NEVER subtracts all `R08-FUTURE-EVIDENCE` blindly (`retry.jsonl` stays HOLD!)
+/// - Every `unverifiable_count` is deduplicated and strictly `<= total_citations`
+/// - `percentile_budget` uses chronological train/holdout split when `rows >= 2`
+///   and flags single-row input as `in_sample_single_row_not_independent`
+///   (excluded from Pareto frontier)
+/// - `timeout_then_retry` is strictly `unverifiable_requires_rerun`
+/// - Zero raw ID, text, or absolute timestamp echo
+pub fn compare_policies_jsonl(
+  input : String,
+) -> Result[PolicyComparisonReport, String] {
+  let items = match parse_policy_batch(input) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let cfg = ProvenanceConfig::strict()
+  let (base_audit, per_row, dup_global) = audit_provenance_batch_detailed(
+    items,
+    config=cfg,
+  )
+  let obs_verdict = if base_audit.verdict is Go { "GO" } else { "HOLD" }
+  let obs_p0 = base_audit.p0_count
+  let total_cits = base_audit.summary.total_citations
+  let orig_unv_total = base_audit.summary.unverifiable_citations
+
+  let (answer_stats, observed_waits, max_needed_ms, answers) = build_answer_timings(
+    items, per_row, dup_global, cfg,
+  )
 
   let sorted_obs = observed_waits.copy()
   sorted_obs.sort()
   let obs_p50 = nearest_rank_percentile(sorted_obs, 50)
-  let obs_p90 = nearest_rank_percentile(sorted_obs, 90)
   let obs_p95 = nearest_rank_percentile(sorted_obs, 95)
   let obs_p99 = nearest_rank_percentile(sorted_obs, 99)
 
-  // Observed baseline latency (immediate answer adds 0 wait)
-  let mut base_late_edges = 0
-  for edge in base_audit.citation_results {
-    if edge.status is Failed("R08-FUTURE-EVIDENCE") {
-      base_late_edges = base_late_edges + 1
+  // Chronological split for percentile budget (never treat in-sample 1-row as independent forecast)
+  let mut pct_mode = "in_sample_single_row_not_independent"
+  let mut pct_p90 = nearest_rank_percentile(sorted_obs, 90)
+  let mut pct_p95 = obs_p95
+  if items.length() >= 2 {
+    let order : Array[(Int64, Int32)] = []
+    for i = 0; i < items.length(); i = i + 1 {
+      order.push((earliest_row_ms(items[i]), i))
     }
+    order.sort_by(fn(a, b) {
+      if a.0 == b.0 {
+        a.1.compare(b.1)
+      } else {
+        a.0.compare(b.0)
+      }
+    })
+    let hist_count = (order.length() + 1) / 2
+    let hist_rows : Map[Int32, Bool] = Map([])
+    for h = 0; h < hist_count; h = h + 1 {
+      hist_rows.set(order[h].1, true)
+    }
+    let hist_waits : Array[Int64] = []
+    for st in answer_stats {
+      if hist_rows.contains(st.row_idx) && st.needed_wait_ms > 0L {
+        hist_waits.push(st.needed_wait_ms)
+      }
+    }
+    hist_waits.sort()
+    pct_p90 = nearest_rank_percentile(hist_waits, 90)
+    pct_p95 = nearest_rank_percentile(hist_waits, 95)
+    pct_mode = "chronological_holdout"
+  }
+
+  let mut base_late_edges = 0
+  let mut base_unrep_late = 0
+  for st in answer_stats {
+    base_late_edges = base_late_edges +
+      st.replayable_late_cits +
+      st.unreplayable_late_cits
+    base_unrep_late = base_unrep_late + st.unreplayable_late_cits
   }
   let raw_policies : Array[PolicyMetricRow] = []
 
@@ -592,6 +659,7 @@ pub fn compare_policies_jsonl(
     family: "immediate_answer",
     budget_ms: 0L,
     epistemic_class: "observed",
+    budget_window_mode: "observed",
     observed_verdict: obs_verdict,
     projected_verdict: obs_verdict,
     cannot_override_observed_hold: true,
@@ -601,30 +669,34 @@ pub fn compare_policies_jsonl(
     ),
     late_evidence: base_late_edges,
     abstention_rate_bps: 0,
+    abstained_answers: 0,
     latency_p50_ms: 0L,
     latency_p95_ms: 0L,
     latency_p99_ms: 0L,
     retry_cost: 0,
     timeout_cost_ms: 0L,
     residual_violations: base_audit.p0_count,
-    unverifiable_count: base_audit.summary.unverifiable_citations,
+    unverifiable_count: orig_unv_total,
+    original_unverifiable_citations: orig_unv_total,
+    deferred_citations: 0,
+    unreplayable_late_citations: base_unrep_late,
     pareto_optimal: false,
   })
 
-  let eval_fixed_wait = fn(
-    policy_id : String,
-    family : String,
+  // Shared real in-memory strict re-audit builder for shifting eligible answers
+  let run_shifted_reaudit = fn(
     cap : Int64,
-  ) -> PolicyMetricRow {
-    let batch : Array[ProvenanceTrajectory] = []
+  ) -> (ProvenanceAuditReport, Array[Int64], Int64, Int32) {
     let turns_by_row : Array[Array[Turn]] = []
     for pt in items {
       turns_by_row.push(pt.trajectory.turns.copy())
     }
     let waits : Array[Int64] = []
     let mut timeout_cost = 0L
+    let mut unrep_total = 0
     for st in answer_stats {
-      if st.replayable && st.needed_wait_ms > 0L {
+      unrep_total = unrep_total + st.unreplayable_late_cits
+      if st.all_late_replayable && st.needed_wait_ms > 0L {
         if st.needed_wait_ms <= cap {
           let k = st.turn_pos - 1
           turns_by_row[st.row_idx][k] = {
@@ -640,6 +712,7 @@ pub fn compare_policies_jsonl(
         waits.push(0L)
       }
     }
+    let batch : Array[ProvenanceTrajectory] = []
     for i, pt in items {
       batch.push({
         ..pt,
@@ -647,6 +720,16 @@ pub fn compare_policies_jsonl(
       })
     }
     let r = audit_provenance_trajectories(batch, config=cfg)
+    (r, waits, timeout_cost, unrep_total)
+  }
+
+  let eval_fixed_wait = fn(
+    policy_id : String,
+    family : String,
+    cap : Int64,
+    window_mode : String,
+  ) -> PolicyMetricRow {
+    let (r, waits, timeout_cost, unrep_total) = run_shifted_reaudit(cap)
     let mut late = 0
     for edge in r.citation_results {
       if edge.status is Failed("R08-FUTURE-EVIDENCE") {
@@ -659,6 +742,7 @@ pub fn compare_policies_jsonl(
       family,
       budget_ms: cap,
       epistemic_class: "counterfactual_estimate",
+      budget_window_mode: window_mode,
       observed_verdict: obs_verdict,
       projected_verdict: if r.verdict is Go {
         "GO"
@@ -669,6 +753,7 @@ pub fn compare_policies_jsonl(
       evidence_coverage_bps: ratio_bps(r.summary.verified_citations, total_cits),
       late_evidence: late,
       abstention_rate_bps: 0,
+      abstained_answers: 0,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
@@ -676,6 +761,9 @@ pub fn compare_policies_jsonl(
       timeout_cost_ms: timeout_cost,
       residual_violations: r.p0_count,
       unverifiable_count: r.summary.unverifiable_citations,
+      original_unverifiable_citations: orig_unv_total,
+      deferred_citations: 0,
+      unreplayable_late_citations: unrep_total,
       pareto_optimal: false,
     }
   }
@@ -683,90 +771,134 @@ pub fn compare_policies_jsonl(
   // 2. fixed_wait
   for cap in [100L, 500L, 2000L, 10000L, 60000L] {
     raw_policies.push(
-      eval_fixed_wait("fixed_wait_" + cap.to_string() + "ms", "fixed_wait", cap),
+      eval_fixed_wait(
+        "fixed_wait_" + cap.to_string() + "ms",
+        "fixed_wait",
+        cap,
+        "fixed",
+      ),
     )
   }
 
   // 3. wait_all_required (bounded by observed max needed wait, capped at 60s)
   let wait_all_cap = if max_needed_ms > 60000L { 60000L } else { max_needed_ms }
   raw_policies.push(
-    eval_fixed_wait("wait_all_required", "wait_all_required", wait_all_cap),
+    eval_fixed_wait(
+      "wait_all_required", "wait_all_required", wait_all_cap, "fixed",
+    ),
   )
 
-  // 4. percentile_budget (from observed historical latency distribution)
+  // 4. percentile_budget (chronological holdout when rows >= 2; flagged non-independent on 1 row)
   raw_policies.push(
-    eval_fixed_wait("percentile_budget_p90", "percentile_budget", obs_p90),
+    eval_fixed_wait(
+      "percentile_budget_p90", "percentile_budget", pct_p90, pct_mode,
+    ),
   )
   raw_policies.push(
-    eval_fixed_wait("percentile_budget_p95", "percentile_budget", obs_p95),
+    eval_fixed_wait(
+      "percentile_budget_p95", "percentile_budget", pct_p95, pct_mode,
+    ),
   )
 
-  // 5. abstain_on_timeout (abstain from answering if any required evidence misses cap)
+  // 5. abstain_on_timeout: REAL re-audit base; abstaining ONLY suppresses
+  //    replayable-late violations that exceeded `cap`. Unreplayable retries,
+  //    missing delivery, duplicates, sync, failed, orphan, and PII violations
+  //    are ALWAYS retained in `residual_violations`!
   for cap in [500L, 2000L, 10000L] {
+    let (r, _, _, unrep_total) = run_shifted_reaudit(cap)
     let waits : Array[Int64] = []
     let mut abstained = 0
+    let mut deferred_cits = 0
+    let mut suppressed_p0 = 0
     let mut covered_cits = 0
-    let residual_late = 0
     let mut timeout_cost = 0L
     for st in answer_stats {
-      if st.late_cits == 0 {
+      if st.unreplayable_late_cits > 0 ||
+        st.orig_unverifiable_cits > 0 ||
+        st.orig_other_failed_cits > 0 {
+        // Cannot claim abstention cleanly resolves unreplayable/non-timing faults
         waits.push(0L)
-        covered_cits = covered_cits + st.early_cits
-      } else if st.max_wait_allowed && st.needed_wait_ms <= cap {
+        covered_cits = covered_cits + st.verified_cits
+      } else if st.replayable_late_cits == 0 {
+        waits.push(0L)
+        covered_cits = covered_cits + st.verified_cits
+      } else if st.all_late_replayable && st.needed_wait_ms <= cap {
         waits.push(st.needed_wait_ms)
-        covered_cits = covered_cits + st.early_cits + st.late_cits
+        covered_cits = covered_cits + st.verified_cits + st.replayable_late_cits
       } else {
         abstained = abstained + 1
+        deferred_cits = deferred_cits + st.replayable_late_cits
+        suppressed_p0 = suppressed_p0 + st.replayable_late_cits
         timeout_cost = timeout_cost + cap
         waits.push(cap)
-        // Abstaining avoids asserting late claims, but never removes non-timing P0s
       }
     }
     waits.sort()
-    let resid_p0 = non_timing_p0 + residual_late
+    let resid_p0 = if r.p0_count > suppressed_p0 {
+      r.p0_count - suppressed_p0
+    } else {
+      0
+    }
+    let resid_late = unrep_total
+    let unv_dedup = orig_unv_total + deferred_cits
     raw_policies.push({
       policy_id: "abstain_on_timeout_" + cap.to_string() + "ms",
       family: "abstain_on_timeout",
       budget_ms: cap,
       epistemic_class: "counterfactual_estimate",
+      budget_window_mode: "fixed",
       observed_verdict: obs_verdict,
-      projected_verdict: if resid_p0 == 0 && abstained == 0 {
+      projected_verdict: if resid_p0 == 0 && abstained == 0 && unrep_total == 0 {
         "GO"
       } else {
         "HOLD"
       },
       cannot_override_observed_hold: true,
       evidence_coverage_bps: ratio_bps(covered_cits, total_cits),
-      late_evidence: residual_late,
+      late_evidence: resid_late,
       abstention_rate_bps: ratio_bps(abstained, answers),
+      abstained_answers: abstained,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
       retry_cost: 0,
       timeout_cost_ms: timeout_cost,
       residual_violations: resid_p0,
-      unverifiable_count: base_audit.summary.unverifiable_citations,
+      unverifiable_count: if unv_dedup <= total_cits {
+        unv_dedup
+      } else {
+        total_cits
+      },
+      original_unverifiable_citations: orig_unv_total,
+      deferred_citations: deferred_cits,
+      unreplayable_late_citations: unrep_total,
       pareto_optimal: false,
     })
   }
 
-  // 6. delay_claim_on_partial (deliver verified early claims immediately; defer only late claims)
+  // 6. delay_claim_on_partial: keeps verified early claims, defers ONLY
+  //    replayable-late claims exceeding `cap`. Deduplicated `unverifiable_count`
+  //    is strictly `original_unverifiable_citations + deferred_citations <= total_citations`.
   for cap in [500L, 2000L] {
+    let (r, _, _, unrep_total) = run_shifted_reaudit(cap)
     let waits : Array[Int64] = []
     let mut deferred_full = 0
+    let mut deferred_cits = 0
+    let mut suppressed_p0 = 0
     let mut covered_cits = 0
     let mut timeout_cost = 0L
     for st in answer_stats {
-      if st.late_cits == 0 {
+      if st.replayable_late_cits == 0 {
         waits.push(0L)
-        covered_cits = covered_cits + st.early_cits
-      } else if st.max_wait_allowed && st.needed_wait_ms <= cap {
+        covered_cits = covered_cits + st.verified_cits
+      } else if st.all_late_replayable && st.needed_wait_ms <= cap {
         waits.push(st.needed_wait_ms)
-        covered_cits = covered_cits + st.early_cits + st.late_cits
+        covered_cits = covered_cits + st.verified_cits + st.replayable_late_cits
       } else {
-        // Early claims remain usable; only late claims are deferred
-        covered_cits = covered_cits + st.early_cits
-        if st.early_cits == 0 {
+        covered_cits = covered_cits + st.verified_cits
+        deferred_cits = deferred_cits + st.replayable_late_cits
+        suppressed_p0 = suppressed_p0 + st.replayable_late_cits
+        if st.verified_cits == 0 && st.unreplayable_late_cits == 0 {
           deferred_full = deferred_full + 1
         }
         timeout_cost = timeout_cost + cap
@@ -774,25 +906,39 @@ pub fn compare_policies_jsonl(
       }
     }
     waits.sort()
+    let resid_p0 = if r.p0_count > suppressed_p0 {
+      r.p0_count - suppressed_p0
+    } else {
+      0
+    }
+    let unv_dedup = orig_unv_total + deferred_cits
     raw_policies.push({
       policy_id: "delay_claim_on_partial_" + cap.to_string() + "ms",
       family: "delay_claim_on_partial",
       budget_ms: cap,
       epistemic_class: "counterfactual_estimate",
+      budget_window_mode: "fixed",
       observed_verdict: obs_verdict,
       projected_verdict: "HOLD",
       cannot_override_observed_hold: true,
       evidence_coverage_bps: ratio_bps(covered_cits, total_cits),
-      late_evidence: 0,
+      late_evidence: unrep_total,
       abstention_rate_bps: ratio_bps(deferred_full, answers),
+      abstained_answers: deferred_full,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
       retry_cost: 0,
       timeout_cost_ms: timeout_cost,
-      residual_violations: non_timing_p0,
-      unverifiable_count: base_audit.summary.unverifiable_citations +
-      (total_cits - covered_cits),
+      residual_violations: resid_p0,
+      unverifiable_count: if unv_dedup <= total_cits {
+        unv_dedup
+      } else {
+        total_cits
+      },
+      original_unverifiable_citations: orig_unv_total,
+      deferred_citations: deferred_cits,
+      unreplayable_late_citations: unrep_total,
       pareto_optimal: false,
     })
   }
@@ -803,22 +949,30 @@ pub fn compare_policies_jsonl(
     let mut retries = 0
     let mut timeout_cost = 0L
     for st in answer_stats {
-      if st.late_cits > 0 && st.needed_wait_ms > cap {
-        retries = retries + st.late_cits
+      let late_cnt = st.replayable_late_cits + st.unreplayable_late_cits
+      if late_cnt > 0 &&
+        (st.needed_wait_ms > cap || st.unreplayable_late_cits > 0) {
+        retries = retries + late_cnt
         timeout_cost = timeout_cost + cap
         waits.push(cap)
-      } else if st.needed_wait_ms > 0L && st.max_wait_allowed {
+      } else if st.needed_wait_ms > 0L && st.all_late_replayable {
         waits.push(st.needed_wait_ms)
       } else {
         waits.push(0L)
       }
     }
     waits.sort()
+    let unv_bounded = if orig_unv_total + retries <= total_cits {
+      orig_unv_total + retries
+    } else {
+      total_cits
+    }
     raw_policies.push({
       policy_id: "timeout_then_retry_" + cap.to_string() + "ms",
       family: "timeout_then_retry",
       budget_ms: cap,
       epistemic_class: "unverifiable_requires_rerun",
+      budget_window_mode: "fixed",
       observed_verdict: obs_verdict,
       projected_verdict: "HOLD",
       cannot_override_observed_hold: true,
@@ -828,31 +982,38 @@ pub fn compare_policies_jsonl(
       ),
       late_evidence: base_late_edges,
       abstention_rate_bps: 0,
+      abstained_answers: 0,
       latency_p50_ms: nearest_rank_percentile(waits, 50),
       latency_p95_ms: nearest_rank_percentile(waits, 95),
       latency_p99_ms: nearest_rank_percentile(waits, 99),
       retry_cost: retries,
       timeout_cost_ms: timeout_cost,
       residual_violations: base_audit.p0_count,
-      unverifiable_count: base_audit.summary.unverifiable_citations + retries,
+      unverifiable_count: unv_bounded,
+      original_unverifiable_citations: orig_unv_total,
+      deferred_citations: 0,
+      unreplayable_late_citations: base_unrep_late,
       pareto_optimal: false,
     })
   }
 
-  // Compute exact Pareto frontier ONLY across verifiable policies
-  // (never allow `unverifiable_requires_rerun` to claim Pareto optimality)
+  // Pareto frontier ONLY over executable, verifiable, independent policies
+  let eligible = fn(p : PolicyMetricRow) -> Bool {
+    p.epistemic_class != "unverifiable_requires_rerun" &&
+    p.budget_window_mode != "in_sample_single_row_not_independent"
+  }
   let policies : Array[PolicyMetricRow] = []
   let frontier_ids : Array[String] = []
   for i = 0; i < raw_policies.length(); i = i + 1 {
     let p = raw_policies[i]
-    let mut is_pareto = p.epistemic_class != "unverifiable_requires_rerun"
+    let mut is_pareto = eligible(p)
     if is_pareto {
       for j = 0; j < raw_policies.length(); j = j + 1 {
         if i == j {
           continue
         }
         let q = raw_policies[j]
-        if q.epistemic_class == "unverifiable_requires_rerun" {
+        if !eligible(q) {
           continue
         }
         if dominates(q, p) {
@@ -879,5 +1040,6 @@ pub fn compare_policies_jsonl(
     observed_latency_p50_ms: obs_p50,
     observed_latency_p95_ms: obs_p95,
     observed_latency_p99_ms: obs_p99,
+    percentile_budget_window_mode: pct_mode,
   })
 }

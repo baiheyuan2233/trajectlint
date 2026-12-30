@@ -434,6 +434,7 @@ pub struct PolicyComparisonReport {
   observed_latency_p50_ms : Int64
   observed_latency_p95_ms : Int64
   observed_latency_p99_ms : Int64
+  percentile_budget_window_mode : String
 }
 
 #derive(Eq, @debug.Debug, @json.ToJson)
@@ -442,12 +443,14 @@ pub struct PolicyMetricRow {
   family : String
   budget_ms : Int64
   epistemic_class : String
+  budget_window_mode : String
   observed_verdict : String
   projected_verdict : String
   cannot_override_observed_hold : Bool
   evidence_coverage_bps : Int32
   late_evidence : Int32
   abstention_rate_bps : Int32
+  abstained_answers : Int32
   latency_p50_ms : Int64
   latency_p95_ms : Int64
   latency_p99_ms : Int64
@@ -455,6 +458,9 @@ pub struct PolicyMetricRow {
   timeout_cost_ms : Int64
   residual_violations : Int32
   unverifiable_count : Int32
+  original_unverifiable_citations : Int32
+  deferred_citations : Int32
+  unreplayable_late_citations : Int32
   pareto_optimal : Bool
 }
 

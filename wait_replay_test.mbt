@@ -106,4 +106,42 @@ test "compare_policies: evaluates all 7 families, pareto frontier, and unverifia
   )
   // Zero raw marker echo
   assert_false(@json.to_json(r).stringify().contains("private_marker"))
+  // Single row percentile budget is explicitly non-independent & excluded from Pareto
+  for p in r.policies {
+    assert_true(p.unverifiable_count <= r.total_citations)
+    if p.family == "percentile_budget" {
+      assert_eq(p.budget_window_mode, "in_sample_single_row_not_independent")
+      assert_false(p.pareto_optimal)
+    }
+  }
+}
+
+///|
+test "compare_policies: late retry keeps HOLD and never emits zero-action GO" {
+  let retry_late =
+    #|{"id":"r_case","overall_status":"success","unresolved_items":[],"referenced_call_ids":["stock","price"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00.000Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06.000Z","content":"a","citations":[{"claim_id":"in_stock","call_ids":["stock"],"role":"supporting"},{"claim_id":"sale_price","call_ids":["price"],"role":"supporting"}],"tool_calls":[{"call_id":"stock","tool_name":"stock_lookup","url":"https://shop.invalid/stock","started_at":"2026-12-01T00:00:00.500Z","finished_at":"2026-12-01T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:02.500Z","status":"success","http_status":200,"content":"Synthetic inventory record for item 13. Available in warehouse A, twelve units."},{"call_id":"price","tool_name":"stock_lookup","url":"https://shop.invalid/stock","started_at":"2026-12-01T00:00:02.500Z","finished_at":"2026-12-01T00:00:03.500Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:08.000Z","status":"success","http_status":200,"content":"Synthetic price record for item 13. Current retail price is CNY 89 today.","retry_of":"stock"}]}]}
+  let r = @trajectlint.compare_policies_jsonl(retry_late).unwrap()
+  assert_eq(r.observed_verdict, "HOLD")
+  for p in r.policies {
+    assert_true(p.unverifiable_count <= r.total_citations)
+    assert_eq(p.projected_verdict, "HOLD")
+    assert_true(p.residual_violations >= 1)
+    assert_true(p.unreplayable_late_citations >= 1)
+  }
+}
+
+///|
+test "compare_policies: cross-row duplicate bounds unverifiable_count <= total_citations" {
+  let r1 =
+    #|{"id":"a","overall_status":"success","unresolved_items":[],"referenced_call_ids":["c1"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06Z","content":"a","citations":[{"claim_id":"k","call_ids":["c1"],"role":"supporting"}],"tool_calls":[{"call_id":"c1","tool_name":"t","url":"https://s.invalid/1","started_at":"2026-12-01T00:00:01Z","finished_at":"2026-12-01T00:00:02Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:08Z","status":"success","http_status":200,"content":"Synthetic valid payload exceeding sixty-four UTF-8 bytes row one."}]}]}
+  let r2 = r1
+    .replace(old="\"id\":\"a\"", new="\"id\":\"b\"")
+    .replace(old="08Z", new="04Z")
+  let r = @trajectlint.compare_policies_jsonl(r1 + "\n" + r2).unwrap()
+  assert_eq(r.total_citations, 2)
+  assert_eq(r.percentile_budget_window_mode, "chronological_holdout")
+  for p in r.policies {
+    assert_true(p.unverifiable_count <= r.total_citations)
+    assert_eq(p.projected_verdict, "HOLD")
+  }
 }
