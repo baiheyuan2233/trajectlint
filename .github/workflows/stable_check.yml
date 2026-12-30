@@ -166,8 +166,38 @@ jobs:
             _build/acceptance/real/
             _build/publish/*.files.json
 
-      - name: Upload canonical CLI bundle from ubuntu-latest
-        if: matrix.os == 'ubuntu-latest'
+  canonical-cli-build:
+    name: canonical-cli-build (ubuntu-latest)
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+
+      - name: Install Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: moon update & build release bridges
+        run: |
+          moon update
+          moon build --target js --release
+
+      - name: Build moon_trace release bridge
+        working-directory: integration/moon_trace
+        run: moon build --target js --release
+
+      - name: Build openhands release bridge
+        working-directory: integration/openhands
+        run: moon build --target js --release
+
+      - name: Build canonical standalone CLI bundle
+        run: node scripts/build_cli_bundle.mjs
+
+      - name: Upload canonical CLI bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: trajectlint-cli-canonical
@@ -177,7 +207,7 @@ jobs:
 
   cli-bundle-node-matrix:
     name: cli-bundle (${{ matrix.os }}, node ${{ matrix.node }})
-    needs: check
+    needs: canonical-cli-build
     strategy:
       fail-fast: false
       matrix:
@@ -249,3 +279,12 @@ jobs:
 
       - name: moon test (native release)
         run: moon test --target native --release
+
+  release-gate:
+    name: release-gate (all platforms + native + 6x CLI matrix)
+    needs: [check, canonical-cli-build, cli-bundle-node-matrix, native-ubuntu]
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    steps:
+      - name: Confirm all required jobs succeeded
+        run: echo "All required CI jobs (check x3 OS incl. macOS, canonical-cli-build, cli-bundle x6, native-ubuntu) passed."
