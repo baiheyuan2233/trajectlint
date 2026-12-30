@@ -40,6 +40,16 @@ pub fn stream_feed(Int32, String) -> String
 
 pub fn stream_finish(Int32) -> String
 
+pub fn text_begin() -> StringBuilder
+
+pub fn text_end(StringBuilder) -> String
+
+pub fn text_length(String) -> Int32
+
+pub fn text_push(StringBuilder, Int32) -> Bool
+
+pub fn text_unit(String, Int32) -> Int32
+
 // Errors
 
 // Types and methods

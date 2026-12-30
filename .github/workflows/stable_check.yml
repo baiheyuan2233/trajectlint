@@ -60,6 +60,22 @@ jobs:
           moon build --target js --release
           moon run cmd/main --target js
 
+      - name: Build offline WasmGC lab and compare with JS core
+        run: |
+          moon build --target wasm-gc --release
+          node scripts/build_lab.mjs
+          node scripts/verify_lab.mjs
+
+      - name: Upload offline audit lab
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trajectlint-offline-lab
+          path: |
+            _build/lab/TrajectLint.html
+            _build/lab/LICENSE
+          if-no-files-found: error
+
       - name: Node CLI integration tests
         run: node --test cli.test.mjs
 

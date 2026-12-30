@@ -1,0 +1,77 @@
+// Portable binding. The input is raw JSONL, never JSON.parse/stringify before validation.
+export function createAudit(wasm) {
+  const api = new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports
+  function encode(text) {
+    const buf = api.text_begin()
+    for (const ch of text) {
+      const n = ch.codePointAt(0)
+      if ((n >= 0xd800 && n <= 0xdfff) || !api.text_push(buf, n)) throw Error('unicode')
+    }
+    return api.text_end(buf)
+  }
+  function decode(ref) {
+    let result = ''
+    for (let i = 0, n = api.text_length(ref); i < n; i++) {
+      result += String.fromCharCode(api.text_unit(ref, i))
+    }
+    return result
+  }
+  function report(ref) {
+    const data = decode(ref)
+    if (!data) throw Error('invalid')
+    return JSON.parse(data)
+  }
+  return {
+    strict: text => report(api.audit_publishable(encode(text))),
+    base: text => report(api.audit(encode(text))),
+    // Each reader owns one handle. Keep the BOM for the MoonBit parser.
+    async read(blob, progress = () => {}, chunkSize = 65536) {
+      if (!blob.size || blob.size > 16 * 1024 * 1024) throw Error('size')
+      if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) throw Error('chunk')
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+      const h = api.stream_begin_publishable()
+      let done = false, width = 0
+      try {
+        for (let start = 0; start < blob.size; start += chunkSize) {
+          const end = Math.min(blob.size, start + chunkSize)
+          const bytes = new Uint8Array(await blob.slice(start, end).arrayBuffer())
+          for (const b of bytes) {
+            width = b === 10 ? 0 : width + 1
+            if (width > 262144) throw Error('line')
+          }
+          const text = decoder.decode(bytes, {stream: end < blob.size})
+          if (text && api.text_length(api.stream_feed(h, encode(text)))) throw Error('invalid')
+          progress(end / blob.size)
+        }
+        const result = api.stream_finish(h)
+        done = true
+        return report(result)
+      } finally {
+        if (!done) api.stream_abort(h)
+      }
+    },
+  }
+}
+
+// Synthetic event clock in milliseconds. Only the delivery time is varied by the slider.
+export function example(at, variant = 'timing') {
+  const iso = ms => new Date(Date.UTC(2026, 11, 1) + ms).toISOString()
+  const calls = ['stock', 'price'].map((id, i) => ({
+    call_id: id, tool_name: id + '_lookup', url: 'https://shop.invalid/' + id,
+    started_at: iso(i ? 1500 : 500), finished_at: iso(i ? 3500 : 2000),
+    execution_mode: 'async', delivered_at: iso(i ? at : 2500),
+    status:'success', http_status:200,
+    content: i ? 'Synthetic price record for item 13. Current retail price is CNY 89, effective for this month.' :
+      'Synthetic inventory record for item 13. Available in warehouse A, with twelve units in stock.'
+  }))
+  const row = {id:'order_demo',overall_status:'success',unresolved_items:[],referenced_call_ids:['stock','price'],
+    turns:[
+      {turn_index:1,role:'user',timestamp:iso(0),content:'13 号商品有货吗？多少钱？'},
+      {turn_index:2,role:'assistant',timestamp:iso(6000),content:'有货，售价 89 元。',
+        citations:[{claim_id:'in_stock',call_ids:['stock'],role:'supporting'},
+          {claim_id:'sale_price',call_ids:[variant === 'missing' ? 'unknown' : 'price'],role:'supporting'}],
+        tool_calls:calls}
+    ]}
+  if (variant === 'email') row.turns[0].content += ' 请邮件回复 sample@trace.invalid'
+  return JSON.stringify(row)
+}

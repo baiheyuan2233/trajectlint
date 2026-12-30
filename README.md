@@ -9,11 +9,24 @@
 
 TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。
 
-## 首屏三命令对照（先严格发布门禁，显式区分基础入口）
+## 先试一次 · 不联网的证据时间线
+
+在 GitHub Actions 成功的构建中下载 `trajectlint-offline-lab` 并解压，或在仓库根目录执行以下命令。
+
+```sh
+moon build --target wasm-gc --release
+node scripts/build_lab.mjs
+```
+
+直接打开 `_build/lab/TrajectLint.html`。第 6 秒助手已经报价，第 8 秒价格才交付。将交付时间移到第 5 秒，再比较两种审计结果。还可以试试引用缺失、邮箱残留，或下载合成 JSONL 交给 CLI 复核。示例只改输入，所有裁决均来自编译后的 MoonBit 核心。
+
+「本地文件」只接受 TrajectLint UTF-8 JSONL，严格模式在独立 Worker 内分块读取，最大 16 MiB、每行 256 KiB、超时 30 秒。浏览器需支持 WasmGC 和本地 Blob Worker。页面无网络请求、无持久化，不负责脱敏写出。界面最多显示 50 项，下载的报告也受核心返回上限约束。供本地诊断使用，分发数据前仍需核对范围。页面本身由项目脚本生成，不在 Mooncakes 库包内。
+
+## 命令行对照
 
 > **重要口径提示**：基础 `node cli.mjs`（不带 `--provenance-strict`）**仅运行 `R00`–`R07` 隐私与轨迹级检查，不启用回答级因果证据追溯**，因此对跨轮未来证据会返回 `0 / GO`。**发布门禁请务必使用 `--provenance-strict` 或 `scripts/audit_unified.mjs`**。
 
-从独立 CLI 发行包 `_build/publish/trajectlint-cli-0.2.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过）解压后直接进入该目录运行（仓库根目录同样可直接运行）：
+从独立 CLI 发行包 `_build/publish/trajectlint-cli-0.2.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过）解压后进入该目录，将下列命令中的 `scripts/audit_unified.mjs` 替换为 `audit_unified.mjs`。以下命令按源码仓库路径展示，需先构建核心和适配器 JS 桥。
 
 ```sh
 # 1. [推荐发布门禁] 严格回答级证据追溯 -> 退出码 1 (HOLD, R08-FUTURE-EVIDENCE)

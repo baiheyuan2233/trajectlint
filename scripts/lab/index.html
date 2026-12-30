@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-__HASH__' 'wasm-unsafe-eval'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrajectLint · 证据时间线</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f6;color:#162e35;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main,header,footer{max-width:1080px;margin:auto;padding:0 28px}header,.row,nav,.brand,.tools{display:flex;align-items:center;gap:12px}header,.row{justify-content:space-between}
+header{height:82px}.brand{font:750 22px/1 system-ui;letter-spacing:-.6px}.logo{width:34px;height:34px;background:#153d41;color:#aaffda;display:grid;place-items:center;border-radius:10px}
+small,footer,.sub{font-size:13px;color:#51676b}button,a{font:inherit;color:inherit}button{cursor:pointer;background:white;border:1px solid #c7d3d4;border-radius:8px;padding:7px 14px}button:hover{border-color:#117667;background:#f3fffb}button:focus-visible,input:focus-visible{outline:3px solid #449eeb;outline-offset:4px}button:disabled{opacity:.5;cursor:wait}
+nav{gap:1px;background:#e2e9e9;border-radius:10px;padding:4px}nav button{font-size:14px;background:transparent;border:none;color:#465a5f}nav button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #2342;color:#142e34;font-weight:650}
+h1{margin:0;font-size:clamp(25px,3.2vw,36px);letter-spacing:-.8px;line-height:1.35}h2{margin:0;font-size:18px}p{margin:5px 0 0}.intro{margin:18px 0 22px}.intro p{color:#4d6267}
+.panel{background:white;border:1px solid #dae2e2;border-radius:16px;padding:24px 28px;box-shadow:0 3px 6px #153d4104}
+.tools{flex-wrap:wrap;gap:6px}.tools button{font-size:13px;padding:5px 10px}.tools button[aria-pressed=true],.primary{color:white;background:#164849;border-color:#164849}.primary:hover{background:#226263;color:white}
+.grid{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(295px,1fr);gap:16px;align-items:stretch}
+.eyebrow{font:650 12px/1.6 ui-monospace,Consolas,monospace;letter-spacing:1px;color:#526c71}
+[data-tone="GO"]{--ink:#076953;--paper:#e0f6ec}[data-tone="HOLD"]{--ink:#a13b16;--paper:#fff0e6}
+[data-tone="ERR"]{--ink:#9c243e;--paper:#fce9ed}
+.verdict{color:var(--ink);font:800 42px/1.3 system-ui;letter-spacing:-1px}
+.pill{background:var(--paper);color:var(--ink);border-radius:6px;font:700 14px/1.4 ui-monospace,monospace;padding:4px 9px}
+code,output,.num{font:600 14px/1.5 ui-monospace,Consolas,monospace}
+.summary{padding:16px;border-radius:10px;background:var(--paper);color:var(--ink);margin:12px 0;font-weight:550;overflow-wrap:anywhere}
+#result{display:flex;flex-direction:column}.grow{flex:1}.part{padding:13px 0;border-top:1px solid #e3eaea}
+#findings{max-height:218px;overflow:auto;overflow-wrap:anywhere}#findings code{font-size:12px}
+#findings small{display:block;overflow-wrap:anywhere}.dialog{background:#f4f7f7;border-radius:10px;margin:18px 0 22px;padding:13px 16px;display:grid;grid-template-columns:55px 1fr;row-gap:5px}
+.chart{position:relative;margin:38px 10px 24px 74px;background:linear-gradient(90deg,#e1e9e9 1px,transparent 1px) 0 0 / 20% 100%;border-right:1px solid #e1e9e9}
+.axis{position:absolute;top:-22px;left:-5px;right:-9px;font:12px ui-monospace,monospace;color:#607277}
+.lane{position:relative;height:53px;display:flex;align-items:center}
+.lane strong{font-size:14px;position:absolute;left:-74px}
+.track,.wait,.pin{position:absolute;background:#16816d;border-radius:4px;height:15px}
+.wait{border-radius:0;height:3px;background:var(--ink);opacity:.8}.pin{width:14px;height:14px;transform:translateX(-50%);border-radius:50%;background:var(--ink);box-shadow:0 0 0 4px var(--paper)}
+.deadline{position:absolute;left:60%;top:0;bottom:1px;border-left:2px dashed #304954}
+.deadline span{position:absolute;bottom:-20px;transform:translateX(-50%);white-space:nowrap;font-size:12px;font-weight:650}
+.legend{display:flex;justify-content:center;gap:18px;margin:28px 0 15px;color:#54666b;font-size:12px}.legend b{color:#16816d}
+.range{background:#f4f7f7;border-radius:10px;padding:13px 16px}.range output{color:var(--ink);font-size:18px}
+input[type=range]{width:100%;accent-color:#106e60;margin:12px 0 4px;cursor:ew-resize}
+.actions{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}.actions button{font-size:14px}
+#drop{padding:48px 18px;text-align:center;margin:22px 0;border:2px dashed #a9c1bf;border-radius:12px;background:#f6faf9}#drop.over{background:#dcf6eb}
+#drop p{margin:15px 0}progress{width:100%;accent-color:#16816d}footer{padding-top:20px;padding-bottom:30px}footer code{font-size:12px}#boot{padding:16px} [hidden]{display:none!important}
+@media(max-width:800px){.grid{grid-template-columns:1fr}header,main,footer{padding-left:16px;padding-right:16px}.panel{padding:18px}header{height:70px}#local{display:none}.intro{margin-top:10px}.tools{margin-top:8px}.wrap{flex-wrap:wrap}.brand{font-size:19px;gap:6px}nav button{padding:7px 9px}.chart{margin-left:63px}.lane strong{left:-63px;font-size:13px}.summary{margin:8px 0}}
+</style>
+<header>
+ <div class="brand"><span class="logo"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 7h18M3 16h7l3 3 8-8"/><circle cx="8" cy="7" r="2" fill="currentColor"/></svg></span>TrajectLint</div>
+ <nav aria-label="审计模式"><button id="lab" aria-pressed="true">证据实验</button><button id="fileMode" aria-pressed="false">本地文件</button></nav>
+ <small id="local">●　离线运行　/　MoonBit WasmGC</small>
+</header>
+<main>
+<div id="boot" role="status">正在加载本地 MoonBit 引擎。若长时间未显示，请用支持 WebAssembly GC 的新版浏览器打开。</div>
+<div id="app" hidden>
+ <div class="intro"><h1 id="title"></h1><p id="subtitle"></p></div>
+ <div class="grid">
+  <section class="panel" id="experiment">
+   <div class="row wrap"><h2>订单助手</h2><div class="tools" id="cases">
+    <button data-case="timing" aria-pressed="true">证据迟交</button><button data-case="missing" aria-pressed="false">引用缺失</button><button data-case="email" aria-pressed="false">邮箱残留</button>
+   </div></div>
+   <div class="dialog"><small>用户</small><span id="question"></span><small>助手</small><strong>有货，售价 89 元。</strong></div>
+   <div class="chart" role="img" id="timeline">
+    <div class="axis row"><span>0</span><span>2</span><span>4</span><span>6</span><span>8</span><span>10s</span></div>
+    <div class="deadline"><span>回答 · 6s</span></div>
+    <div class="lane" data-tone="GO"><strong>查库存</strong><i class="track" style="left:5%;width:15%"></i><i class="wait" style="left:20%;width:5%"></i><i class="pin" style="left:25%"></i></div>
+    <div class="lane" id="price"><strong>查价格</strong><i class="track" style="left:15%;width:20%"></i><i class="wait" id="lag" style="left:35%"></i><i class="pin" id="dot"></i></div>
+   </div>
+   <div class="legend"><span><b>▬</b> 工具执行</span><span>─ 等待交付</span><span>● 结果到手</span></div>
+   <div class="range" id="range"><div class="row"><label for="at">价格结果交付时间</label><output for="at" id="seconds"></output></div>
+    <input id="at" type="range" min="3500" max="10000" step="100" value="8000">
+    <div class="row"><small>3.5 秒 · 工具完成</small><small>10 秒</small></div>
+   </div>
+   <div class="actions"><button class="primary" id="fix">提前交付</button><button id="equal">与回答同时</button><button id="sample">下载样本 JSONL</button></div>
+  </section>
+  <section id="files" class="panel" hidden>
+   <h2>TrajectLint JSONL</h2>
+   <div id="drop"><button id="choose" class="primary">选择本地文件</button><p>或将一个 JSONL 文件拖到这里</p><small>UTF-8 · 上限 16 MiB · 单行不超过 256 KiB</small></div>
+   <p id="status" role="status"></p><progress id="progress" max="1" hidden></progress>
+   <div class="actions"><button id="reset">取消并清空</button><button id="trial">下载练习文件</button></div>
+   <p class="sub">文件在本机的独立线程中分块扫描。只展示规则、位置与汇总，不展示文件名或原文。超过限制时请改用 CLI。暂不接收 Moon Trace 或 OpenHands 格式。</p>
+  </section>
+  <section id="result" class="panel" aria-live="polite" aria-atomic="true"></section>
+ </div>
+</div>
+</main>
+<footer>严格检查回答引用的存在性与交付顺序。GO 仅表示通过当前规则，不能证明答案属实或隐私已彻底清除。<br><code>__VERSION__　·　__COMMIT__　·　Apache-2.0</code>　演示数据为合成样本。</footer>
+<script>__CODE__</script>
+</html>
