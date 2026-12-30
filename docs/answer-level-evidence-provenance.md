@@ -291,6 +291,16 @@ pub(all) struct ProvenanceConfig {
   - 拒绝非 `assistant` 轮次携带非空 `citations` 或 `cited_call_ids`（空 `[]` 允许）；
   - 保留 `verified_citations` 按原始引用边计数（如 `["call_1","call_1"]` 计 4 边，不等同去重唯一证据 ID），并在 README 显式说明。
 
+### 5.8 引用边策略、重复键检测前提与配对端隐私分离（响应 `review-e41f511` Stage A）
+
+- **原始引用边 vs 唯一证据 ID 明确策略**：
+  - `repeatedReference`（如 `call_ids: ["call_1", "call_1"]`）：按**原始引用边**分别校验与计数，避免静默折叠掩盖重复声明；不等同多份独立证据。
+  - `doubleForm`（同一轮同时填写 `citations` 与 `cited_call_ids`）：两者各自的引用边均参与校验与计数（示例中计 `4` 边），下游统计独立证据时应按 `(call_id)` 去重。
+  - `sameClaim`（不同轮次复用相同 `claim_id`）：允许跨轮修订或补充引用同一主张，每条边仍须独立满足可用时间约束。
+  - `emptyClaim`（`claim_id: ""`）：合法可选元数据，不影响时间与引用目标校验。
+- **原始 JSON 重复键检测前提**：`check_no_duplicate_json_keys` 必须在反序列化为 `Map`/`Object` **之前**针对原始 UTF-8/JSON 字节执行（现已覆盖核心库 Full/B1/B2、Moon Trace、配对两端与 OpenHands，且强制剥离可选开头 BOM 与 `128` 层嵌套上限）；已解析的对象在语义上无法还原原始重复键。
+- **配对审计（`audit_moon_trace_paired` / `audit_unified.mjs --sidecar`）可发布性分离**：显式分别输出 `source_publishable`、`sidecar_structure_verdict`、`sidecar_privacy_verdict`、`sidecar_publishable` 与 `pairing_verdict`；仅当三侧全部满足时组合 `publishable` 才为 `true`。任何 sidecar 未知扩展字段与重复键一律 `ERR / 2`（零回显），sidecar 敏感值（如 `claim_id` 含邮箱）一律 `HOLD / 1`（零回显）。
+
 ---
 
 ## 6. 隐私与零回显不变量

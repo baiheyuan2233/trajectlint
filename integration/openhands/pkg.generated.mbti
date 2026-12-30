@@ -47,6 +47,7 @@ pub(all) struct OpenHandsReport {
   skipped_context : Int32
   rows_skipped_large : Int32
   unknown_extension_fields : Int32
+  dup_key_rows : Int32
   suspected_encoded_not_decoded : Int32
   uncertain_boundaries : Int32
   utf8_bytes_scanned : Int32

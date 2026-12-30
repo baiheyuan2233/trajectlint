@@ -232,22 +232,24 @@ fn ObjKeySet::insert(self : ObjKeySet, key : String) -> Bool {
 /// `citations`, `cited_call_ids`, `turns`, `tool_calls`, `call_id`, and all other keys.
 /// Distinct objects sharing the same key name and JSON text inside string values are allowed.
 pub fn check_no_duplicate_json_keys(raw : String) -> Result[Unit, String] {
-  let n = raw.length()
+  let clean = strip_bom(raw)
+  let n = clean.length()
   // Stack entries: Some(ObjKeySet) for objects, None for arrays
   let stack : Array[ObjKeySet?] = []
+  let max_depth = 128
   let mut i = 0
   while i < n {
-    let cu = raw.code_unit_at(i).to_int()
+    let cu = clean.code_unit_at(i).to_int()
     if cu == 34 {
       // '"'
-      let (end_q, has_esc) = scan_json_str_bounds(raw, i)
+      let (end_q, has_esc) = scan_json_str_bounds(clean, i)
       if end_q < 0 {
         return Err("unterminated JSON string")
       }
-      let after_ws = skip_ws_cu(raw, end_q + 1)
-      if after_ws < n && raw.code_unit_at(after_ws).to_int() == 58 {
+      let after_ws = skip_ws_cu(clean, end_q + 1)
+      if after_ws < n && clean.code_unit_at(after_ws).to_int() == 58 {
         // ':' -> object key!
-        let key = decode_json_str_span(raw, i, end_q, has_esc)
+        let key = decode_json_str_span(clean, i, end_q, has_esc)
         if stack.length() > 0 {
           match stack[stack.length() - 1] {
             Some(seen) =>
@@ -264,9 +266,15 @@ pub fn check_no_duplicate_json_keys(raw : String) -> Result[Unit, String] {
       continue
     } else if cu == 123 {
       // '{'
+      if stack.length() >= max_depth {
+        return Err("JSON nesting depth exceeds limit")
+      }
       stack.push(Some(ObjKeySet::new()))
     } else if cu == 91 {
       // '['
+      if stack.length() >= max_depth {
+        return Err("JSON nesting depth exceeds limit")
+      }
       stack.push(None)
     } else if cu == 125 || cu == 93 {
       // '}' or ']'
@@ -927,4 +935,18 @@ test "check_no_duplicate_json_keys rejects call_ids, content, id, tool_name, htt
   }
   assert_true(check_no_duplicate_json_keys(big + "\"k0\":99}") is Err(_))
   assert_true(check_no_duplicate_json_keys(big + "\"k99\":99}") is Ok(_))
+  // BOM prefix + CRLF whitespace + depth > 128 limit
+  assert_true(
+    check_no_duplicate_json_keys("\u{feff}{\"a\":1,\r\n\"b\":[{\"a\":2}]}")
+    is Ok(_),
+  )
+  let mut deep = ""
+  for _d = 0; _d < 130; _d = _d + 1 {
+    deep = deep + "{\"a\":"
+  }
+  deep = deep + "1"
+  for _d = 0; _d < 130; _d = _d + 1 {
+    deep = deep + "}"
+  }
+  assert_true(check_no_duplicate_json_keys(deep) is Err(_))
 }

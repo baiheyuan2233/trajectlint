@@ -134,8 +134,13 @@ pub(all) struct MoonTraceBatchReport {
 ///|
 pub(all) struct PairedAuditReport {
   verdict : String // "GO" | "HOLD"
+  publishable : Bool
   source_structure_verdict : String // "GO" | "HOLD"
   source_privacy_verdict : String // "GO" | "HOLD"
+  source_publishable : Bool
+  sidecar_structure_verdict : String // "GO" | "HOLD"
+  sidecar_privacy_verdict : String // "GO" | "HOLD"
+  sidecar_publishable : Bool
   pairing_verdict : String // "GO" | "HOLD"
   content_verified : Bool
   verified_citations : Int32
@@ -144,6 +149,66 @@ pub(all) struct PairedAuditReport {
   total_citations : Int32
   bound_trace_idx : Int32
   findings : Array[MoonTraceFinding]
+}
+
+///|
+fn strip_bom_local(s : String) -> String {
+  if s.length() > 0 && s.code_unit_at(0).to_int() == 0xFEFF {
+    s.clamped_view(start=1).to_owned()
+  } else {
+    s
+  }
+}
+
+///|
+fn is_allowed_sidecar_root_key(k : String) -> Bool {
+  k == "trace_id" || k == "turns" || k == "span_bindings"
+}
+
+///|
+fn is_allowed_sidecar_turn_key(k : String) -> Bool {
+  k == "role" ||
+  k == "turn_index" ||
+  k == "timestamp" ||
+  k == "citations" ||
+  k == "cited_call_ids" ||
+  k == "content"
+}
+
+///|
+fn is_allowed_sidecar_cit_key(k : String) -> Bool {
+  k == "claim_id" || k == "span_ids" || k == "call_ids" || k == "role"
+}
+
+///|
+fn is_allowed_sidecar_binding_key(k : String) -> Bool {
+  k == "span_id" ||
+  k == "expected_tool_name" ||
+  k == "expected_end_time_ms" ||
+  k == "delivered_at" ||
+  k == "allow_empty_output" ||
+  k == "expected_output_fingerprint"
+}
+
+///|
+fn new_empty_privacy_stats() -> MoonTracePrivacyStats {
+  {
+    strings_scanned: 0,
+    utf8_bytes_scanned: 0,
+    skipped_utf8_bytes: 0,
+    ip_leaks: 0,
+    email_leaks: 0,
+    example_emails_observed: 0,
+    path_leaks: 0,
+    secret_leaks: 0,
+    uncertain_redactions: 0,
+    by_field_ip: Map([]),
+    by_field_email: Map([]),
+    by_field_example_email: Map([]),
+    by_field_path: Map([]),
+    by_field_secret: Map([]),
+    skipped_fields: Map([]),
+  }
 }
 
 ///|
@@ -694,9 +759,17 @@ pub fn parse_moon_trace_line(
   line : String,
   trace_idx : Int32,
 ) -> Result[MoonTraceRecord, String] {
-  let dup_keys = count_duplicate_span_keys(line)
-  let root_json = @json.parse(line) catch {
-    e => return Err("invalid JSON: " + e.to_string())
+  let clean = strip_bom_local(line)
+  let dup_keys = count_duplicate_span_keys(clean)
+  if dup_keys == 0 {
+    match @tl.check_no_duplicate_json_keys(clean) {
+      Ok(_) => ()
+      Err(_) =>
+        return Err("structural_error: duplicate or invalid JSON key in trace")
+    }
+  }
+  let root_json = @json.parse(clean) catch {
+    _ => return Err("structural_error: invalid JSON in trace")
   }
   let obj = match root_json {
     Object(m) => m
@@ -1529,14 +1602,42 @@ pub fn audit_moon_trace_with_sidecar(
   trace_jsonl : String,
   sidecar_json : String,
 ) -> Result[PairedAuditReport, String] {
-  let src_audit = match audit_moon_trace_jsonl(trace_jsonl) {
+  let clean_trace_jsonl = strip_bom_local(trace_jsonl)
+  let clean_sidecar_json = strip_bom_local(sidecar_json)
+  // Pre-parse raw all-key duplicate & nesting depth checks on BOTH trace lines and sidecar.
+  // Guarantees ZERO fallback to Map deduplication and ZERO raw key/value echo in errors.
+  let raw_lines = clean_trace_jsonl.split("\n").collect()
+  for li = 0; li < raw_lines.length(); li = li + 1 {
+    let raw = raw_lines[li].to_owned().trim().to_owned()
+    if raw == "" {
+      continue
+    }
+    match @tl.check_no_duplicate_json_keys(raw) {
+      Ok(_) => ()
+      Err(_) =>
+        return Err(
+          "structural_error: duplicate JSON key or depth violation in trace line " +
+          (li + 1).to_string(),
+        )
+    }
+  }
+  match @tl.check_no_duplicate_json_keys(clean_sidecar_json) {
+    Ok(_) => ()
+    Err(_) =>
+      return Err(
+        "structural_error: duplicate JSON key or depth violation in sidecar",
+      )
+  }
+
+  let src_audit = match audit_moon_trace_jsonl(clean_trace_jsonl) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
   let src_struct_v = src_audit.structure_verdict
   let src_priv_v = src_audit.privacy_verdict
+  let src_publishable = src_audit.publishable
 
-  let lines = trace_jsonl.split("\n").collect()
+  let lines = clean_trace_jsonl.split("\n").collect()
   let traces : Array[MoonTraceRecord] = []
   let trace_counts : Map[String, Int32] = Map([])
   for li = 0; li < lines.length(); li = li + 1 {
@@ -1551,24 +1652,34 @@ pub fn audit_moon_trace_with_sidecar(
     inc_map(trace_counts, rec.id)
     traces.push(rec)
   }
-  let sc_json = @json.parse(sidecar_json) catch {
-    e => return Err("invalid sidecar JSON: " + e.to_string())
+  let sc_json = @json.parse(clean_sidecar_json) catch {
+    _ => return Err("structural_error: invalid sidecar JSON")
   }
   let sc_obj = match sc_json {
     Object(m) => m
-    _ => return Err("sidecar must be a JSON object")
+    _ => return Err("structural_error: sidecar must be a JSON object")
+  }
+  // Strict sidecar root allowlist (zero echo of unknown key names/values -> CLI exit 2)
+  for sk, _ in sc_obj {
+    if !is_allowed_sidecar_root_key(sk) {
+      return Err("structural_error: unknown field in sidecar root")
+    }
   }
   let want_trace_id = match sc_obj.get("trace_id") {
     Some(String(s)) =>
       if s.trim().to_owned() == "" {
-        return Err("sidecar trace_id must be non-blank")
+        return Err("structural_error: sidecar trace_id must be non-blank")
       } else {
         s
       }
-    _ => return Err("sidecar missing string trace_id")
+    _ => return Err("structural_error: sidecar missing string trace_id")
   }
 
   let findings : Array[MoonTraceFinding] = []
+  let sc_priv = new_empty_privacy_stats()
+  scan_string_for_privacy(
+    sc_priv, findings, 0, "sidecar.trace_id", "sidecar_id", want_trace_id,
+  )
   let mut verified = 0
   let mut failed = 0
   let mut unverifiable = 0
@@ -1598,10 +1709,24 @@ pub fn audit_moon_trace_with_sidecar(
       location: "sidecar.trace_id",
       message: "Sidecar trace_id does not match any trace in provided Moon Trace input",
     })
+    let sc_priv_v = if sc_priv.ip_leaks > 0 ||
+      sc_priv.email_leaks > 0 ||
+      sc_priv.path_leaks > 0 ||
+      sc_priv.secret_leaks > 0 ||
+      sc_priv.uncertain_redactions > 0 {
+      "HOLD"
+    } else {
+      "GO"
+    }
     return Ok({
       verdict: "HOLD",
+      publishable: false,
       source_structure_verdict: src_struct_v,
       source_privacy_verdict: src_priv_v,
+      source_publishable: src_publishable,
+      sidecar_structure_verdict: "GO",
+      sidecar_privacy_verdict: sc_priv_v,
+      sidecar_publishable: false,
       pairing_verdict: "HOLD",
       content_verified: false,
       verified_citations: 0,
@@ -1620,10 +1745,24 @@ pub fn audit_moon_trace_with_sidecar(
       location: "sidecar.trace_id",
       message: "Duplicate trace.id in Moon Trace input makes sidecar binding ambiguous",
     })
+    let sc_priv_v = if sc_priv.ip_leaks > 0 ||
+      sc_priv.email_leaks > 0 ||
+      sc_priv.path_leaks > 0 ||
+      sc_priv.secret_leaks > 0 ||
+      sc_priv.uncertain_redactions > 0 {
+      "HOLD"
+    } else {
+      "GO"
+    }
     return Ok({
       verdict: "HOLD",
+      publishable: false,
       source_structure_verdict: src_struct_v,
       source_privacy_verdict: src_priv_v,
+      source_publishable: src_publishable,
+      sidecar_structure_verdict: "GO",
+      sidecar_privacy_verdict: sc_priv_v,
+      sidecar_publishable: false,
       pairing_verdict: "HOLD",
       content_verified: false,
       verified_citations: 0,
@@ -1686,9 +1825,24 @@ pub fn audit_moon_trace_with_sidecar(
             continue
           }
         }
+        for bk, _ in bo {
+          if !is_allowed_sidecar_binding_key(bk) {
+            return Err("structural_error: unknown field in sidecar " + bloc)
+          }
+        }
         let sid = match bo.get("span_id") {
           Some(String(s)) => s.trim().to_owned()
           _ => ""
+        }
+        if sid != "" {
+          scan_string_for_privacy(
+            sc_priv,
+            findings,
+            bound.trace_idx,
+            "sidecar." + bloc + ".span_id",
+            "sidecar_id",
+            sid,
+          )
         }
         if sid == "" {
           findings.push({
@@ -1724,6 +1878,14 @@ pub fn audit_moon_trace_with_sidecar(
               })
               None
             } else {
+              scan_string_for_privacy(
+                sc_priv,
+                findings,
+                bound.trace_idx,
+                "sidecar." + bloc + ".expected_tool_name",
+                "sidecar_id",
+                tn,
+              )
               Some(tn)
             }
           Some(_) => {
@@ -1804,6 +1966,14 @@ pub fn audit_moon_trace_with_sidecar(
               entry_invalid = true
               None
             } else {
+              scan_string_for_privacy(
+                sc_priv,
+                findings,
+                bound.trace_idx,
+                "sidecar." + bloc + ".expected_output_fingerprint",
+                "sidecar_id",
+                fp,
+              )
               Some(fp)
             }
           Some(_) => {
@@ -1877,6 +2047,67 @@ pub fn audit_moon_trace_with_sidecar(
         continue
       }
     }
+    for tk, _ in to {
+      if !is_allowed_sidecar_turn_key(tk) {
+        return Err("structural_error: unknown field in sidecar " + tloc)
+      }
+    }
+    match to.get("content") {
+      Some(String(tc)) =>
+        scan_string_for_privacy(
+          sc_priv,
+          findings,
+          bound.trace_idx,
+          "sidecar." + tloc + ".content",
+          "sidecar_content",
+          tc,
+        )
+      Some(v) =>
+        scan_json_value_for_privacy(
+          sc_priv,
+          findings,
+          bound.trace_idx,
+          "sidecar." + tloc + ".content",
+          "sidecar_content",
+          v,
+          false,
+        )
+      None => ()
+    }
+    match to.get("timestamp") {
+      Some(String(ts_raw)) =>
+        scan_string_for_privacy(
+          sc_priv,
+          findings,
+          bound.trace_idx,
+          "sidecar." + tloc + ".timestamp",
+          "sidecar_id",
+          ts_raw,
+        )
+      _ => ()
+    }
+    match to.get("cited_call_ids") {
+      Some(Array(cid_arr)) =>
+        for cci = 0; cci < cid_arr.length(); cci = cci + 1 {
+          match cid_arr[cci] {
+            String(cs) =>
+              scan_string_for_privacy(
+                sc_priv,
+                findings,
+                bound.trace_idx,
+                "sidecar." +
+                tloc +
+                ".cited_call_ids[" +
+                (cci + 1).to_string() +
+                "]",
+                "sidecar_id",
+                cs,
+              )
+            _ => ()
+          }
+        }
+      _ => ()
+    }
     let role = match to.get("role") {
       Some(String(s)) => s
       _ => ""
@@ -1946,6 +2177,49 @@ pub fn audit_moon_trace_with_sidecar(
           continue
         }
       }
+      for ck, _ in co {
+        if !is_allowed_sidecar_cit_key(ck) {
+          return Err("structural_error: unknown field in sidecar " + cit_loc)
+        }
+      }
+      match co.get("claim_id") {
+        Some(String(cid_val)) =>
+          scan_string_for_privacy(
+            sc_priv,
+            findings,
+            bound.trace_idx,
+            "sidecar." + cit_loc + ".claim_id",
+            "sidecar_id",
+            cid_val,
+          )
+        Some(_) =>
+          return Err(
+            "structural_error: invalid claim_id type in sidecar " + cit_loc,
+          )
+        None => ()
+      }
+      match co.get("call_ids") {
+        Some(Array(cid_arr)) =>
+          for cci = 0; cci < cid_arr.length(); cci = cci + 1 {
+            match cid_arr[cci] {
+              String(cs) =>
+                scan_string_for_privacy(
+                  sc_priv,
+                  findings,
+                  bound.trace_idx,
+                  "sidecar." +
+                  cit_loc +
+                  ".call_ids[" +
+                  (cci + 1).to_string() +
+                  "]",
+                  "sidecar_id",
+                  cs,
+                )
+              _ => ()
+            }
+          }
+        _ => ()
+      }
       let mut cit_role_norm = "supporting"
       let mut cit_role_invalid = false
       match co.get("role") {
@@ -2004,6 +2278,16 @@ pub fn audit_moon_trace_with_sidecar(
         let target_sid = match span_ids[si] {
           String(s) => s.trim().to_owned()
           _ => ""
+        }
+        if target_sid != "" {
+          scan_string_for_privacy(
+            sc_priv,
+            findings,
+            bound.trace_idx,
+            "sidecar." + cloc,
+            "sidecar_id",
+            target_sid,
+          )
         }
         if target_sid == "" || !span_by_id.contains(target_sid) {
           failed = failed + 1
@@ -2235,6 +2519,15 @@ pub fn audit_moon_trace_with_sidecar(
     })
   }
 
+  let sc_priv_v = if sc_priv.ip_leaks > 0 ||
+    sc_priv.email_leaks > 0 ||
+    sc_priv.path_leaks > 0 ||
+    sc_priv.secret_leaks > 0 ||
+    sc_priv.uncertain_redactions > 0 {
+    "HOLD"
+  } else {
+    "GO"
+  }
   let mut has_pairing_p0 = false
   for i = 0; i < findings.length(); i = i + 1 {
     if findings[i].severity == "P0" &&
@@ -2244,15 +2537,18 @@ pub fn audit_moon_trace_with_sidecar(
     }
   }
   let pairing_v = if has_pairing_p0 || verified == 0 { "HOLD" } else { "GO" }
-  let overall_v = if src_struct_v == "GO" && pairing_v == "GO" {
-    "GO"
-  } else {
-    "HOLD"
-  }
+  let sc_publishable = sc_priv_v == "GO" && pairing_v == "GO"
+  let overall_publishable = src_publishable && sc_publishable
+  let overall_v = if overall_publishable { "GO" } else { "HOLD" }
   Ok({
     verdict: overall_v,
+    publishable: overall_publishable,
     source_structure_verdict: src_struct_v,
     source_privacy_verdict: src_priv_v,
+    source_publishable: src_publishable,
+    sidecar_structure_verdict: "GO",
+    sidecar_privacy_verdict: sc_priv_v,
+    sidecar_publishable: sc_publishable,
     pairing_verdict: pairing_v,
     content_verified: saw_content_fp && content_verified_all,
     verified_citations: verified,
@@ -2339,11 +2635,21 @@ fn render_findings_json(findings : Array[MoonTraceFinding]) -> String {
 pub fn render_paired_report_json(rep : PairedAuditReport) -> String {
   "{\"verdict\":\"" +
   rep.verdict +
-  "\",\"source_structure_verdict\":\"" +
+  "\",\"publishable\":" +
+  (if rep.publishable { "true" } else { "false" }) +
+  ",\"source_structure_verdict\":\"" +
   rep.source_structure_verdict +
   "\",\"source_privacy_verdict\":\"" +
   rep.source_privacy_verdict +
-  "\",\"pairing_verdict\":\"" +
+  "\",\"source_publishable\":" +
+  (if rep.source_publishable { "true" } else { "false" }) +
+  ",\"sidecar_structure_verdict\":\"" +
+  rep.sidecar_structure_verdict +
+  "\",\"sidecar_privacy_verdict\":\"" +
+  rep.sidecar_privacy_verdict +
+  "\",\"sidecar_publishable\":" +
+  (if rep.sidecar_publishable { "true" } else { "false" }) +
+  ",\"pairing_verdict\":\"" +
   rep.pairing_verdict +
   "\",\"content_verified\":" +
   (if rep.content_verified { "true" } else { "false" }) +

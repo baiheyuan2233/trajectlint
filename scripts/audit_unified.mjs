@@ -109,8 +109,10 @@ try {
       const mt = JSON.parse(mtOut)
       const pair = JSON.parse(pairOut)
       const sourcePublishable = Boolean(mt.publishable)
-      const pairingPass = pair.verdict === 'GO'
-      const publishable = sourcePublishable && pairingPass
+      const sidecarPublishable = Boolean(pair.sidecar_publishable)
+      const pairingOnlyVerdict = pair.pairing_verdict ?? pair.verdict
+      const pairingPass = pairingOnlyVerdict === 'GO'
+      const publishable = sourcePublishable && sidecarPublishable && pairingPass
       const overallVerdict = publishable ? 'GO' : 'HOLD'
       report = {
         format: 'moon_trace_paired',
@@ -120,8 +122,11 @@ try {
         source_structure_verdict: mt.structure_verdict,
         source_privacy_verdict: mt.privacy_verdict,
         source_publishable: sourcePublishable,
-        pairing_verdict: pair.pairing_verdict ?? pair.verdict,
-        pairing_only_verdict: pair.verdict,
+        sidecar_structure_verdict: pair.sidecar_structure_verdict ?? 'unknown',
+        sidecar_privacy_verdict: pair.sidecar_privacy_verdict ?? 'unknown',
+        sidecar_publishable: sidecarPublishable,
+        pairing_verdict: pairingOnlyVerdict,
+        pairing_only_verdict: pairingOnlyVerdict,
         content_verified: Boolean(pair.content_verified),
         source_trace: {
           structure_verdict: mt.structure_verdict,
@@ -130,6 +135,11 @@ try {
           coverage: mt.coverage,
           privacy: mt.privacy,
           findings: mt.findings ?? [],
+        },
+        sidecar: {
+          structure_verdict: pair.sidecar_structure_verdict ?? 'unknown',
+          privacy_verdict: pair.sidecar_privacy_verdict ?? 'unknown',
+          publishable: sidecarPublishable,
         },
         pairing: {
           verdict: pair.verdict,
@@ -158,6 +168,7 @@ try {
     const out = audit_openhands_jsonl(raw, 6291456)
     if (!out) throw new Error('openhands rejected input')
     report = {format, action: 'read_only_audit', ...JSON.parse(out)}
+    if (report.dup_key_rows > 0) throw new Error('openhands duplicate JSON key rejected')
     exitCode = (report.privacy_verdict === 'GO' && !report.incomplete) ? 0 : 1
   } else {
     throw new Error(`unsupported format: ${format}`)

@@ -53,6 +53,7 @@ pub(all) struct OpenHandsReport {
   skipped_context : Int32
   rows_skipped_large : Int32
   unknown_extension_fields : Int32
+  dup_key_rows : Int32
   suspected_encoded_not_decoded : Int32
   uncertain_boundaries : Int32
   utf8_bytes_scanned : Int32
@@ -331,21 +332,33 @@ pub fn audit_openhands(
   input : String,
   max_field_bytes : Int32,
 ) -> Result[OpenHandsReport, String] {
-  let trimmed = input.trim().to_owned()
+  let clean_input = if input.length() > 0 &&
+    input.code_unit_at(0).to_int() == 0xFEFF {
+    input.clamped_view(start=1).to_owned()
+  } else {
+    input
+  }
+  let trimmed = clean_input.trim().to_owned()
   let rows_json : Array[Json] = []
+  let mut dup_key_rows = 0
   if trimmed == "" {
     return Err("empty OpenHands input")
   }
   if trimmed.has_prefix("[") {
-    let parsed = @json.parse(trimmed) catch {
-      e => return Err("invalid JSON array: " + e.to_string())
-    }
-    match parsed {
-      Array(arr) =>
-        for i = 0; i < arr.length(); i = i + 1 {
-          rows_json.push(arr[i])
+    match @tl.check_no_duplicate_json_keys(trimmed) {
+      Ok(_) => {
+        let parsed = @json.parse(trimmed) catch {
+          _ => return Err("invalid JSON array")
         }
-      _ => return Err("expected JSON array")
+        match parsed {
+          Array(arr) =>
+            for i = 0; i < arr.length(); i = i + 1 {
+              rows_json.push(arr[i])
+            }
+          _ => return Err("expected JSON array")
+        }
+      }
+      Err(_) => dup_key_rows = 1
     }
   } else {
     for line in trimmed.split("\n") {
@@ -353,10 +366,15 @@ pub fn audit_openhands(
       if l == "" {
         continue
       }
-      let parsed = @json.parse(l) catch {
-        e => return Err("invalid JSON line: " + e.to_string())
+      match @tl.check_no_duplicate_json_keys(l) {
+        Ok(_) => {
+          let parsed = @json.parse(l) catch {
+            _ => return Err("invalid JSON line")
+          }
+          rows_json.push(parsed)
+        }
+        Err(_) => dup_key_rows = dup_key_rows + 1
       }
-      rows_json.push(parsed)
     }
   }
 
@@ -537,14 +555,17 @@ pub fn audit_openhands(
     extras_stats.non_idempotent +
     unknown_stats.non_idempotent
 
-  let unauditable = events == 0 ||
+  let unauditable = (events == 0 && dup_key_rows == 0) ||
+    (rows_json.length() == 0 && dup_key_rows > 0) ||
     (
       nonempty == 0 &&
       unknown_extension_fields == 0 &&
       key_name_hits == 0 &&
-      kv_secret_hits == 0
+      kv_secret_hits == 0 &&
+      dup_key_rows == 0
     )
   let incomplete = unauditable ||
+    dup_key_rows > 0 ||
     skipped_large > 0 ||
     skipped_context > 0 ||
     uncertain > 0 ||
@@ -586,6 +607,7 @@ pub fn audit_openhands(
     skipped_context,
     rows_skipped_large,
     unknown_extension_fields,
+    dup_key_rows,
     suspected_encoded_not_decoded: suspected_encoded,
     uncertain_boundaries: uncertain,
     utf8_bytes_scanned: bytes_scanned,
@@ -677,6 +699,8 @@ pub fn render_openhands_json(r : OpenHandsReport) -> String {
   r.rows_skipped_large.to_string() +
   ",\"unknown_extension_fields\":" +
   r.unknown_extension_fields.to_string() +
+  ",\"dup_key_rows\":" +
+  r.dup_key_rows.to_string() +
   ",\"suspected_encoded_not_decoded\":" +
   r.suspected_encoded_not_decoded.to_string() +
   ",\"uncertain_boundaries\":" +

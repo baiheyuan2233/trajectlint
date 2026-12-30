@@ -126,8 +126,13 @@ pub(all) struct MoonTraceSpan {
 
 pub(all) struct PairedAuditReport {
   verdict : String
+  publishable : Bool
   source_structure_verdict : String
   source_privacy_verdict : String
+  source_publishable : Bool
+  sidecar_structure_verdict : String
+  sidecar_privacy_verdict : String
+  sidecar_publishable : Bool
   pairing_verdict : String
   content_verified : Bool
   verified_citations : Int32
