@@ -1,6 +1,6 @@
 import {spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 
@@ -37,27 +37,70 @@ function runCmd(cmd, cmdArgs, cwd = '.') {
 }
 
 if (registrySmoke) {
-  // Post-publish opt-in smoke test (NO moon.work, clean registry install).
+  // Post-publish opt-in smoke test (NO moon.work, clean registry install + real compile & run).
   const moonBin = (process.platform === 'win32' && existsSync(`${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`))
     ? `${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`
     : 'moon'
+  const smokeSrc = readFileSync(resolve('examples/registry_smoke_consumer/main.mbt'), 'utf8')
   const base = mkdtempSync(join(tmpdir(), 'tl-registry-smoke-'))
   try {
     runCmd(moonBin, ['new', 'smoke_app'], base)
     const appDir = join(base, 'smoke_app')
     runCmd(moonBin, ['add', `baiheyuan2233/trajectlint@${version}`], appDir)
+    writeFileSync(join(appDir, 'moon.pkg'), 'import {\n  "baiheyuan2233/trajectlint" @tl,\n}\n\npkgtype(kind: "executable")\n', 'utf8')
+    writeFileSync(join(appDir, 'main.mbt'), smokeSrc, 'utf8')
     runCmd(moonBin, ['check', '--deny-warn'], appDir)
+    const outJs = runCmd(moonBin, ['run', '--target', 'js', '.'], appDir)
+    const outWasm = runCmd(moonBin, ['run', '--target', 'wasm-gc', '.'], appDir)
+    if (!outJs.includes('REGISTRY_SMOKE_CONSUMER_OK GO,HOLD,ERR') || !outWasm.includes('REGISTRY_SMOKE_CONSUMER_OK GO,HOLD,ERR')) {
+      throw new Error('registry smoke consumer did not report expected GO,HOLD,ERR')
+    }
     console.log(JSON.stringify({
       ok: true,
       mode: 'registry_smoke',
       package: `baiheyuan2233/trajectlint@${version}`,
       isolated_no_moon_work: true,
+      targets: ['js', 'wasm-gc'],
       registry_install: 'passed',
     }, null, 2))
   } finally {
     rmSync(base, {recursive: true, force: true})
   }
   process.exit(0)
+}
+
+function runOfflineSmokeConsumer(libZipPath, ver) {
+  const moonBin = (process.platform === 'win32' && existsSync(`${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`))
+    ? `${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`
+    : 'moon'
+  const smokeSrc = readFileSync(resolve('examples/registry_smoke_consumer/main.mbt'), 'utf8')
+  const base = mkdtempSync(join(tmpdir(), 'tl-offline-smoke-'))
+  try {
+    const libDir = join(base, 'tl_lib')
+    const appDir = join(base, 'app')
+    mkdirSync(libDir, {recursive: true})
+    mkdirSync(appDir, {recursive: true})
+    let ex = spawnSync('python3', ['-m', 'zipfile', '-e', libZipPath, libDir], {encoding: 'utf8'})
+    if (ex.error || ex.status !== 0) ex = spawnSync('python', ['-m', 'zipfile', '-e', libZipPath, libDir], {encoding: 'utf8'})
+    if (ex.status !== 0) throw new Error(`unzip failed: ${ex.stderr}`)
+    writeFileSync(join(base, 'moon.work'), 'members = [\n  "./tl_lib",\n  "./app",\n]\n', 'utf8')
+    writeFileSync(join(appDir, 'moon.mod'), `name = "demo/registry_smoke_consumer"\n\nversion = "0.1.0"\n\nimport {\n  "baiheyuan2233/trajectlint@${ver}",\n}\n`, 'utf8')
+    writeFileSync(join(appDir, 'moon.pkg'), 'import {\n  "baiheyuan2233/trajectlint" @tl,\n}\n\npkgtype(kind: "executable")\n', 'utf8')
+    writeFileSync(join(appDir, 'main.mbt'), smokeSrc, 'utf8')
+    runCmd(moonBin, ['check', '--deny-warn'], appDir)
+    const outJs = runCmd(moonBin, ['run', '--target', 'js', '.'], appDir)
+    const outWasm = runCmd(moonBin, ['run', '--target', 'wasm-gc', '.'], appDir)
+    if (!outJs.includes('REGISTRY_SMOKE_CONSUMER_OK GO,HOLD,ERR') || !outWasm.includes('REGISTRY_SMOKE_CONSUMER_OK GO,HOLD,ERR')) {
+      throw new Error('offline smoke consumer did not report GO,HOLD,ERR')
+    }
+    // Negative control: removing dependency MUST fail `moon check`
+    writeFileSync(join(appDir, 'moon.pkg'), 'pkgtype(kind: "executable")\n', 'utf8')
+    const neg = spawnSync(moonBin, ['check', '--deny-warn'], {cwd: appDir, encoding: 'utf8'})
+    if (neg.status === 0) throw new Error('negative control passed unexpectedly after removing dependency')
+    return {ok: true, targets: ['js', 'wasm-gc'], assertions: ['GO', 'HOLD', 'ERR'], removed_dep_fails_compile: true}
+  } finally {
+    rmSync(base, {recursive: true, force: true})
+  }
 }
 
 // Default offline rehearsal (no account, no network publish, no moon login/publish).
@@ -96,8 +139,10 @@ if (manifest.archives?.standalone_cli_zip?.sha256 !== cliSha) {
   throw new Error('manifest standalone_cli_zip sha256 mismatch with disk archive')
 }
 
+const offlineSmoke = runOfflineSmokeConsumer(libZip, version)
+
 const summary = {
-  ok: Boolean(manifest.summary.release_eligible && npcJson.ok),
+  ok: Boolean(manifest.summary.release_eligible && npcJson.ok && offlineSmoke.ok),
   mode: 'offline_rehearsal',
   package: `baiheyuan2233/trajectlint@${version}`,
   release_candidate: {
@@ -110,6 +155,7 @@ const summary = {
     summary: manifest.summary,
   },
   native_producer_consumer: npcJson,
+  offline_smoke_consumer: offlineSmoke,
   archives: {
     library: {
       path: `_build/publish/baiheyuan2233-trajectlint-${version}.zip`,
