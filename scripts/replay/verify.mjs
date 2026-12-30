@@ -62,5 +62,20 @@ assert.equal(rows.length, 2)
 await compare(rows[0], future)
 await compare(rows[1], null)
 assert.equal(count, 12)
+if (wasm) {
+  for (const [file,code] of [['01-late',1],['02-on-time',0],['05-email',1],['absent',2]]) {
+    const result = spawnSync(process.execPath,['wait.mjs','samples/'+file+'.jsonl'],
+      {cwd:fileURLToPath(root),encoding:'utf8',timeout:15000})
+    assert.equal(result.status,code)
+    if (code === 2) {
+      assert(!result.stderr.includes('absent'))
+    } else {
+      const report = JSON.parse(result.stdout)
+      assert.equal(report.simulation_only,true)
+      assert.equal(report.original_verdict,code ? 'HOLD' : 'GO')
+      assert.equal(report.policies.at(-1).verdict,file === '05-email' ? 'HOLD' : 'GO')
+    }
+  }
+}
 console.log(process.version, manifest.revision, count, 'batch + stream PASS',
   wasm ? 'WasmGC PASS' : 'WasmGC SKIPPED (requires Node 22+)')

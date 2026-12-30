@@ -12,9 +12,9 @@ const version = readFileSync(join(root,'moon.mod'),'utf8').match(/version\s*=\s*
 const wasm = readFileSync(join(root,'_build/wasm-gc/release/build/cmd/bridge/bridge.wasm'))
 const hash = data => createHash('sha256').update(data)
 const code = "'use strict';\n" + read('engine.mjs').replace(/^export function /gm,'function ') +
-  '\n' + read('app.js').replace('__BINARY__',wasm.toString('base64'))
+  '\n' + read('app.js').replace('// WAIT_PANEL', () => read('wait.js')).replace('__BINARY__',wasm.toString('base64'))
 if (/<\/script/i.test(code)) throw Error('Embedded script must not contain closing script tags')
-const html = read('index.html').replace('__VERSION__','v'+version).replace('__COMMIT__',revision)
+const html = read('index.html').replace('</style>',read('wait.css')+'</style>').replace('</main>',read('wait.html')+'</main>').replace('__VERSION__','v'+version).replace('__COMMIT__',revision)
   .replace('__HASH__',hash(code).digest('base64')).replace('__CODE__',()=>code)
 const dest = join(root,'_build/lab')
 mkdirSync(dest,{recursive:true})

@@ -1,0 +1,9 @@
+#policy{margin-top:18px}#policy h2{font-size:21px}#policy .wrap{flex-wrap:wrap}
+.policyGrid{display:grid;grid-template-columns:1.3fr 1fr;gap:32px;margin:20px 0}
+#bars button{width:100%;display:grid;grid-template-columns:66px 1fr 36px;align-items:center;text-align:left;gap:8px;padding:8px;font-size:14px;border:1px solid transparent;font-variant-numeric:tabular-nums}
+#bars button b{text-align:right}#bars button[aria-pressed=true]{border-color:#16816d;background:#edf9f5}
+#bars button:hover{background:#eff5f4}.rail{height:10px;background:#e2e9e8;border-radius:5px}.rail i{display:block;background:#c4663f;border-radius:5px;height:100%}
+.forecast{padding:18px;background:#f1f6f6;border-radius:12px}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}
+.metrics>div,#policyNote,#policy details{color:#425f63;font-size:13px}.metrics strong{display:block;font-size:20px;color:#123c41;overflow-wrap:anywhere}
+#policy summary{cursor:pointer;margin:12px 0;font-weight:650}#paths{max-height:180px;overflow:auto;margin-bottom:10px}
+@media(max-width:800px){.policyGrid{grid-template-columns:1fr;gap:16px}#policy h2{font-size:18px}.forecast{padding:12px}.metrics strong{font-size:17px}}

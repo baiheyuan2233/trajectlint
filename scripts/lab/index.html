@@ -66,7 +66,7 @@ input[type=range]{width:100%;accent-color:#106e60;margin:12px 0 4px;cursor:ew-re
     <input id="at" type="range" min="3500" max="10000" step="100" value="8000">
     <div class="row"><small>3.5 秒 · 工具完成</small><small>10 秒</small></div>
    </div>
-   <div class="actions"><button class="primary" id="fix">提前交付</button><button id="equal">与回答同时</button><button id="nano">晚 1 纳秒</button><button id="sample">下载样本 JSONL</button></div>
+   <div class="actions"><button id="compare">等待模拟 ↓</button><button class="primary" id="fix">提前交付</button><button id="equal">与回答同时</button><button id="nano">晚 1 纳秒</button><button id="sample">下载样本 JSONL</button></div>
   </section>
   <section id="files" class="panel" hidden>
    <h2>TrajectLint JSONL</h2>
@@ -79,6 +79,6 @@ input[type=range]{width:100%;accent-color:#106e60;margin:12px 0 4px;cursor:ew-re
  </div>
 </div>
 </main>
-<footer>严格检查回答引用的存在性与交付顺序。GO 仅表示通过当前规则，不能证明答案属实或隐私已彻底清除。<br><code>__VERSION__　·　__COMMIT__　·　Apache-2.0</code>　演示数据为合成样本。</footer>
+<footer>严格检查回答引用的存在性与交付顺序。GO 仅表示通过当前规则，不能证明答案属实或隐私已彻底清除。<br><code>仓库构建 __COMMIT__　·　模块 __VERSION__　·　Apache-2.0</code>　演示数据为合成样本。</footer>
 <script>__CODE__</script>
 </html>

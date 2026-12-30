@@ -66,6 +66,7 @@ jobs:
           node scripts/build_lab.mjs
           node scripts/verify_lab.mjs
           node scripts/verify_delivery_pairs.mjs
+          node scripts/verify_wait.mjs
 
       - name: Upload offline audit lab
         if: matrix.os == 'ubuntu-latest'

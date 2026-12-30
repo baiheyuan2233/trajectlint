@@ -58,6 +58,7 @@ function render(r, base, explanation) {
   if (!r.findings.length) add(list,'small','本次检查未报告问题。','part')
   add(target,'button','下载审计报告 JSON').onclick = () => download(JSON.stringify(r,null,2),'trajectlint-report.json')
 }
+// WAIT_PANEL
 function update() {
   const at = el('at').valueAsNumber
   sample = example(at,mode,nano)
@@ -77,11 +78,15 @@ function update() {
   if (mode === 'missing') reason = '价格引用指向不存在的调用。只调整交付时间无法修复引用。'
   if (mode === 'email') reason = '用户消息保留了合成邮箱。即使时序正确，分享前仍要处理隐私。'
   render(report,base,reason)
+  replayDemo(false)
   el('fix').textContent = mode !== 'timing' ? (mode === 'missing' ? '修正引用' : '移除邮箱') :
     (nano || at > 6000 ? '提前至 5 秒' : '推迟至 8 秒')
   for (const b of el('cases').children) b.setAttribute('aria-pressed',b.dataset.case === mode)
 }
 function clearFile() {
+  drawReplay(null)
+  el('paths').replaceChildren()
+  el('bars').replaceChildren()
   clearTimeout(timeout)
   worker?.terminate()
   worker = null
@@ -89,10 +94,11 @@ function clearFile() {
   el('status').textContent = ''
   render(null,null,'选择文件后，在这里查看审计结果。')
 }
-function fileDone(result, msg) {
+function fileDone(result, msg, replay) {
   clearFile()
   el('status').textContent = msg
   if (result) {
+    if (replay) drawReplay(replay, "本地文件")
     render(result,null,result.verdict === 'GO' ? '通过本次严格检查。对外分享前仍需复核。' : '请先核实下列问题，再决定是否分享。')
   } else {
     el('result').dataset.tone = 'ERR'
@@ -111,7 +117,14 @@ function auditFile(file) {
       try {
         const api = createAudit(data.bytes)
         const result = await api.read(data.file, progress => self.postMessage({progress}))
-        self.postMessage({result})
+        let replay
+        if (data.file.size <= 2097152) {
+          try {
+            const text = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await data.file.arrayBuffer())
+            replay = api.replay(text)
+          } catch { /* optional replay has tighter limits than streaming */ }
+        }
+        self.postMessage({result,replay})
       } catch (e) { self.postMessage({line: e.message === 'line'}) }
     }
   }
@@ -121,7 +134,7 @@ function auditFile(file) {
     current.onmessage = ({data}) => {
       if (current !== worker) return
       if ('progress' in data) el('progress').value = data.progress
-      else fileDone(data.result,data.result ? '已完成本地审计。' : data.line ? '单行超过 256 KiB。' : '输入无法审计，请检查 UTF-8、JSONL 格式和字段类型。')
+      else fileDone(data.result,data.result ? (data.replay ? '已完成本地审计及下方等待模拟。' : '已完成审计，未生成模拟（上限 2 MiB、1000 条）。') : data.line ? '单行超过 256 KiB。' : '输入无法审计，请检查 UTF-8、JSONL 格式和字段类型。',data.replay)
     }
     current.onerror = () => { if (current === worker) fileDone(null,'本地工作线程运行失败。') }
     current.postMessage({file,bytes:wasmBytes()})
@@ -130,6 +143,7 @@ function auditFile(file) {
   finally { URL.revokeObjectURL(url) }
 }
 function select(local) {
+  el("policyInputs").hidden = local
   clearFile()
   el('lab').setAttribute('aria-pressed',!local)
   el('fileMode').setAttribute('aria-pressed',local)
@@ -142,6 +156,10 @@ function select(local) {
 }
 try {
   engine = createAudit(wasmBytes())
+  el('compare').onclick = () => {
+    replayDemo(true)
+    el('policy').scrollIntoView({block:'start'})
+  }
   el('at').oninput = () => { nano = false; update() }
   for (const b of el('cases').children) b.onclick = () => {
     nano = false

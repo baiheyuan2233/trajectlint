@@ -13,6 +13,14 @@
 
 TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。
 
+## 仓库新增 · 如果允许多等 500 毫秒，值得吗？
+
+在[最新通过的 CI](https://github.com/baiheyuan2233/trajectlint/actions/workflows/stable_check.yml) 下载 `trajectlint-replay`，解压后打开 TrajectLint.html，点击「等待模拟」。也可按下节两条命令本地构建。六条合成轨迹中，500 毫秒预算将迟交引用从 5 条降至 2 条；10 秒可以清零，但仍有一条邮箱阻止整批发布。支持导入自己的小批量轨迹。详见[模型、复验与限制](docs/wait-replay.md)。
+
+![等待预算对照，10 秒档迟交清零但隐私风险仍然阻止发布](docs/wait-replay.png)
+
+本功能只在仓库开发版提供，未包含在 Mooncakes 0.2.0 或上方发布时的归档里。模拟固定其他事件，用已知的未来交付时间做事后分析，不改变输入、原始裁决或 CI 放行条件。
+
 ## 先试一次 · 不联网的证据时间线
 
 **想看现场计时？** 从包含此功能的 [Actions 构建](https://github.com/baiheyuan2233/trajectlint/actions) 下载 `trajectlint-replay`，解压后运行 `node live.mjs`。两次回答相同，分别在收到价格之前和之后报出 89 元。将生成的两份 JSONL 拖入同包网页复核，或用 Node 22 / 24 运行 `node verify.mjs` 比较 12 组输入的批量、流式和 WasmGC 结果。详见[实验说明](scripts/replay/README.md)。本地按 CI 构建网页和独立 CLI 后，执行 `python scripts/build_replay.py`，输出在 `_build/replay/`。

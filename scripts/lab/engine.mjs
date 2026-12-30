@@ -22,6 +22,7 @@ export function createAudit(wasm) {
     return JSON.parse(data)
   }
   return {
+    replay: text => report(api.replay_wait(encode(text))),
     strict: text => report(api.audit_publishable(encode(text))),
     base: text => report(api.audit(encode(text))),
     // Each reader owns one handle. Keep the BOM for the MoonBit parser.

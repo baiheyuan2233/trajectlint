@@ -1,0 +1,16 @@
+<section class="panel" id="policy" hidden aria-label="等待策略回放">
+ <div class="row wrap"><div><div class="eyebrow" id="origin"></div><h2>多等多久，能减少多少迟交引用？</h2></div>
+ <div class="tools" id="policyInputs"><button id="useOne">当前订单</button><button id="useBatch">试试 6 条混合样本</button><button id="batchFile">下载混合样本</button></div></div>
+ <div class="policyGrid">
+  <div><div class="row sub"><span>每条回答的等待上限</span><span>剩余迟交引用 ↓</span></div><div id="bars"></div></div>
+  <div class="forecast" aria-live="polite">
+   <div class="row wrap"><b id="cap"></b><strong class="pill" id="projected"></strong></div>
+   <div class="metrics"><div>迟交引用<strong id="edges"></strong></div><div>推迟回答 / 总数<strong id="changes"></strong></div>
+    <div>累计额外等待<strong id="cost"></strong></div><div>严重问题 P0<strong id="remaining"></strong></div></div>
+   <p id="policyNote"></p>
+  </div>
+ </div>
+ <div class="row wrap"><strong class="pill" id="observed"></strong><button id="policySave">下载模拟数据 JSON</button></div>
+ <details><summary id="reasons"></summary><div id="paths"></div></details>
+ <p class="sub">事后模拟 · 已知全部到达时间，固定工具与交付时刻，只移动能在预算内等齐直接证据的回答。遇到下一轮、重试链或缺失证据等情况会跳过。各方案独立复审，累计等待按每条向上取整，不能代表真实部署延迟。</p>
+</section>
