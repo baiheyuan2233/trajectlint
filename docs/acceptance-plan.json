@@ -1,29 +1,157 @@
 {
-  "schema_version": "2.0",
+  "schema_version": "3.0",
   "kind": "acceptance_plan",
   "package": "baiheyuan2233/trajectlint@0.2.0",
-  "note": "Version-controlled acceptance PLAN only — contains NO hardcoded pass results and NO self-referencing git SHA. Generate runtime evidence via `node scripts/generate_acceptance_manifest.mjs --run --strict` into `_build/acceptance/acceptance-manifest.json`.",
+  "note": "Version-controlled acceptance PLAN only — contains NO hardcoded pass results and NO self-referencing git SHA. Run `node scripts/run_release_candidate.mjs` from a clean clone to build artifacts and generate real runtime evidence under `_build/acceptance/real/`.",
   "required_suites": [
-    {"id": "moon_test_js", "cmd": ["moon", "test", "--target", "js"], "parser": "moon_test"},
-    {"id": "moon_test_wasm_gc", "cmd": ["moon", "test", "--target", "wasm-gc"], "parser": "moon_test"},
-    {"id": "cli_test_mjs", "cmd": ["node", "--test", "cli.test.mjs"], "parser": "node_test"},
-    {"id": "verify_external_mjs", "cmd": ["node", "scripts/verify_external.mjs"], "parser": "json_ok_last_line", "declared_exceptions": ["R02", "R03"]},
-    {"id": "verify_publishable_api_mjs", "cmd": ["node", "scripts/verify_publishable_api.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_parity_mjs", "cmd": ["node", "scripts/verify_parity.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_b2_diff_mjs", "cmd": ["node", "scripts/verify_b2_diff.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_stream_diff_mjs", "cmd": ["node", "scripts/verify_stream_diff.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_stress_equiv_mjs", "cmd": ["node", "scripts/verify_stress_equiv.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_cli_contracts_mjs", "cmd": ["node", "scripts/verify_cli_contracts.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_eval_pipeline_mjs", "cmd": ["node", "scripts/verify_eval_pipeline.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_openhands_leaf_order_mjs", "cmd": ["node", "scripts/verify_openhands_leaf_order.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_openhands_review_mjs", "cmd": ["node", "scripts/verify_openhands_review.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_cli_bundle_mjs", "cmd": ["node", "scripts/verify_cli_bundle.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_standalone_mbt_consumer_mjs", "cmd": ["node", "scripts/verify_standalone_mbt_consumer.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_scale_curve_gate_mjs", "cmd": ["node", "scripts/verify_scale_curve_gate.mjs"], "parser": "json_ok_last_line"},
-    {"id": "verify_acceptance_generator_mjs", "cmd": ["node", "scripts/verify_acceptance_generator.mjs"], "parser": "json_ok_last_line"},
-    {"id": "integration_moon_trace_js", "cmd": ["moon", "test", "--target", "js"], "cwd": "integration/moon_trace", "parser": "moon_test"},
-    {"id": "integration_openhands_js", "cmd": ["moon", "test", "--target", "js"], "cwd": "integration/openhands", "parser": "moon_test"}
+    {
+      "id": "moon_test_js",
+      "cmd": ["moon", "test", "--target", "js"],
+      "cwd": ".",
+      "parser": "moon_test",
+      "required_counts": {"min_total": 1}
+    },
+    {
+      "id": "moon_test_wasm_gc",
+      "cmd": ["moon", "test", "--target", "wasm-gc"],
+      "cwd": ".",
+      "parser": "moon_test",
+      "required_counts": {"min_total": 1}
+    },
+    {
+      "id": "cli_test_mjs",
+      "cmd": ["node", "--test", "cli.test.mjs"],
+      "cwd": ".",
+      "parser": "node_test",
+      "required_counts": {"min_passed": 1, "max_skipped": 0, "max_cancelled": 0}
+    },
+    {
+      "id": "verify_external_mjs",
+      "cmd": ["node", "scripts/verify_external.mjs"],
+      "cwd": ".",
+      "parser": "verify_external",
+      "declared_exceptions": ["R02", "R03"],
+      "required_counts": {"min_total_checks": 13, "max_failed_checks": 0, "min_review_rows": 108, "max_residual": 0, "max_echo": 0}
+    },
+    {
+      "id": "verify_publishable_api_mjs",
+      "cmd": ["node", "scripts/verify_publishable_api.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"cases_passed": 13}}
+    },
+    {
+      "id": "verify_parity_mjs",
+      "cmd": ["node", "scripts/verify_parity.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"total_checks": 290, "cases": 17}}
+    },
+    {
+      "id": "verify_b2_diff_mjs",
+      "cmd": ["node", "scripts/verify_b2_diff.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"fixed_cases": 18, "seeded_cases": 120, "reversed_cases": 20}}
+    },
+    {
+      "id": "verify_stream_diff_mjs",
+      "cmd": ["node", "scripts/verify_stream_diff.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"fixed_cases": 18, "seeded_cases": 120, "reversed_cases": 20}}
+    },
+    {
+      "id": "verify_stress_equiv_mjs",
+      "cmd": ["node", "scripts/verify_stress_equiv.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"cases_passed": 14}}
+    },
+    {
+      "id": "verify_cli_contracts_mjs",
+      "cmd": ["node", "scripts/verify_cli_contracts.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"schema_mutations": 15, "unified_sidecar_checks": 8}}
+    },
+    {
+      "id": "verify_eval_pipeline_mjs",
+      "cmd": ["node", "scripts/verify_eval_pipeline.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"checks_passed": 4}}
+    },
+    {
+      "id": "verify_openhands_leaf_order_mjs",
+      "cmd": ["node", "scripts/verify_openhands_leaf_order.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"synthetic_leaf_count": 12}, "exact_fields": {"mismatches": 0}}
+    },
+    {
+      "id": "verify_openhands_review_mjs",
+      "cmd": ["node", "scripts/verify_openhands_review.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"checks_passed": 31, "total_review_items": 128, "negative_v2_items": 120}}
+    },
+    {
+      "id": "verify_cli_bundle_mjs",
+      "cmd": ["node", "scripts/verify_cli_bundle.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"matrix_checks_passed": 36, "tamper_checks_passed": 5, "quickstart_checks_passed": 3}}
+    },
+    {
+      "id": "verify_standalone_mbt_consumer_mjs",
+      "cmd": ["node", "scripts/verify_standalone_mbt_consumer.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"cases_verified": 9}}
+    },
+    {
+      "id": "verify_scale_curve_gate_mjs",
+      "cmd": ["node", "scripts/verify_scale_curve_gate.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"checks_passed": 7}}
+    },
+    {
+      "id": "verify_acceptance_generator_mjs",
+      "cmd": ["node", "scripts/verify_acceptance_generator.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"checks_passed": 16}}
+    },
+    {
+      "id": "integration_moon_trace_js",
+      "cmd": ["moon", "test", "--target", "js"],
+      "cwd": "integration/moon_trace",
+      "parser": "moon_test",
+      "required_counts": {"min_total": 1}
+    },
+    {
+      "id": "integration_openhands_js",
+      "cmd": ["moon", "test", "--target", "js"],
+      "cwd": "integration/openhands",
+      "parser": "moon_test",
+      "required_counts": {"min_total": 1}
+    }
   ],
+  "ci_coverage_mapping": {
+    "note": "The required_suites list verifies the JS/wasm-gc core, Node CLI, adapters, and negative self-tests. It does NOT claim to cover every CI job below.",
+    "ci_only_jobs": [
+      "6x MoonBit targets across debug & release: wasm-gc, js, wasm (ubuntu/macos/windows)",
+      "native (ubuntu-latest): moon test --target native (debug & release)",
+      "cli-bundle (ubuntu-latest & windows-latest x node 20.19.5 / 22.22.2 / 24.22.2)"
+    ],
+    "evidence_namespaces": {
+      "empty_proof": "_build/acceptance/empty/",
+      "real_evidence": "_build/acceptance/real/",
+      "self_test": "isolated OS temp directory (never written into real_evidence)"
+    }
+  },
   "declared_exceptions": [
     "review/boundary-23.mjs R02 (OpenSSL 3.0.2.1): conservative lexical IPv4 match",
     "review/boundary-23.mjs R03 (sk-learn.models): conservative sk- prefix match"

@@ -139,14 +139,24 @@ jobs:
 
       - name: Verify empty-results manifest reports not_run (never fabricates pass)
         run: |
-          node scripts/generate_acceptance_manifest.mjs --results-dir _build/acceptance/empty_raw --out _build/acceptance/acceptance-manifest.json
-          node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('_build/acceptance/acceptance-manifest.json','utf8'));if(m.summary.overall_ok!==false||m.summary.passed!==0)process.exit(1)"
+          node scripts/generate_acceptance_manifest.mjs --results-dir _build/acceptance/empty/raw --out _build/acceptance/empty/acceptance-manifest.json
+          node -e "const fs=require('fs');const m=JSON.parse(fs.readFileSync('_build/acceptance/empty/acceptance-manifest.json','utf8'));if(m.summary.overall_ok!==false||m.summary.passed!==0)process.exit(1)"
 
       - name: Upload empty-results generator proof artifact
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-manifest-empty-proof-${{ matrix.os }}
-          path: _build/acceptance/acceptance-manifest.json
+          path: _build/acceptance/empty/acceptance-manifest.json
+
+      - name: Generate REAL runtime acceptance evidence (all required suites + archive binding)
+        run: node scripts/generate_acceptance_manifest.mjs --run --strict --require-archives --results-dir _build/acceptance/real/raw --out _build/acceptance/real/acceptance-manifest.json
+
+      - name: Upload real runtime acceptance evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-evidence-${{ matrix.os }}
+          path: _build/acceptance/real/
 
   cli-bundle-node-matrix:
     name: cli-bundle (${{ matrix.os }}, node ${{ matrix.node }})
