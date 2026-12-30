@@ -137,7 +137,7 @@ function auditFile(file) {
           try {
             const text = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await data.file.arrayBuffer())
             textForMin = text
-            try { replay = api.replay(text) } catch {}
+            try { replay = api.replayPartial(text) } catch {}
             try { diag = api.diagnose(text) } catch {}
             try { policy = api.comparePolicies(text) } catch {}
           } catch { /* optional analyses have tighter limits than streaming */ }

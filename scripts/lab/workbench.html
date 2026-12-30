@@ -91,13 +91,16 @@
 
  <div class="wb-pane" data-pane="policylab" hidden>
   <div class="row wrap wb-toolbar">
-   <strong>7 类反事实策略对照与 Pareto 前沿（绝不用模拟 GO 覆盖真实 HOLD）</strong>
-   <button class="primary" id="wbRunPolicy">刷新策略分析</button>
+   <strong>8 类反事实策略对照与 Pareto 前沿（同口径比较；绝不用模拟 GO 覆盖真实 HOLD）</strong>
+   <div class="tools">
+    <label>评估范围 <select id="wbPolicyView" aria-label="策略评估范围"><option value="full_batch">全批回放（同口径）</option><option value="holdout_eval">独立时间留出集比较</option></select></label>
+    <button class="primary" id="wbRunPolicy">刷新策略分析</button>
+   </div>
   </div>
   <div class="wb-two">
    <div class="wb-card"><h3>Pareto 前沿（P95 等待延迟 vs 剩余违规）</h3><svg id="wbParetoSvg" viewBox="0 0 460 250" role="img" aria-label="Pareto 前沿散点图"></svg></div>
-   <div class="wb-card"><h3>观测延迟分布</h3><div id="wbPctSummary"></div><p class="sub">绿色边框为可验证 Pareto 最优策略；虚线/灰色策略需要重新执行工具或模型，标记为不可验证。</p></div>
+   <div class="wb-card"><h3>当前视图评估范围与观测延迟</h3><div id="wbPctSummary"></div><p class="sub">绿色边框为当前视图内可验证 Pareto 最优策略；虚线/灰色策略需要重新执行工具或模型，标记为不可验证。严格时间不重叠不等于统计独立。</p></div>
   </div>
-  <div class="wb-table-wrap"><table id="wbPolicyTable"><thead><tr><th>策略</th><th>认识论状态</th><th>P50</th><th>P95</th><th>P99</th><th>证据覆盖</th><th>暂缓率</th><th>超时成本</th><th>剩余违规</th><th>Pareto</th></tr></thead><tbody></tbody></table></div>
+  <div class="wb-table-wrap"><table id="wbPolicyTable"><thead><tr><th>策略</th><th>认识论状态</th><th>模拟判定</th><th>P50</th><th>P95</th><th>P99</th><th>证据覆盖</th><th>主张就绪/阻断</th><th>暂缓率</th><th>超时成本</th><th>剩余违规</th><th>Pareto</th></tr></thead><tbody></tbody></table></div>
  </div>
 </section>

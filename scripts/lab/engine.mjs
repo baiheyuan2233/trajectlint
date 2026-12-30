@@ -23,12 +23,15 @@ export function createAudit(wasm) {
   }
   return {
     replay: text => report(api.replay_wait(encode(text))),
+    replayPartial: text => report(api.replay_wait_partial(encode(text))),
     strict: text => report(api.audit_publishable(encode(text))),
     base: text => report(api.audit(encode(text))),
     diagnose: text => report(api.diagnose_causal(encode(text))),
     minimize: (text, rule = 'R08-FUTURE-EVIDENCE', seed = 1337) =>
       report(api.minimize_fault(encode(text), encode(rule), seed | 0)),
     comparePolicies: text => report(api.compare_policies(encode(text))),
+    comparePoliciesSplit: (history, evalText) =>
+      report(api.compare_policies_split(encode(history), encode(evalText))),
     // Each reader owns one handle. Keep the BOM for the MoonBit parser.
     async read(blob, progress = () => {}, chunkSize = 65536) {
       if (!blob.size || blob.size > 16 * 1024 * 1024) throw Error('size')

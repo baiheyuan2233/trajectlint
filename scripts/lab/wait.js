@@ -40,8 +40,8 @@ function drawReplay(data, source) {
     const fmt = v => Number(v).toLocaleString('en-US')
     el('timeoutCost').textContent = i ? '若等满再超时：'+p.timed_out_candidates+' 条 × '+fmt(p.budget_ms)+' ms，计入后合计约 '+fmt(p.modeled_total_ms)+' ms' : '基线：不增加等待时间'
     el('remaining').textContent = p.p0+' 项'
-    el('policyNote').textContent = !i ? '原始数据保持不变。选择其他预算进行对照。' :
-      p.late_edges ? '仍有迟交引用。超过预算或不符合回放条件的回答保留原样。' :
+    el('policyNote').textContent = !i ? '原始数据保持不变。选择其他预算进行对照（语义：partial_delivery）。' :
+      p.late_edges ? '仍有迟交引用。部分先到结果可被挽回，超预算或不可回放回答保持原样（partial_delivery）。' :
       p.verdict === 'HOLD' ? '迟交引用已清零，仍有阻断项。'+(source === '混合样本' ? '第 6 条含邮箱，等待无法消除隐私风险。' : '请回到原始报告查看其他问题。') :
       '本次模拟通过。仅用于评估等待策略，不能据此发布原始数据。'
   }
@@ -81,11 +81,11 @@ function drawReplay(data, source) {
 function replayDemo(mixed) {
   el('useOne').setAttribute('aria-pressed',!mixed)
   el('useBatch').setAttribute('aria-pressed',mixed)
-  drawReplay(engine.replay(mixed ? waitBatch() : sample),mixed ? '混合样本' : '当前订单')
+  drawReplay(engine.replayPartial(mixed ? waitBatch() : sample),mixed ? '混合样本' : '当前订单')
 }
 el('useOne').onclick = () => replayDemo(false)
 el('useBatch').onclick = () => replayDemo(true)
 el('batchFile').onclick = () => download(waitBatch(),'mixed.jsonl')
 el('policySave').onclick = () => {
-  if (currentReplay) download(JSON.stringify({simulation_only:true,...currentReplay},null,2),'wait-replay.json')
+  if (currentReplay) download(JSON.stringify({simulation_only:true,wait_semantics:currentReplay.wait_semantics || 'partial_delivery',...currentReplay},null,2),'wait-replay.json')
 }

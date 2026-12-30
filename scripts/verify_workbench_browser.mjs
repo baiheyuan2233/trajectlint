@@ -213,6 +213,68 @@ try {
   // 7. Mobile viewport check (390x844)
   await send('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 2, mobile: true})
   await evalJs("document.querySelector('[data-tab=\"overview\"]').click()")
+
+  // 8. Policy Lab cohort view switcher parity (full_batch vs holdout_eval)
+  await send('Emulation.clearDeviceMetricsOverride')
+  const cohFile = join(tmpDir, 'two_day_cohort.jsonl')
+  const c1 = JSON.parse(example(8000))
+  c1.id = 'day1_hold'
+  c1.referenced_call_ids = ['d1_s', 'd1_p']
+  c1.turns[1].citations[0].call_ids = ['d1_s']
+  c1.turns[1].citations[1].call_ids = ['d1_p']
+  c1.turns[1].tool_calls[0].call_id = 'd1_s'
+  c1.turns[1].tool_calls[1].call_id = 'd1_p'
+  const c2 = JSON.parse(example(5000))
+  c2.id = 'day2_go'
+  c2.referenced_call_ids = ['d2_s', 'd2_p']
+  c2.turns[0].timestamp = c2.turns[0].timestamp.replace('12-01', '12-02')
+  c2.turns[1].timestamp = c2.turns[1].timestamp.replace('12-01', '12-02')
+  c2.turns[1].citations[0].call_ids = ['d2_s']
+  c2.turns[1].citations[1].call_ids = ['d2_p']
+  c2.turns[1].tool_calls.forEach((tc, idx) => {
+    tc.call_id = idx ? 'd2_p' : 'd2_s'
+    tc.started_at = tc.started_at.replace('12-01', '12-02')
+    tc.finished_at = tc.finished_at.replace('12-01', '12-02')
+    tc.delivered_at = tc.delivered_at.replace('12-01', '12-02')
+  })
+  writeFileSync(cohFile, JSON.stringify(c1) + '\n' + JSON.stringify(c2) + '\n', 'utf8')
+  await evalJs("document.getElementById('fileMode').click()")
+  await uploadViaFileInput(cohFile)
+  await waitFor("document.querySelector('#result .verdict')?.textContent === 'HOLD'", 'cohort HOLD')
+  await evalJs("document.querySelector('[data-tab=\"policylab\"]').click()")
+  await waitFor("document.querySelectorAll('#wbPolicyTable tbody tr').length >= 16", 'policy rows rendered')
+  const fullDots = await evalJs("document.querySelectorAll('#wbParetoSvg circle').length")
+  const fullRows = await evalJs("document.querySelectorAll('#wbPolicyTable tbody tr').length")
+  const fullSummary = await evalJs("document.getElementById('wbPctSummary').textContent")
+  assert.equal(fullDots, fullRows)
+  assert(fullSummary.includes('视图=full_batch') && fullSummary.includes('2 条 / 2 回答 / 4 引用'), fullSummary)
+  const fullExp = await captureExportJson()
+  assert.equal(fullExp.policy_comparison_active_view.evaluation_scope, 'full_batch')
+  assert.equal(fullExp.policy_comparison_active_view.policies.length, fullRows)
+  const fullF2k = fullExp.policy_comparison_active_view.policies.find(p => p.policy_id === 'fixed_wait_2000ms')
+  const fullP90 = fullExp.policy_comparison_active_view.policies.find(p => p.policy_id === 'percentile_budget_p90')
+  assert.equal(fullF2k.observed_verdict, 'HOLD')
+  assert.equal(fullP90.observed_verdict, 'HOLD')
+  assert.equal(fullF2k.latency_p99_ms, fullP90.latency_p99_ms)
+
+  // Switch to holdout_eval and assert dots, table, banner, denominators, and exported JSON ALL agree
+  await evalJs("(() => { const s = document.getElementById('wbPolicyView'); s.value = 'holdout_eval'; s.dispatchEvent(new Event('change')); })()")
+  await waitFor("document.getElementById('wbPctSummary').textContent.includes('视图=holdout_eval')", 'holdout view')
+  const hDots = await evalJs("document.querySelectorAll('#wbParetoSvg circle').length")
+  const hRows = await evalJs("document.querySelectorAll('#wbPolicyTable tbody tr').length")
+  const hSummary = await evalJs("document.getElementById('wbPctSummary').textContent")
+  assert.equal(hDots, hRows)
+  assert(hSummary.includes('1 条 / 1 回答 / 2 引用'), hSummary)
+  const holdExp = await captureExportJson()
+  assert.equal(holdExp.policy_comparison_active_view.evaluation_scope, 'holdout_eval')
+  assert.equal(holdExp.policy_comparison_active_view.policies.length, hRows)
+  const hF2k = holdExp.policy_comparison_active_view.policies.find(p => p.policy_id === 'fixed_wait_2000ms')
+  const hP90 = holdExp.policy_comparison_active_view.policies.find(p => p.policy_id === 'percentile_budget_p90')
+  assert.equal(hF2k.observed_verdict, 'GO')
+  assert.equal(hP90.observed_verdict, 'GO')
+  assert.equal(hF2k.latency_p99_ms, '0')
+  assert.equal(hP90.latency_p99_ms, '0')
+
   assert.equal(pageErrors.length, 0, `page errors: ${pageErrors.join('; ')}`)
   assert.equal(externalRequests.length, 0, `external requests detected: ${externalRequests.join(', ')}`)
 
@@ -221,7 +283,7 @@ try {
     browser: browserBin.split(/[/\\]/).pop(),
     page_errors: pageErrors.length,
     external_requests: externalRequests.length,
-    checks: ['initial_sync', 'upload_go_export', 'reset_disables_export', 'invalid_disables_export', 'two_row_select', 'switch_clears_minimizer', 'mobile_390x844'],
+    checks: ['initial_sync', 'upload_go_export', 'reset_disables_export', 'invalid_disables_export', 'two_row_select', 'switch_clears_minimizer', 'mobile_390x844', 'policy_view_cohort_parity'],
   }))
 } finally {
   try { ws.close() } catch {}

@@ -20,6 +20,7 @@
   let lastDiag = null
   let lastMin = null
   let lastPolicy = null
+  let policyViewMode = 'full_batch'
   let tlZoom = 1
   let graphZoom = 1
   let graphPage = 0
@@ -61,11 +62,47 @@
 
   function resetPolicyPanel(msg = '') {
     lastPolicy = null
+    policyViewMode = 'full_batch'
+    const viewSel = wbEl('wbPolicyView')
+    if (viewSel) {
+      viewSel.value = 'full_batch'
+      const hOpt = viewSel.querySelector('option[value="holdout_eval"]')
+      if (hOpt) hOpt.disabled = true
+    }
     const tbody = wbEl('wbPolicyTable')?.querySelector('tbody')
     if (tbody) tbody.replaceChildren()
     wbEl('wbParetoSvg')?.replaceChildren()
     const pct = wbEl('wbPctSummary')
     if (pct) pct.textContent = msg
+  }
+
+  function activePolicyCohort(rep) {
+    if (!rep) return null
+    const h = rep.holdout_evaluation
+    if (policyViewMode === 'holdout_eval' && h && h.split_independent) {
+      return {
+        evaluation_scope: 'holdout_eval',
+        row_count: h.eval_row_count,
+        answers: h.eval_answers,
+        total_citations: h.eval_total_citations,
+        observed_verdict: h.eval_observed_verdict,
+        observed_p0: h.eval_observed_p0,
+        budget_source_summary: h.split_status,
+        policies: h.policies || [],
+        pareto_frontier_ids: h.pareto_frontier_ids || [],
+      }
+    }
+    return rep.full_batch_evaluation || {
+      evaluation_scope: 'full_batch',
+      row_count: rep.rows,
+      answers: rep.answers,
+      total_citations: rep.total_citations,
+      observed_verdict: rep.observed_verdict,
+      observed_p0: rep.observed_p0,
+      budget_source_summary: rep.percentile_budget_window_mode,
+      policies: rep.policies || [],
+      pareto_frontier_ids: rep.pareto_frontier_ids || [],
+    }
   }
 
   function clearState(msg = '请先选择本地文件或内置样本。') {
@@ -457,23 +494,58 @@
     svg.replaceChildren()
     const pctBox = wbEl('wbPctSummary')
     pctBox.replaceChildren()
+    const viewSel = wbEl('wbPolicyView')
     if (!rep) {
+      if (viewSel) {
+        viewSel.value = 'full_batch'
+        const hOpt = viewSel.querySelector('option[value="holdout_eval"]')
+        if (hOpt) hOpt.disabled = true
+      }
       pctBox.textContent = activeSource === 'local_file_stream_only'
         ? '大文件流式模式已禁用策略模拟面板。'
         : '当前输入不支持反事实策略模拟（检查 JSONL 大小与字段限制）。'
       return
     }
     lastPolicy = rep
-    pctBox.textContent = 'Observed P50=' + rep.observed_latency_p50_ms + ' ms · P95=' + rep.observed_latency_p95_ms + ' ms · P99=' + rep.observed_latency_p99_ms + ' ms · 窗口=' + rep.percentile_budget_window_mode + ' · 真实结论 ' + rep.observed_verdict + '（模拟不可覆盖 HOLD）'
-    const maxX = Math.max(100, ...rep.policies.map(p => Number(p.latency_p95_ms)))
-    const maxY = Math.max(1, ...rep.policies.map(p => p.residual_violations))
+    const h = rep.holdout_evaluation
+    const holdoutOk = Boolean(h && h.split_independent)
+    if (!holdoutOk && policyViewMode === 'holdout_eval') {
+      policyViewMode = 'full_batch'
+    }
+    if (viewSel) {
+      const hOpt = viewSel.querySelector('option[value="holdout_eval"]')
+      if (hOpt) {
+        hOpt.disabled = !holdoutOk
+        hOpt.textContent = holdoutOk
+          ? '独立时间留出集比较（train ' + h.train_row_count + ' → eval ' + h.eval_row_count + '）'
+          : '独立时间留出集不可用（' + (h?.split_validation_reason || 'single_row') + '）'
+      }
+      viewSel.value = policyViewMode
+    }
+    const cohort = activePolicyCohort(rep)
+    const rows = cohort.policies || []
+    pctBox.textContent =
+      '视图=' + cohort.evaluation_scope +
+      ' · 分母=' + cohort.row_count + ' 条 / ' + cohort.answers + ' 回答 / ' + cohort.total_citations + ' 引用' +
+      ' · 预算来源=' + cohort.budget_source_summary +
+      ' · 语义=' + (rep.wait_semantics || 'partial_delivery') +
+      ' · 原始结论 ' + cohort.observed_verdict + '（模拟不可覆盖 HOLD）' +
+      (cohort.evaluation_scope === 'full_batch'
+        ? ' · Observed P50=' + rep.observed_latency_p50_ms + ' / P95=' + rep.observed_latency_p95_ms + ' / P99=' + rep.observed_latency_p99_ms + ' ms'
+        : ' · 冻结预算 P90=' + h.frozen_p90_budget_ms + ' / P95=' + h.frozen_p95_budget_ms + ' ms') +
+      ' · 统计独立已证明=' + Boolean(h?.statistical_independence_proven)
+    const maxX = Math.max(100, ...rows.map(p => Number(p.latency_p95_ms)))
+    const maxY = Math.max(1, ...rows.map(p => p.residual_violations))
     const paretoPts = []
-    for (const p of rep.policies) {
+    for (const p of rows) {
       const tr = document.createElement('tr')
       if (p.pareto_optimal) tr.className = 'pareto-row'
       const cells = [
-        p.policy_id, null, p.latency_p50_ms + 'ms', p.latency_p95_ms + 'ms', p.latency_p99_ms + 'ms',
-        (p.evidence_coverage_bps / 100).toFixed(1) + '%', (p.abstention_rate_bps / 100).toFixed(1) + '%',
+        p.policy_id, null, p.projected_verdict + ' (模拟)',
+        p.latency_p50_ms + 'ms', p.latency_p95_ms + 'ms', p.latency_p99_ms + 'ms',
+        (p.evidence_coverage_bps / 100).toFixed(1) + '%',
+        (p.ready_claims ?? 0) + ' / ' + (p.blocked_claims ?? 0),
+        (p.abstention_rate_bps / 100).toFixed(1) + '%',
         p.timeout_cost_ms + 'ms', String(p.residual_violations), p.pareto_optimal ? '★ 最优' : '—',
       ]
       cells.forEach((v, i) => {
@@ -490,7 +562,7 @@
         fill: p.epistemic_class === 'unverifiable_requires_rerun' ? '#94a3b8' : (p.pareto_optimal ? '#076953' : '#c27803'),
       })
       const tNode = svgEl('title')
-      tNode.textContent = p.policy_id + ' (P95=' + p.latency_p95_ms + 'ms, V=' + p.residual_violations + ')'
+      tNode.textContent = p.policy_id + ' [' + cohort.evaluation_scope + '] (P95=' + p.latency_p95_ms + 'ms, V=' + p.residual_violations + ')'
       dot.append(tNode)
       svg.append(dot)
       if (p.pareto_optimal) paretoPts.push({x: cx, y: cy})
@@ -530,6 +602,7 @@
     lastDiag = diag
     lastMin = null
     lastPolicy = policy || null
+    policyViewMode = 'full_batch'
     graphPage = 0
     selectedNodeId = -1
     highlightedTurnPos = -1
@@ -600,6 +673,10 @@
   wbEl('wbGraphNext').onclick = () => { graphPage++; renderGraph() }
   wbEl('wbRunMin').onclick = runMinimizer
   wbEl('wbRunPolicy').onclick = runPolicyLab
+  wbEl('wbPolicyView').onchange = e => {
+    policyViewMode = e.target.value === 'holdout_eval' ? 'holdout_eval' : 'full_batch'
+    if (lastPolicy) renderPolicyReport(lastPolicy)
+  }
   wbEl('wbExport').onclick = () => {
     if (!lastStrict) return
     download(JSON.stringify({
@@ -612,6 +689,7 @@
       causal_diagnosis: lastDiag,
       minimal_reproducer: lastMin,
       policy_comparison: lastPolicy,
+      policy_comparison_active_view: activePolicyCohort(lastPolicy),
     }, null, 2), 'trajectlint-diagnosis-report.json')
   }
 

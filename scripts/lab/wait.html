@@ -13,5 +13,5 @@
  </div>
  <div class="row wrap"><strong class="pill" id="observed"></strong><button id="policySave">下载模拟数据 JSON</button></div>
  <details><summary id="reasons"></summary><div id="paths"></div></details>
- <p class="sub">事后模拟 · 已知全部到达时间，固定工具与交付时刻，只移动能在预算内等齐直接证据的回答。遇到下一轮、重试链或缺失证据等情况会跳过。各方案独立复审，累计等待按每条向上取整，不能代表真实部署延迟。</p>
+ <p class="sub">事后模拟（<code>partial_delivery</code> 语义）· 已知全部到达时间，固定工具与交付时刻，将回答推进至 <code>min(交付时刻, 回答+预算)</code>（严格早于下一轮）并重跑严格审计；旧兼容入口 <code>replay_wait</code> 明确标记为 <code>legacy_all_or_nothing</code>。模拟结果不能代表真实部署延迟，也不可替代原始放行审查。</p>
 </section>
