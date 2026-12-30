@@ -1,6 +1,6 @@
 import {spawnSync} from 'node:child_process'
 import {createHash, randomBytes} from 'node:crypto'
-import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
 
 // Tamper-proof evidence-driven acceptance manifest generator (`scripts/generate_acceptance_manifest.mjs`).
@@ -21,6 +21,7 @@ function parseArgs(argv) {
     strict: false,
     allowDirty: false,
     requireArchives: false,
+    offlineVerify: false,
     expectedSha: null,
     syntheticTestSha: null,
   }
@@ -35,6 +36,7 @@ function parseArgs(argv) {
     else if (a === '--strict') opts.strict = true
     else if (a === '--allow-dirty') opts.allowDirty = true
     else if (a === '--require-archives') opts.requireArchives = true
+    else if (a === '--offline-verify') opts.offlineVerify = true
     else throw new Error(`unknown flag: ${a}`)
   }
   return opts
@@ -54,6 +56,9 @@ function computePlanSha(plan) {
 
 function validatePlan(plan) {
   if (!plan || typeof plan !== 'object') throw new Error('plan must be an object')
+  if (typeof plan.schema_version !== 'string' || !plan.schema_version.trim()) {
+    throw new Error('plan missing schema_version')
+  }
   if (!Array.isArray(plan.required_suites) || plan.required_suites.length === 0) {
     throw new Error('plan required_suites must be a non-empty array')
   }
@@ -251,49 +256,82 @@ const gitDirtyBefore = ((spawnSync('git', ['status', '--porcelain'], {encoding: 
 const moonVer = (spawnSync(resolveBin('moon'), ['version'], {encoding: 'utf8'}).stdout ?? '').trim() || 'unknown'
 const archives = collectArchives(ver)
 
-mkdirSync(opts.resultsDir, {recursive: true})
-
-if (opts.run) {
-  const runId = `${Date.now()}-${randomBytes(6).toString('hex')}`
-  for (const suite of plan.required_suites) {
-    const bin = resolveBin(suite.cmd[0])
-    const args = suite.cmd.slice(1)
-    const cwdRel = suite.cwd ?? '.'
-    const cwd = resolve(cwdRel)
-    const t0 = Date.now()
-    const res = spawnSync(bin, args, {cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})
-    const durationMs = Date.now() - t0
-    const parsed = parseSuiteOutput(suite.parser, res.stdout)
-    const record = {
-      schema_version: '3.0',
-      id: suite.id,
-      plan_sha256: planSha,
-      run_id: runId,
-      git_sha: actualHead,
-      git_dirty: gitDirtyBefore,
-      command: suite.cmd.join(' '),
-      cmd_args: suite.cmd,
-      cwd: cwdRel,
-      parser: suite.parser,
-      toolchain: {moon: moonVer, node: process.version, platform: process.platform, arch: process.arch},
-      archives,
-      exit_code: res.status ?? -1,
-      duration_ms: durationMs,
-      parsed_ok: parsed.ok,
-      parse_reason: parsed.reason,
-      counts: parsed.counts,
-      observed_exceptions: parsed.observedExceptions,
-      declared_exceptions: suite.declared_exceptions ?? [],
-    }
-    writeFileSync(join(opts.resultsDir, `${suite.id}.json`), JSON.stringify(record, null, 2) + '\n', 'utf8')
+function atomicWriteJson(outPath, obj) {
+  const dir = dirname(outPath)
+  mkdirSync(dir, {recursive: true})
+  const tmpPath = `${outPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+  try {
+    writeFileSync(tmpPath, JSON.stringify(obj, null, 2) + '\n', 'utf8')
+    renameSync(tmpPath, outPath)
+  } catch (e) {
+    if (existsSync(tmpPath)) rmSync(tmpPath, {force: true})
+    throw e
   }
 }
 
+if (opts.run) {
+  const runId = `${Date.now()}-${randomBytes(6).toString('hex')}`
+  const targetDir = resolve(opts.resultsDir)
+  mkdirSync(dirname(targetDir), {recursive: true})
+  const stageDir = `${targetDir}.tmp-${runId}`
+  mkdirSync(stageDir, {recursive: true})
+  try {
+    for (const suite of plan.required_suites) {
+      const bin = resolveBin(suite.cmd[0])
+      const args = suite.cmd.slice(1)
+      const cwdRel = suite.cwd ?? '.'
+      const cwd = resolve(cwdRel)
+      const t0 = Date.now()
+      const res = spawnSync(bin, args, {cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})
+      const durationMs = Date.now() - t0
+      const parsed = parseSuiteOutput(suite.parser, res.stdout)
+      const record = {
+        schema_version: plan.schema_version,
+        id: suite.id,
+        plan_sha256: planSha,
+        run_id: runId,
+        git_sha: actualHead,
+        git_dirty: gitDirtyBefore,
+        command: suite.cmd.join(' '),
+        cmd_args: suite.cmd,
+        cwd: cwdRel,
+        parser: suite.parser,
+        toolchain: {moon: moonVer, node: process.version, platform: process.platform, arch: process.arch},
+        archives,
+        exit_code: res.status ?? -1,
+        duration_ms: durationMs,
+        parsed_ok: parsed.ok,
+        parse_reason: parsed.reason,
+        counts: parsed.counts,
+        observed_exceptions: parsed.observedExceptions,
+        declared_exceptions: suite.declared_exceptions ?? [],
+      }
+      writeFileSync(join(stageDir, `${suite.id}.json`), JSON.stringify(record, null, 2) + '\n', 'utf8')
+    }
+    // Atomically swap staged run directory into resultsDir so stale files cannot backfill missing suites.
+    const backupDir = `${targetDir}.old-${runId}`
+    const hadOld = existsSync(targetDir)
+    if (hadOld) renameSync(targetDir, backupDir)
+    try {
+      renameSync(stageDir, targetDir)
+    } catch (e) {
+      if (hadOld && existsSync(backupDir) && !existsSync(targetDir)) renameSync(backupDir, targetDir)
+      throw e
+    }
+    if (hadOld && existsSync(backupDir)) rmSync(backupDir, {recursive: true, force: true})
+  } catch (e) {
+    if (existsSync(stageDir)) rmSync(stageDir, {recursive: true, force: true})
+    throw e
+  }
+}
+
+mkdirSync(opts.resultsDir, {recursive: true})
 const gitDirtyAfter = ((spawnSync('git', ['status', '--porcelain'], {encoding: 'utf8'}).stdout ?? '').trim().length > 0)
 const suitesOut = []
 let passedCount = 0, failedCount = 0, notRunCount = 0, exceptionCount = 0
 let anyDirty = gitDirtyBefore || gitDirtyAfter
 let runIdSeen = null
+let toolchainSeen = null
 let archivesMismatch = false
 
 for (const suite of plan.required_suites) {
@@ -312,24 +350,69 @@ for (const suite of plan.required_suites) {
     continue
   }
   const fail = reason => { failedCount++; suitesOut.push({id: suite.id, status: 'failed', reason, exit_code: rec?.exit_code ?? null}) }
+  if (typeof rec.schema_version !== 'string' || rec.schema_version !== plan.schema_version) { fail('missing_or_wrong_schema_version'); continue }
   if (rec.id !== suite.id) { fail('suite_id_mismatch'); continue }
   if (rec.plan_sha256 !== planSha) { fail('plan_sha256_mismatch'); continue }
   if (!arraysEqual(rec.cmd_args, suite.cmd) || rec.command !== suite.cmd.join(' ')) { fail('command_mismatch'); continue }
   if ((rec.cwd ?? '.') !== (suite.cwd ?? '.')) { fail('cwd_mismatch'); continue }
   if (rec.parser !== suite.parser) { fail('parser_mismatch'); continue }
   if (typeof rec.git_sha !== 'string' || rec.git_sha !== effectiveSha) { fail('stale_git_sha'); continue }
-  if (!rec.toolchain || rec.toolchain.platform !== process.platform || rec.toolchain.arch !== process.arch) { fail('platform_mismatch'); continue }
+  if (typeof rec.git_dirty !== 'boolean') { fail('missing_or_invalid_git_dirty'); continue }
+  if (!rec.toolchain || typeof rec.toolchain !== 'object') { fail('missing_toolchain'); continue }
+  for (const tk of ['moon', 'node', 'platform', 'arch']) {
+    if (typeof rec.toolchain[tk] !== 'string' || !rec.toolchain[tk].trim()) {
+      fail(`missing_toolchain_field:${tk}`)
+      rec = null
+      break
+    }
+  }
+  if (!rec) continue
+  if (toolchainSeen === null) {
+    toolchainSeen = {
+      moon: rec.toolchain.moon,
+      node: rec.toolchain.node,
+      platform: rec.toolchain.platform,
+      arch: rec.toolchain.arch,
+    }
+  } else if (
+    rec.toolchain.moon !== toolchainSeen.moon ||
+    rec.toolchain.node !== toolchainSeen.node ||
+    rec.toolchain.platform !== toolchainSeen.platform ||
+    rec.toolchain.arch !== toolchainSeen.arch
+  ) {
+    fail('toolchain_mismatch')
+    continue
+  }
+  if (!opts.offlineVerify) {
+    if (rec.toolchain.platform !== process.platform || rec.toolchain.arch !== process.arch) {
+      fail('platform_mismatch')
+      continue
+    }
+    if (!syntheticTestMode && (rec.toolchain.node !== process.version || rec.toolchain.moon !== moonVer)) {
+      fail('toolchain_version_mismatch')
+      continue
+    }
+  }
   if (typeof rec.run_id !== 'string' || !rec.run_id) { fail('missing_run_id'); continue }
   if (runIdSeen === null) runIdSeen = rec.run_id
   else if (rec.run_id !== runIdSeen) { fail('mismatched_run_id'); continue }
   if (rec.git_dirty === true) anyDirty = true
-  if (opts.requireArchives) {
-    const recLib = rec.archives?.mooncakes_library_zip?.sha256 ?? null
-    const recCli = rec.archives?.standalone_cli_zip?.sha256 ?? null
-    const curLib = archives.mooncakes_library_zip?.sha256 ?? null
-    const curCli = archives.standalone_cli_zip?.sha256 ?? null
-    if (!curLib || !curCli || recLib !== curLib || recCli !== curCli) {
-      archivesMismatch = true
+
+  // Always check archive consistency so missing/mismatched archives ALWAYS block release_eligible,
+  // even when --require-archives is omitted in dev mode.
+  const recLib = rec.archives?.mooncakes_library_zip?.sha256 ?? null
+  const recCli = rec.archives?.standalone_cli_zip?.sha256 ?? null
+  const curLib = archives.mooncakes_library_zip?.sha256 ?? null
+  const curCli = archives.standalone_cli_zip?.sha256 ?? null
+  const archiveConsistent = Boolean(
+    rec.archives && typeof rec.archives === 'object' &&
+    typeof recLib === 'string' && recLib.length === 64 &&
+    typeof recCli === 'string' && recCli.length === 64 &&
+    curLib && curCli && recLib === curLib && recCli === curCli,
+  )
+  if (!archiveConsistent) {
+    archivesMismatch = true
+    if (opts.requireArchives) {
       fail('archive_sha256_mismatch')
       continue
     }
@@ -371,9 +454,11 @@ const archivesOk = Boolean(archives.mooncakes_library_zip && archives.standalone
 const releaseEligible = !syntheticTestMode && checksOk && !anyDirty && archivesOk
 
 const manifest = {
-  schema_version: '3.0',
+  schema_version: plan.schema_version,
   kind: 'runtime_acceptance_evidence',
+  attestation_note: 'SHA-256 digests and toolchain equality checks verify local consistency only; they do NOT constitute cryptographic signatures or supply-chain provenance attestations.',
   synthetic_test_mode: syntheticTestMode,
+  offline_verify_mode: opts.offlineVerify,
   package: plan.package,
   plan_sha256: planSha,
   run_id: runIdSeen,
@@ -381,7 +466,7 @@ const manifest = {
   git_dirty_before: gitDirtyBefore,
   git_dirty_after: gitDirtyAfter,
   any_dirty: anyDirty,
-  toolchain: {moon: moonVer, node: process.version, platform: process.platform, arch: process.arch},
+  toolchain: opts.offlineVerify && toolchainSeen ? toolchainSeen : {moon: moonVer, node: process.version, platform: process.platform, arch: process.arch},
   archives,
   summary: {
     required: plan.required_suites.length,
@@ -401,8 +486,7 @@ const manifest = {
   external_or_manual_backlog: plan.external_or_manual_backlog,
 }
 
-mkdirSync(dirname(opts.out), {recursive: true})
-writeFileSync(opts.out, JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+atomicWriteJson(opts.out, manifest)
 console.log(JSON.stringify({ok: manifest.summary.overall_ok, out: opts.out, summary: manifest.summary}))
 if (opts.strict && (!checksOk || (anyDirty && !opts.allowDirty) || (opts.requireArchives && !archivesOk))) {
   process.exit(1)

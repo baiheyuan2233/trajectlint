@@ -135,7 +135,7 @@ const hashUnpackedArchive = zPath => {
     const contentSha = createHash('sha256')
       .update(JSON.stringify(Object.fromEntries(Object.entries(hashes).sort())))
       .digest('hex')
-    return {d, contentSha, mismatches, crlfFiles}
+    return {d, contentSha, hashes, mismatches, crlfFiles}
   } catch (e) {
     rmSync(d, {recursive: true, force: true})
     throw e
@@ -143,6 +143,7 @@ const hashUnpackedArchive = zPath => {
 }
 
 const firstCheck = hashUnpackedArchive(zipPath)
+let mooncakesFilesJson = null
 try {
   if (firstCheck.mismatches.length > 0) {
     throw new Error(`Archive file SHA256 mismatch: ${firstCheck.mismatches.join(', ')}`)
@@ -150,6 +151,26 @@ try {
   if (firstCheck.crlfFiles.length > 0) {
     throw new Error(`Packaged files contain CRLF line endings (expected unified LF): ${firstCheck.crlfFiles.join(', ')}`)
   }
+  // Emit sorted per-file inventory for cross-platform archive tracking
+  const sortedEntries = Object.keys(firstCheck.hashes).sort().map(rel => {
+    const b = readFileSync(join(firstCheck.d, rel))
+    return {path: rel, size_bytes: b.length, sha256: firstCheck.hashes[rel]}
+  })
+  const gitSha = (spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout ?? '').trim() || 'unknown'
+  const moonVer = (spawnSync(process.platform === 'win32' && existsSync(`${process.env.USERPROFILE}\\.moon\\bin\\moon.exe`) ? `${process.env.USERPROFILE}\\.moon\\bin\\moon.exe` : 'moon', ['version'], {encoding: 'utf8'}).stdout ?? '').trim() || 'unknown'
+  const filesJsonPath = resolve(`_build/publish/${pkgName}-${version}.files.json`)
+  const filesPayload = {
+    archive: `_build/publish/${pkgName}-${version}.zip`,
+    zip_size_bytes: zipBytes.length,
+    zip_sha256: sha256,
+    normalized_content_sha256: firstCheck.contentSha,
+    build_source: {git_sha: gitSha, node_version: process.version, moon_version: moonVer, platform: process.platform, arch: process.arch},
+    file_count: sortedEntries.length,
+    files: sortedEntries,
+  }
+  mooncakesFilesJson = `_build/publish/${pkgName}-${version}.files.json`
+  const {writeFileSync} = await import('node:fs')
+  writeFileSync(filesJsonPath, JSON.stringify(filesPayload, null, 2) + '\n', 'utf8')
   // Standalone check & test outside any parent moon.work
   run('moon', ['check', '--deny-warn'], firstCheck.d)
   run('moon', ['test', '--target', 'wasm-gc'], firstCheck.d)
@@ -168,6 +189,7 @@ try {
   console.log(JSON.stringify({
     ok: true,
     archive: `_build/publish/${pkgName}-${version}.zip`,
+    files_manifest: mooncakesFilesJson,
     size_bytes: zipBytes.length,
     sha256,
     canonical_content_sha256: firstCheck.contentSha,

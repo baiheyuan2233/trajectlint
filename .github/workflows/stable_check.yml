@@ -158,10 +158,22 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-evidence-${{ matrix.os }}
-          path: _build/acceptance/real/
+          path: |
+            _build/acceptance/real/
+            _build/publish/*.files.json
+
+      - name: Upload canonical CLI bundle from ubuntu-latest
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trajectlint-cli-canonical
+          path: |
+            _build/publish/trajectlint-cli-0.2.0.zip
+            _build/publish/trajectlint-cli-0.2.0.files.json
 
   cli-bundle-node-matrix:
     name: cli-bundle (${{ matrix.os }}, node ${{ matrix.node }})
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -182,6 +194,16 @@ jobs:
 
       - name: Verify exact Node version
         run: node --version
+
+      - name: Download canonical CLI bundle and verify SHA-256
+        uses: actions/download-artifact@v4
+        with:
+          name: trajectlint-cli-canonical
+          path: _build/canonical
+
+      - name: Verify canonical CLI bundle SHA-256 & run under Node ${{ matrix.node }}
+        run: |
+          node -e "const fs=require('fs'),c=require('crypto');const m=JSON.parse(fs.readFileSync('_build/canonical/trajectlint-cli-0.2.0.files.json','utf8'));const h=c.createHash('sha256').update(fs.readFileSync('_build/canonical/trajectlint-cli-0.2.0.zip')).digest('hex');if(h!==m.zip_sha256)process.exit(1);console.log('CANONICAL_OK',h)"
 
       - name: Build root release JS bridge
         run: |

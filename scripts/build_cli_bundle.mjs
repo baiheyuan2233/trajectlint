@@ -157,11 +157,32 @@ z.close()`
   }
 
   const zipBytes = readFileSync(zipPath)
+  const zipSha = createHash('sha256').update(zipBytes).digest('hex')
+  const sortedEntries = [...filesToZip].sort().map(rel => {
+    const b = readFileSync(join(stage, rel))
+    return {path: rel, size_bytes: b.length, sha256: createHash('sha256').update(b).digest('hex')}
+  })
+  const normalizedContentSha = createHash('sha256')
+    .update(sortedEntries.map(e => `${e.path}:${e.size_bytes}:${e.sha256}`).join('\n') + '\n', 'utf8')
+    .digest('hex')
+  const filesJsonPath = join(outDir, `trajectlint-cli-${ver}.files.json`)
+  writeFileSync(filesJsonPath, JSON.stringify({
+    archive: `_build/publish/trajectlint-cli-${ver}.zip`,
+    zip_size_bytes: zipBytes.length,
+    zip_sha256: zipSha,
+    normalized_content_sha256: normalizedContentSha,
+    build_source: {git_sha: gitSha, node_version: nodeVer, moon_version: moonVer, platform: process.platform, arch: process.arch, profile: 'js-release'},
+    file_count: sortedEntries.length,
+    files: sortedEntries,
+  }, null, 2) + '\n', 'utf8')
+
   console.log(JSON.stringify({
     ok: true,
     archive: `_build/publish/trajectlint-cli-${ver}.zip`,
+    files_manifest: `_build/publish/trajectlint-cli-${ver}.files.json`,
     size_bytes: zipBytes.length,
-    sha256: createHash('sha256').update(zipBytes).digest('hex'),
+    sha256: zipSha,
+    normalized_content_sha256: normalizedContentSha,
     file_count: filesToZip.length,
     included_in_mooncakes: false,
   }, null, 2))

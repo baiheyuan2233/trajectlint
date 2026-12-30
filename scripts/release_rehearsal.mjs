@@ -61,8 +61,23 @@ if (registrySmoke) {
 }
 
 // Default offline rehearsal (no account, no network publish, no moon login/publish).
-const rcOut = runCmd(process.execPath, ['scripts/run_release_candidate.mjs'])
-const rcJson = JSON.parse(rcOut.trim().split('\n').filter(Boolean).at(-1))
+runCmd(process.execPath, ['scripts/run_release_candidate.mjs'])
+
+const manifestPath = resolve('_build/acceptance/real/acceptance-manifest.json')
+if (!existsSync(manifestPath)) {
+  throw new Error('missing acceptance manifest on disk after run_release_candidate.mjs')
+}
+const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+const headSha = (spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout ?? '').trim()
+if (!manifest.run_id || typeof manifest.run_id !== 'string') {
+  throw new Error('manifest missing run_id')
+}
+if (manifest.git_sha !== headSha) {
+  throw new Error(`manifest git_sha mismatch: ${manifest.git_sha} != ${headSha}`)
+}
+if (manifest.summary?.release_eligible !== true || manifest.summary?.checks_ok !== true || manifest.summary?.archives_ok !== true) {
+  throw new Error(`manifest not release_eligible: ${JSON.stringify(manifest.summary)}`)
+}
 
 const npcOut = runCmd(process.execPath, ['scripts/verify_native_producer_consumer.mjs'])
 const npcJson = JSON.parse(npcOut.trim().split('\n').filter(Boolean).at(-1))
@@ -72,28 +87,39 @@ const cliZip = resolve(`_build/publish/trajectlint-cli-${version}.zip`)
 if (!existsSync(libZip) || !existsSync(cliZip)) {
   throw new Error('missing release archives after run_release_candidate.mjs')
 }
+const libSha = sha256(libZip)
+const cliSha = sha256(cliZip)
+if (manifest.archives?.mooncakes_library_zip?.sha256 !== libSha) {
+  throw new Error('manifest mooncakes_library_zip sha256 mismatch with disk archive')
+}
+if (manifest.archives?.standalone_cli_zip?.sha256 !== cliSha) {
+  throw new Error('manifest standalone_cli_zip sha256 mismatch with disk archive')
+}
 
 const summary = {
-  ok: Boolean(rcJson.ok && npcJson.ok),
+  ok: Boolean(manifest.summary.release_eligible && npcJson.ok),
   mode: 'offline_rehearsal',
   package: `baiheyuan2233/trajectlint@${version}`,
   release_candidate: {
-    overall_ok: rcJson.overall_ok,
-    release_eligible: rcJson.release_eligible,
-    git_sha: rcJson.git_sha,
-    summary: rcJson.summary,
+    run_id: manifest.run_id,
+    overall_ok: manifest.summary.overall_ok,
+    checks_ok: manifest.summary.checks_ok,
+    archives_ok: manifest.summary.archives_ok,
+    release_eligible: manifest.summary.release_eligible,
+    git_sha: manifest.git_sha,
+    summary: manifest.summary,
   },
   native_producer_consumer: npcJson,
   archives: {
     library: {
       path: `_build/publish/baiheyuan2233-trajectlint-${version}.zip`,
       size_bytes: readFileSync(libZip).length,
-      sha256: sha256(libZip),
+      sha256: libSha,
     },
     cli_bundle: {
       path: `_build/publish/trajectlint-cli-${version}.zip`,
       size_bytes: readFileSync(cliZip).length,
-      sha256: sha256(cliZip),
+      sha256: cliSha,
     },
   },
   registry_install: 'not_run',

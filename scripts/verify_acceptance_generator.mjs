@@ -1,6 +1,6 @@
-import {spawnSync} from 'node:child_process'
+import {spawn, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
@@ -144,6 +144,59 @@ try {
   const d16 = join(tmp, 'ok'); seedAll(d16)
   const r16 = invoke(d16, join(tmp, 'o16.json'), ['--allow-dirty'])
   check(r16.status === 0 && r16.manifest.summary.checks_ok === true && r16.manifest.summary.declared_exception === 1 && r16.manifest.summary.release_eligible === false, 'valid_synthetic')
+
+  // 17. Stage B evidence integrity negative matrix:
+  //     other-moon-version, other-node-version, missing-dirty, non-bool-dirty, missing-schema, wrong-schema
+  const d17m = join(tmp, 'omoon'); seedAll(d17m, s => s.id === 'moon_test_js' ? {toolchain: {moon: 'different-moon', node: process.version, platform: process.platform, arch: process.arch}} : null)
+  const r17m = invoke(d17m, join(tmp, 'o17m.json'), ['--allow-dirty'])
+  check(r17m.status === 1 && r17m.manifest.suites.some(x => x.reason === 'toolchain_mismatch'), 'other_moon_version')
+
+  const d17n = join(tmp, 'onode'); seedAll(d17n, s => s.id === 'moon_test_js' ? {toolchain: {moon: 'moon-test', node: 'v18.0.0', platform: process.platform, arch: process.arch}} : null)
+  const r17n = invoke(d17n, join(tmp, 'o17n.json'), ['--allow-dirty'])
+  check(r17n.status === 1 && r17n.manifest.suites.some(x => x.reason === 'toolchain_mismatch'), 'other_node_version')
+
+  const d17d = join(tmp, 'nodirty'); seedAll(d17d, s => {
+    if (s.id !== 'moon_test_js') return null
+    const base = {schema_version: plan.schema_version, id: s.id, plan_sha256: planSha, run_id: runId, git_sha: sha, command: s.cmd.join(' '), cmd_args: s.cmd, cwd: s.cwd ?? '.', parser: s.parser, toolchain: {moon: 'moon-test', node: process.version, platform: process.platform, arch: process.arch}, archives: {mooncakes_library_zip: null, standalone_cli_zip: null}, exit_code: 0, parsed_ok: true, counts: goodCountsFor(s), observed_exceptions: []}
+    return JSON.stringify(base)
+  })
+  const r17d = invoke(d17d, join(tmp, 'o17d.json'), ['--allow-dirty'])
+  check(r17d.status === 1 && r17d.manifest.suites.find(x => x.id === 'moon_test_js').reason === 'missing_or_invalid_git_dirty', 'missing_dirty')
+
+  const d17db = join(tmp, 'baddirty'); seedAll(d17db, s => s.id === 'moon_test_js' ? {git_dirty: 'false'} : null)
+  check(invoke(d17db, join(tmp, 'o17db.json'), ['--allow-dirty']).status === 1, 'non_bool_dirty')
+
+  const d17s = join(tmp, 'noschema'); seedAll(d17s, s => {
+    if (s.id !== 'moon_test_js') return null
+    const base = {id: s.id, plan_sha256: planSha, run_id: runId, git_sha: sha, git_dirty: false, command: s.cmd.join(' '), cmd_args: s.cmd, cwd: s.cwd ?? '.', parser: s.parser, toolchain: {moon: 'moon-test', node: process.version, platform: process.platform, arch: process.arch}, archives: {mooncakes_library_zip: null, standalone_cli_zip: null}, exit_code: 0, parsed_ok: true, counts: goodCountsFor(s), observed_exceptions: []}
+    return JSON.stringify(base)
+  })
+  const r17s = invoke(d17s, join(tmp, 'o17s.json'), ['--allow-dirty'])
+  check(r17s.status === 1 && r17s.manifest.suites.find(x => x.id === 'moon_test_js').reason === 'missing_or_wrong_schema_version', 'missing_schema')
+
+  const d17sw = join(tmp, 'wschema'); seedAll(d17sw, s => s.id === 'moon_test_js' ? {schema_version: '2.0'} : null)
+  check(invoke(d17sw, join(tmp, 'o17sw.json'), ['--allow-dirty']).status === 1, 'wrong_schema')
+
+  // 18. Archive missing / mismatch blocks release_eligible even WITHOUT --require-archives
+  const d18a = join(tmp, 'badarch'); seedAll(d18a, s => s.id === 'moon_test_js' ? {archives: {mooncakes_library_zip: {sha256: '0'.repeat(64)}, standalone_cli_zip: {sha256: '0'.repeat(64)}}} : null)
+  const r18dev = invoke(d18a, join(tmp, 'o18dev.json'), ['--allow-dirty'])
+  check(r18dev.manifest.summary.archives_ok === false && r18dev.manifest.summary.release_eligible === false, 'bad_archive_dev_blocks_release')
+  const r18req = invoke(d18a, join(tmp, 'o18req.json'), ['--allow-dirty', '--require-archives'])
+  check(r18req.status === 1 && r18req.manifest.summary.archives_ok === false && r18req.manifest.summary.release_eligible === false, 'bad_archive_strict_fails')
+
+  // 19. --offline-verify accepts matching foreign platform records while still enforcing per-run uniformity
+  const d19 = join(tmp, 'off'); seedAll(d19, s => ({toolchain: {moon: 'moon-ci', node: 'v24.24.0', platform: 'linux', arch: 'x64'}}))
+  const r19 = invoke(d19, join(tmp, 'o19.json'), ['--allow-dirty', '--offline-verify'])
+  check(r19.status === 0 && r19.manifest.summary.checks_ok === true && r19.manifest.toolchain.platform === 'linux' && r19.manifest.offline_verify_mode === true, 'offline_verify_uniform')
+
+  // 20. Concurrent aggregation with one cancelled child: winner manifest remains intact and valid JSON
+  const outWin = join(tmp, 'win.json')
+  const outCancel = join(tmp, 'cancel.json')
+  const pCancel = spawn(process.execPath, ['scripts/generate_acceptance_manifest.mjs', '--results-dir', d16, '--out', outCancel, '--synthetic-test-sha', sha, '--allow-dirty'])
+  pCancel.kill('SIGTERM')
+  const rWin = invoke(d16, outWin, ['--allow-dirty'])
+  await new Promise(r => pCancel.on('close', r))
+  check(rWin.status === 0 && rWin.manifest.summary.checks_ok === true && !existsSync(outCancel + '.tmp'), 'concurrent_cancel_isolated')
 
   console.log(JSON.stringify({ok: true, checks_passed: passed, required_suites: plan.required_suites.length}))
 } finally {
