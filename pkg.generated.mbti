@@ -83,6 +83,8 @@ pub fn render_provenance_json_with_rule_counts(ProvenanceAuditReport, Map[String
 
 pub fn render_provenance_markdown(ProvenanceAuditReport) -> String
 
+pub fn replay_wait_jsonl(String) -> Result[WaitReplay, String]
+
 pub fn scan_line_call_ids(String, Array[String]) -> Unit
 
 pub fn scan_line_call_ids_checked(String, Array[String]) -> Result[Unit, String]
@@ -403,6 +405,40 @@ pub(all) enum UnverifiableReason {
 pub(all) enum Verdict {
   Go
   Hold
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct WaitDecision {
+  row : Int32
+  turn : Int32
+  reason : String
+  wait_ms : Int32
+  critical_turn : Int32
+  critical_call : Int32
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct WaitPolicyResult {
+  budget_ms : Int32
+  shifted_answers : Int32
+  wait_upper_ms : Int64
+  late_edges : Int32
+  verified : Int32
+  unverifiable : Int32
+  failed : Int32
+  p0 : Int32
+  verdict : String
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct WaitReplay {
+  rows : Int32
+  answers : Int32
+  candidates : Int32
+  excluded : Int32
+  policies : Array[WaitPolicyResult]
+  details : Array[WaitDecision]
+  omitted : Int32
 }
 
 // Type aliases

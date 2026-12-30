@@ -15,6 +15,7 @@ const REQUIRED_PATHS = [
   'scanner.mbt',
   'auditor.mbt',
   'provenance.mbt',
+  'wait_replay.mbt',
   'cmd/bridge/bridge.mbt',
   'cmd/main/main.mbt',
 ]

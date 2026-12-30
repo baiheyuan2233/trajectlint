@@ -266,3 +266,12 @@ pub fn b2_abort(handle : Int32) -> Unit {
     None => ()
   }
 }
+
+///|
+#export_name("replay_wait")
+pub fn replay_wait(input : String) -> String {
+  match @lib.replay_wait_jsonl(input) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}

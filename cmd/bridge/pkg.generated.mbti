@@ -28,6 +28,8 @@ pub fn b2_stream_begin(String, Bool) -> Int32
 
 pub fn redact(String) -> String
 
+pub fn replay_wait(String) -> String
+
 pub fn stream_abort(Int32) -> Unit
 
 pub fn stream_begin(Bool) -> Int32
