@@ -275,3 +275,12 @@ pub fn replay_wait(input : String) -> String {
     Err(_) => ""
   }
 }
+
+///|
+#export_name("diagnose_causal")
+pub fn diagnose_causal(input : String) -> String {
+  match @lib.diagnose_causal_jsonl(input) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}

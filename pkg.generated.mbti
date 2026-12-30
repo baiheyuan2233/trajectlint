@@ -23,6 +23,10 @@ pub fn b2_parse_snapshot_token(String) -> Result[(Array[String], Int64, UInt64, 
 
 pub fn b2_scan_dup_ids_json(String) -> String
 
+pub fn backward_reachable(CausalGraph, Array[Int32], Bool) -> Array[Int32]
+
+pub fn build_causal_graph(Int32, ProvenanceTrajectory) -> CausalGraph
+
 pub fn check_no_duplicate_json_keys(String) -> Result[Unit, String]
 
 pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
@@ -30,6 +34,14 @@ pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
 
 pub fn content_fingerprint(String) -> String
+
+pub fn critical_path(CausalGraph) -> (Array[Int32], Int64, Bool)
+
+pub fn cycle_sccs(Array[Array[Int32]], CausalGraph) -> Array[Array[Int32]]
+
+pub fn diagnose_causal_jsonl(String) -> Result[CausalDiagnosisReport, String]
+
+pub fn diagnose_single_trajectory(Int32, ProvenanceTrajectory, max_export_nodes? : Int32, max_export_edges? : Int32) -> (TrajectoryCausalReport, Verdict)
 
 pub fn extract_host(String) -> String
 
@@ -88,6 +100,12 @@ pub fn replay_wait_jsonl(String) -> Result[WaitReplay, String]
 pub fn scan_line_call_ids(String, Array[String]) -> Unit
 
 pub fn scan_line_call_ids_checked(String, Array[String]) -> Result[Unit, String]
+
+pub fn tarjan_scc(CausalGraph) -> Array[Array[Int32]]
+
+pub fn topological_sort(CausalGraph) -> (Array[Int32], Bool)
+
+pub fn trace_explicit_path_to_root(CausalGraph, Int32, Array[Int32]) -> (Array[Int32], Array[CausalEdgeKind])
 
 pub fn utf8_byte_len(String) -> Int32
 
@@ -201,6 +219,79 @@ pub(all) enum CallStatus {
   Failed
 }
 
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct CausalDiagnosisReport {
+  total_rows : Int32
+  verdict : String
+  total_provable_violations : Int32
+  total_candidate_root_causes : Int32
+  total_insufficient_evidence : Int32
+  trajectories : Array[TrajectoryCausalReport]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct CausalEdge {
+  from : Int32
+  to : Int32
+  kind : CausalEdgeKind
+  epistemic : EdgeEpistemic
+  weight_ms : Int64
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum CausalEdgeKind {
+  TurnOrder
+  CallLifecycle
+  RetryChain
+  AnswerCites
+  ParallelGroupMember
+  TemporalPrecedence
+}
+
+pub struct CausalGraph {
+  row : Int32
+  trajectory_ref : String
+  nodes : Array[CausalNode]
+  edges : Array[CausalEdge]
+  adj : Array[Array[Int32]]
+  rev_adj : Array[Array[Int32]]
+  call_start_nodes : Map[String, Array[Int32]]
+  call_finish_nodes : Map[String, Array[Int32]]
+  call_delivery_nodes : Map[String, Array[Int32]]
+  call_turn_pos : Map[String, Int32]
+  call_pos_map : Map[String, Int32]
+  call_status_map : Map[String, CallStatus]
+  call_retry_of_map : Map[String, String]
+  citation_nodes : Array[(Int32, Int32, Int32, Array[String], ClaimRole)]
+  turn_answer_nodes : Array[(Int32, Int32)]
+  call_retry_node : Map[String, Int32]
+  node_call_id : Map[Int32, String]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct CausalNode {
+  id : Int32
+  row : Int32
+  turn_pos : Int32
+  call_pos : Int32
+  citation_pos : Int32
+  kind : CausalNodeKind
+  has_timestamp : Bool
+  timestamp_ms : Int64
+  status_tag : String
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum CausalNodeKind {
+  UserTurn
+  AssistantAnswer
+  ToolCallStart
+  ToolCallFinish
+  ToolDelivery
+  CitationRef
+  RetryAttempt
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) struct CitationAuditResult {
   turn_pos : Int32
@@ -227,6 +318,19 @@ pub(all) struct DatasetStats {
   unique_domains : Int32
   avg_call_latency_ms : Int64
   max_call_latency_ms : Int64
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum EdgeEpistemic {
+  Explicit
+  Inferred
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum EpistemicClass {
+  ProvableViolation
+  CandidateRootCause
+  InsufficientEvidence
 }
 
 #derive(Eq, @debug.Debug)
@@ -338,6 +442,23 @@ pub(all) struct ProvenanceTrajectory {
   provenance : TrajectoryProvenance
 }
 
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct RootCauseGroup {
+  group_id : Int32
+  row : Int32
+  trajectory_ref : String
+  epistemic : EpistemicClass
+  primary_rule : String
+  first_violating_node : Int32
+  upstream_root_node : Int32
+  affected_answer_nodes : Array[Int32]
+  evidence_path_nodes : Array[Int32]
+  evidence_path_edges : Array[CausalEdgeKind]
+  grouped_alert_count : Int32
+  summary_code : String
+  missing_info_reasons : Array[String]
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum Severity {
   P0Critical
@@ -366,6 +487,24 @@ pub(all) struct Trajectory {
   turns : Array[Turn]
   unresolved_items : Array[String]
   referenced_call_ids : Array[String]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct TrajectoryCausalReport {
+  row : Int32
+  trajectory_ref : String
+  node_count : Int32
+  edge_count : Int32
+  explicit_edge_count : Int32
+  inferred_edge_count : Int32
+  is_dag : Bool
+  cycle_count : Int32
+  critical_path_nodes : Array[Int32]
+  critical_path_ms : Int64
+  nodes : Array[CausalNode]
+  edges : Array[CausalEdge]
+  root_causes : Array[RootCauseGroup]
+  truncated_graph : Bool
 }
 
 #derive(Eq, @debug.Debug)

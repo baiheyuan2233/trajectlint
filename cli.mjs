@@ -23,7 +23,7 @@ function resolveBridgeUrl() {
   throw new Error('trajectlint JS bridge not found')
 }
 
-let bridge, audit, audit_provenance, audit_publishable, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
+let bridge, audit, audit_provenance, audit_publishable, diagnose_causal, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
 let validator
 
 function time(ns) {
@@ -169,6 +169,7 @@ async function run(args) {
   let provenance = false
   let strict = false
   let stream = false
+  let diagnose = false
   while (args.length > 0 && args[0].startsWith('--')) {
     const flag = args.shift()
     if (flag === '--otlp') otlp = true
@@ -178,6 +179,8 @@ async function run(args) {
       strict = true
     } else if (flag === '--stream') {
       stream = true
+    } else if (flag === '--diagnose') {
+      diagnose = true
     } else {
       throw new Error('unknown flag')
     }
@@ -185,6 +188,15 @@ async function run(args) {
   const [file, flag, destination] = args
   requireValid(Boolean(file))
   requireValid(args.length === 1 || (args.length === 3 && flag === '--redact' && Boolean(destination) && destination !== '-'))
+  if (diagnose) {
+    requireValid(!destination && !otlp && !stream && Boolean(diagnose_causal))
+    const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
+    const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
+    validator.validateJsonlText(input)
+    const out = diagnose_causal(input)
+    requireValid(out !== '')
+    return JSON.parse(out)
+  }
   // Never silently fall back from `--stream` to full-batch when combined with incompatible flags.
   if (stream) {
     requireValid(!destination && !otlp)
@@ -220,6 +232,7 @@ try {
   bridge = await import(resolveBridgeUrl())
   ;({audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish} = bridge)
   audit_publishable = typeof bridge.audit_publishable === 'function' ? bridge.audit_publishable : null
+  diagnose_causal = typeof bridge.diagnose_causal === 'function' ? bridge.diagnose_causal : null
   stream_begin_publishable = typeof bridge.stream_begin_publishable === 'function' ? bridge.stream_begin_publishable : null
   stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
   validator = createTrajectlintValidator(redact)
@@ -229,7 +242,7 @@ try {
 } catch {
   console.error(JSON.stringify({
     error: 'Invalid arguments, missing bridge, input, unsupported fields, or file I/O failure',
-    usage: 'node cli.mjs [--otlp] [--stream] [--provenance|--provenance-strict] FILE|- [--redact NEW_FILE]',
+    usage: 'node cli.mjs [--otlp] [--stream] [--provenance|--provenance-strict] [--diagnose] FILE|- [--redact NEW_FILE]',
   }))
   process.exitCode = 2
 }
