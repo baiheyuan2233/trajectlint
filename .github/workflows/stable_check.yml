@@ -75,11 +75,13 @@ jobs:
           node scripts/eval_wait_first_virtual.mjs
           node scripts/demo_staged_async_prediction.mjs
           node scripts/verify_external_pocketflow.mjs
+          node scripts/demo_pocketflow_decision_tradeoff.mjs
           node scripts/verify_workbench.mjs
+          node scripts/verify_cdp_launcher.mjs
           node scripts/eval_fault_diagnosis.mjs --ci
 
       - name: Real Chrome CDP workbench regression (Ubuntu & Windows)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest'
         run: node scripts/verify_workbench_browser.mjs
 
       - name: Upload offline audit lab

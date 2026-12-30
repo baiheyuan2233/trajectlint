@@ -8,7 +8,18 @@
 [![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-green.svg)](moon.mod)
 **[安装 v0.2.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint)** · [发布源码](https://github.com/baiheyuan2233/trajectlint/tree/6cfddc6e603864f3dc6fd715275b1c2688181ec5) · [下载离线演示与 CLI](https://github.com/baiheyuan2233/trajectlint/actions/runs/52712910257#artifacts)（选择 `trajectlint-replay`，下载需登录 GitHub） · [三种使用场景与复验](docs/release-0.2.0.md)
 
-**工具已完成，助手就一定收到了结果吗？** 同一句“有货，售价 89 元”，价格回调在回答之后才交付，严格模式就会拦下这条引用。需要在脱敏时同时校验引用，请使用 `--provenance-strict` 和 `--redact`。单独脱敏不执行 R08。
+**工具已完成，助手就一定收到了结果吗？收到了就一定真正用了吗？**  
+请严格区分三个层次：
+1. **已交付（Delivered）**：异步工具的结果已在回答时刻前抵达消费端（`delivered_at <= answer_at`）。
+2. **已引用（Cited）**：助手在轨迹中显式声明了引用该 `call_id` 的主张（TrajectLint `--provenance-strict` 严格审计校验 **Delivered + Cited**，即 `R08`；单独脱敏不执行 `R08`）。
+3. **已使用（Used）**：回答正文确实由决策时刻冻结的证据快照生成，而非静态模板或后台目录。TrajectLint 的通用轨迹审计**不猜测自然语言事实**；在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中，维护方通过 `decision_snapshot` 与限定范围的确定性字段一致性检查器演示了 **Delivered + Cited + Used**：
+   - 先复现反例：等待全部结果、时序严格 `GO`，只把目录价格从 `89` 改为 `137`，静态答案仍答 `89`；
+   - 再验证修复：仅基于决策时刻已交付成功结果的快照生成答案与引用，答案随输入变为 `137`，未交付或失败字段显式暂缓（`independent_third_party_adoption = 0`）。
+
+```sh
+node scripts/demo_pocketflow_decision_tradeoff.mjs
+node scripts/verify_external_pocketflow.mjs
+```
 
 
 TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。

@@ -17,5 +17,8 @@
       "bytes": 1070,
       "sha256": "fb5c485e8148d1bac15c218836e457398a3ffc0187db2d4b5510ff9eac04efc3"
     }
-  ]
+  ],
+  "patch_file": "patches/trajectlint_recorder_and_wait_policy.patch",
+  "patch_bytes": 27924,
+  "patch_sha256": "19295e75c8da6574f394c31218931062717b1a5ffb4790c6c8d8319eaa0a1bed"
 }
