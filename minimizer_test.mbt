@@ -87,3 +87,58 @@ test "minimizer redacts PII before exporting reproducer and blocks R06 export" {
   assert_false(blocked.safe_to_write)
   assert_eq(blocked.redacted_jsonl, "")
 }
+
+///|
+test "minimizer and diagnosis never invent R08-FUTURE-EVIDENCE on cross-row duplicate IDs" {
+  let r1 = "{\"id\":\"order_a\",\"overall_status\":\"success\",\"unresolved_items\":[],\"referenced_call_ids\":[\"stock\",\"price\"],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"content\":\"q\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-01T00:00:06Z\",\"content\":\"a\",\"citations\":[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\"],\"role\":\"supporting\"},{\"claim_id\":\"sale_price\",\"call_ids\":[\"price\"],\"role\":\"supporting\"}],\"tool_calls\":[{\"call_id\":\"stock\",\"tool_name\":\"stock_lookup\",\"url\":\"https://shop.invalid/stock\",\"started_at\":\"2026-12-01T00:00:00.500Z\",\"finished_at\":\"2026-12-01T00:00:02.000Z\",\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-01T00:00:02.500Z\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic inventory record for item 13. Available in warehouse A, twelve units.\"},{\"call_id\":\"price\",\"tool_name\":\"price_lookup\",\"url\":\"https://shop.invalid/price\",\"started_at\":\"2026-12-01T00:00:01.500Z\",\"finished_at\":\"2026-12-01T00:00:03.500Z\",\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-01T00:00:08.000Z\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic price record for item 13. Current retail price is CNY 89 today.\"}]}]}"
+  let r2 = r1
+    .replace(old="order_a", new="order_b")
+    .replace(old="08.000Z", new="05.000Z")
+  let cross = r1 + "\n" + r2
+  let cross_rev = r2 + "\n" + r1
+
+  for batch in [cross, cross_rev] {
+    let diag = @trajectlint.diagnose_causal_jsonl(batch).unwrap()
+    assert_eq(diag.verdict, "HOLD")
+    for tr in diag.trajectories {
+      for rc in tr.root_causes {
+        assert_true(rc.primary_rule != "R08-FUTURE-EVIDENCE")
+      }
+    }
+    let env = @trajectlint.minimize_fault_repro_jsonl(
+      batch, "R08-FUTURE-EVIDENCE", 1337,
+    ).unwrap()
+    assert_eq(env.report.status, "target_absent")
+    assert_false(env.report.target_preserved)
+    assert_false(env.safe_to_write)
+    assert_eq(env.redacted_jsonl, "")
+    // Empty target rule -> target_absent
+    let empty_t = @trajectlint.minimize_fault_jsonl(batch, "", 1337).unwrap()
+    assert_eq(empty_t.status, "target_absent")
+    assert_false(empty_t.target_preserved)
+  }
+
+  // Cross-row duplicate conflict retains BOTH witness rows
+  let dup_min = @trajectlint.minimize_fault_jsonl(
+    cross, "R02-DUP-CALL-ID", 1337,
+  ).unwrap()
+  assert_eq(dup_min.minimized_rows, 2)
+  assert_true(dup_min.target_preserved)
+  assert_false(dup_min.is_global_minimum_proven)
+}
+
+///|
+test "minimizer supports explicit coordinate selection with duplicate claim_ids" {
+  let j = "{\"id\":\"dup_claim\",\"overall_status\":\"success\",\"unresolved_items\":[],\"referenced_call_ids\":[\"early_c\",\"late_c\"],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"content\":\"q\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-01T00:00:05Z\",\"content\":\"a\",\"citations\":[{\"claim_id\":\"same\",\"call_ids\":[\"early_c\"],\"role\":\"supporting\"},{\"claim_id\":\"same\",\"call_ids\":[\"late_c\"],\"role\":\"supporting\"}],\"tool_calls\":[{\"call_id\":\"early_c\",\"tool_name\":\"t\",\"url\":\"https://s.invalid/1\",\"started_at\":\"2026-12-01T00:00:01Z\",\"finished_at\":\"2026-12-01T00:00:02Z\",\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-01T00:00:03Z\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic valid body payload exceeding sixty-four UTF-8 bytes early.\"},{\"call_id\":\"late_c\",\"tool_name\":\"t\",\"url\":\"https://s.invalid/2\",\"started_at\":\"2026-12-01T00:00:01Z\",\"finished_at\":\"2026-12-01T00:00:02Z\",\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-01T00:00:08Z\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic valid body payload exceeding sixty-four UTF-8 bytes late.\"}]}]}"
+  let picked = @trajectlint.minimize_fault_selected_jsonl(
+    j, "R08-FUTURE-EVIDENCE", 1337, 1, 2, 2, 1,
+  ).unwrap()
+  assert_true(picked.target_preserved)
+  assert_true(picked.logical_binding_preserved)
+  assert_eq(picked.target_coordinate, "row[1].turn[2].citation[2].call[1]")
+  let wrong = @trajectlint.minimize_fault_selected_jsonl(
+    j, "R08-FUTURE-EVIDENCE", 1337, 1, 2, 1, 1,
+  ).unwrap()
+  assert_eq(wrong.status, "target_absent")
+  assert_false(wrong.target_preserved)
+}

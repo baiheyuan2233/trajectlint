@@ -5,6 +5,8 @@
 /// - `CandidateRootCause`: upstream failed/retried/delayed call linked explicitly
 /// - `InsufficientEvidence`: missing timestamps, missing citations, or duplicates
 /// Temporal correlation (`Inferred` edges) is NEVER reported as causation.
+/// Batch diagnosis runs ONE whole-batch strict audit so cross-row duplicate
+/// `call_id` ambiguity is NEVER collapsed into fabricated single-row faults.
 
 ///|
 #derive(Eq, Debug, ToJson)
@@ -120,7 +122,8 @@ fn summarize_epistemic(
 ) -> (EpistemicClass, String) {
   if rule_id == "R08-UNVERIFIABLE-EVIDENCE" ||
     rule_id == "R08-MISSING-CITATIONS" ||
-    rule_id == "R08-DUPLICATE-CALL-ID" {
+    rule_id == "R08-DUPLICATE-CALL-ID" ||
+    rule_id == "R08-MISSING-PARENT-CALL" {
     (InsufficientEvidence, "missing_or_ambiguous_evidence")
   } else if rule_id == "R08-FUTURE-EVIDENCE" {
     if has_upstream_retry {
@@ -132,6 +135,8 @@ fn summarize_epistemic(
     (ProvableViolation, "orphan_citation_target")
   } else if rule_id == "R08-RETRY-CYCLE" {
     (ProvableViolation, "explicit_retry_cycle")
+  } else if rule_id == "R08-PARENT-CYCLE" {
+    (ProvableViolation, "explicit_parent_cycle")
   } else if rule_id == "R08-INVALID-ASYNC-LIFECYCLE" {
     (ProvableViolation, "invalid_async_lifecycle")
   } else if rule_id == "R08-UNRECOVERED-FAILED-EVIDENCE" {
@@ -181,14 +186,24 @@ fn unverifiable_reason_code(r : UnverifiableReason) -> String {
 }
 
 ///|
-/// Build a complete, non-echoing `TrajectoryCausalReport` for one parsed row.
-pub fn diagnose_single_trajectory(
+/// Build a complete, non-echoing `TrajectoryCausalReport` for one parsed row
+/// using precomputed whole-batch findings and citation results so cross-row
+/// duplicate `call_id` ambiguity is NEVER lost.
+pub fn diagnose_single_trajectory_with_context(
   row : Int32,
   pt : ProvenanceTrajectory,
+  row_findings : Array[Finding],
+  row_citations : Array[CitationAuditResult],
+  row_verdict : Verdict,
+  parent_links~ : Array[(String, String)] = [],
   max_export_nodes~ : Int32 = 500,
   max_export_edges~ : Int32 = 1000,
 ) -> (TrajectoryCausalReport, Verdict) {
-  let g = build_causal_graph(row, pt)
+  let (g, missing_parents) = if parent_links.is_empty() {
+    (build_causal_graph(row, pt), [])
+  } else {
+    build_causal_graph_with_parents(row, pt, parent_links)
+  }
   let (_, is_dag) = topological_sort(g)
   let sccs = tarjan_scc(g)
   let cycles = cycle_sccs(sccs, g)
@@ -203,13 +218,6 @@ pub fn diagnose_single_trajectory(
     }
   }
 
-  let audit = audit_provenance_trajectories(
-    [pt],
-    config=ProvenanceConfig::strict(),
-  )
-
-  // Group alerts by `(upstream_root_node, primary_rule, epistemic)` to collapse
-  // multiple downstream citations/alerts sharing one upstream failure/retry root.
   let groups : Array[RootCauseGroup] = []
   let group_idx_map : Map[String, Int32] = Map([])
   let mut next_gid = 1
@@ -291,11 +299,10 @@ pub fn diagnose_single_trajectory(
   }
 
   let candidate_roots_seen : Map[Int32, Bool] = Map([])
-  // Keep track of citation-level findings so we don't double-count generic R08 findings
   let covered_rules : Map[String, Bool] = Map([])
 
-  // 1. Process exact citation_results (`cr.call_pos` is 1-based index into citation.call_ids!)
-  for cr in audit.citation_results {
+  // 1. Process exact whole-batch citation_results (`cr.call_pos` is 1-based index into citation.call_ids)
+  for cr in row_citations {
     let ans_node = find_answer_node_for_turn(g, cr.turn_pos)
     let cit_node = find_citation_node_for_pos(g, cr.turn_pos, cr.citation_pos)
     let mut cited_call_id = ""
@@ -355,9 +362,6 @@ pub fn diagnose_single_trajectory(
         }
         let up_node = if root_node >= 0 { root_node } else { v_node }
         upsert(ep, rule_id, v_node, up_node, ans_node, sum_code, "")
-        // If there is an explicit upstream failed/retried call, also emit a
-        // separate `CandidateRootCause` entry so operators clearly distinguish
-        // the provable downstream violation from the upstream triggering event.
         if has_retry_root &&
           root_node >= 0 &&
           !candidate_roots_seen.contains(root_node) {
@@ -385,23 +389,49 @@ pub fn diagnose_single_trajectory(
     }
   }
 
-  // 2. Process explicit graph cycles from iterative Tarjan SCC
+  // 2. Process missing explicit parent_call_id links (from SDK metadata)
+  let mut effective_verdict = row_verdict
+  for _mp in missing_parents {
+    effective_verdict = Hold
+    upsert(
+      InsufficientEvidence,
+      "R08-MISSING-PARENT-CALL",
+      -1,
+      -1,
+      -1,
+      "missing_parent_call",
+      "missing_parent_call_target",
+    )
+  }
+
+  // 3. Process explicit graph cycles from iterative Tarjan SCC
   for comp in cycles {
     let entry_node = comp[0]
-    covered_rules.set("R08-RETRY-CYCLE", true)
+    effective_verdict = Hold
+    let has_parent_edge = g.edges
+      .iter()
+      .any(fn(e) {
+        e.kind is ParentChild && comp.contains(e.from) && comp.contains(e.to)
+      })
+    let cyc_rule = if has_parent_edge {
+      "R08-PARENT-CYCLE"
+    } else {
+      "R08-RETRY-CYCLE"
+    }
+    covered_rules.set(cyc_rule, true)
     upsert(
       ProvableViolation,
-      "R08-RETRY-CYCLE",
+      cyc_rule,
       entry_node,
       entry_node,
       -1,
-      "explicit_retry_cycle",
+      "explicit_dependency_cycle",
       "",
     )
   }
 
-  // 3. Process remaining non-citation findings (privacy R06, schema R01/R02, R05, etc.)
-  for f in audit.findings {
+  // 4. Process remaining non-citation findings (privacy R06, schema R01/R02, R05, etc.)
+  for f in row_findings {
     if covered_rules.contains(f.rule_id) {
       continue
     }
@@ -418,7 +448,6 @@ pub fn diagnose_single_trajectory(
     upsert(ep, f.rule_id, first_ans, -1, first_ans, sum_code, miss)
   }
 
-  // Sort groups deterministically by epistemic priority, then group_id
   let truncated = g.nodes.length() > max_export_nodes ||
     g.edges.length() > max_export_edges
   let out_nodes = if g.nodes.length() > max_export_nodes {
@@ -457,15 +486,50 @@ pub fn diagnose_single_trajectory(
       root_causes: groups,
       truncated_graph: truncated,
     },
-    audit.verdict,
+    effective_verdict,
   )
 }
 
 ///|
-/// Diagnose causal integrity and localize root causes across a strict publishable
-/// JSONL input. Enforces strict schema & clean identifiers; never echoes raw PII.
+/// Build a complete, non-echoing `TrajectoryCausalReport` for one parsed row.
+pub fn diagnose_single_trajectory(
+  row : Int32,
+  pt : ProvenanceTrajectory,
+  max_export_nodes~ : Int32 = 500,
+  max_export_edges~ : Int32 = 1000,
+) -> (TrajectoryCausalReport, Verdict) {
+  let (audit, per_row, _) = audit_provenance_batch_detailed(
+    [pt],
+    config=ProvenanceConfig::strict(),
+  )
+  let r = per_row[0]
+  diagnose_single_trajectory_with_context(
+    row,
+    pt,
+    r.findings,
+    r.citation_results,
+    audit.verdict,
+    max_export_nodes~,
+    max_export_edges~,
+  )
+}
+
+///|
+/// Diagnose causal integrity across a strict publishable JSONL input using ONE
+/// whole-batch strict audit so cross-row duplicate `call_id` ambiguity is NEVER
+/// collapsed into fabricated single-row violations.
 pub fn diagnose_causal_jsonl(
   input : String,
+) -> Result[CausalDiagnosisReport, String] {
+  diagnose_causal_with_parents_jsonl(input, [])
+}
+
+///|
+/// Variant accepting explicit `parent_call_id` edges `(child_call_id, parent_call_id)`
+/// from native SDK recording metadata.
+pub fn diagnose_causal_with_parents_jsonl(
+  input : String,
+  parent_links : Array[(String, String)],
 ) -> Result[CausalDiagnosisReport, String] {
   let items : Array[ProvenanceTrajectory] = []
   let cache : Map[String, Bool] = Map([])
@@ -482,13 +546,25 @@ pub fn diagnose_causal_jsonl(
   if items.is_empty() {
     return Err("empty input")
   }
+  let (batch_audit, per_row, _) = audit_provenance_batch_detailed(
+    items,
+    config=ProvenanceConfig::strict(),
+  )
   let reports : Array[TrajectoryCausalReport] = []
-  let mut overall_hold = false
+  let mut overall_hold = batch_audit.verdict is Hold
   let mut total_prov = 0
   let mut total_cand = 0
   let mut total_insuff = 0
   for i = 0; i < items.length(); i = i + 1 {
-    let (rep, v) = diagnose_single_trajectory(i + 1, items[i])
+    let rr = per_row[i]
+    let (rep, v) = diagnose_single_trajectory_with_context(
+      i + 1,
+      items[i],
+      rr.findings,
+      rr.citation_results,
+      rr.verdict,
+      parent_links~,
+    )
     if v is Hold {
       overall_hold = true
     }
@@ -500,17 +576,6 @@ pub fn diagnose_causal_jsonl(
       }
     }
     reports.push(rep)
-  }
-  // Also run cross-row strict provenance audit so cross-row duplicate call IDs trigger HOLD
-  let cross_audit = audit_provenance_trajectories(
-    items,
-    config=ProvenanceConfig::strict(),
-  )
-  if cross_audit.verdict is Hold {
-    overall_hold = true
-    if total_prov == 0 && total_insuff == 0 {
-      total_insuff = 1
-    }
   }
   Ok({
     total_rows: items.length(),

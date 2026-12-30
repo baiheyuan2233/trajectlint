@@ -1766,6 +1766,212 @@ pub fn audit_provenance_trajectories(
 }
 
 ///|
+/// Per-row results from a single whole-batch provenance audit.
+/// Keeps exact row indices even when two rows share `trajectory.id` or `call_id`.
+pub(all) struct BatchRowProvenanceResult {
+  row_idx : Int32
+  verdict : Verdict
+  findings : Array[Finding]
+  citation_results : Array[CitationAuditResult]
+}
+
+///|
+/// Run ONE whole-batch provenance audit and return both the aggregate report and
+/// exact per-row `(findings, citation_results)` evaluated with global cross-row
+/// duplicate `call_id` context.
+pub fn audit_provenance_batch_detailed(
+  items : Array[ProvenanceTrajectory],
+  config~ : ProvenanceConfig = ProvenanceConfig::strict(),
+) -> (ProvenanceAuditReport, Array[BatchRowProvenanceResult], Map[String, Bool]) {
+  let base_trajs : Array[Trajectory] = []
+  let async_calls_by_traj : Map[Int32, Map[String, Bool]] = Map([])
+  let parallel_groups_by_traj : Map[Int32, Map[String, String]] = Map([])
+
+  for ti = 0; ti < items.length(); ti = ti + 1 {
+    let pt = items[ti]
+    base_trajs.push(pt.trajectory)
+    let amap : Map[String, Bool] = Map([])
+    let pmap : Map[String, String] = Map([])
+    for mi = 0; mi < pt.provenance.call_meta.length(); mi = mi + 1 {
+      let cm = pt.provenance.call_meta[mi]
+      if cm.execution_mode is Async {
+        amap.set(cm.call_id, true)
+      }
+      if cm.parallel_group != "" {
+        pmap.set(cm.call_id, cm.parallel_group)
+      }
+    }
+    async_calls_by_traj.set(ti, amap)
+    parallel_groups_by_traj.set(ti, pmap)
+  }
+
+  let base = audit_trajectories_with_options(
+    base_trajs,
+    config.base,
+    async_calls_by_traj,
+    parallel_groups_by_traj,
+    config.allow_parallel_calls,
+  )
+
+  let call_seen_global : Map[String, Bool] = Map([])
+  let dup_call_global : Map[String, Bool] = Map([])
+  for ti = 0; ti < items.length(); ti = ti + 1 {
+    let traj = items[ti].trajectory
+    for k = 0; k < traj.turns.length(); k = k + 1 {
+      let turn = traj.turns[k]
+      for ci = 0; ci < turn.tool_calls.length(); ci = ci + 1 {
+        let cid = turn.tool_calls[ci].call_id
+        if call_seen_global.contains(cid) {
+          dup_call_global.set(cid, true)
+        } else {
+          call_seen_global.set(cid, true)
+        }
+      }
+    }
+  }
+
+  let base_by_traj : Map[String, Array[Finding]] = Map([])
+  let dataset_base_findings : Array[Finding] = []
+  for i = 0; i < base.findings.length(); i = i + 1 {
+    let f = base.findings[i]
+    if f.trajectory_id == "dataset" {
+      dataset_base_findings.push(f)
+    } else {
+      match base_by_traj.get(f.trajectory_id) {
+        Some(arr) => arr.push(f)
+        None => base_by_traj.set(f.trajectory_id, [f])
+      }
+    }
+  }
+  let base_consumed_tid : Map[String, Bool] = Map([])
+
+  let combined : Array[Finding] = []
+  let emit_global = fn(f : Finding) -> Int32 {
+    if is_rule_ignored(config.base.ignored_rules, f.rule_id) {
+      return -3
+    }
+    combined.push(f)
+    combined.length() - 1
+  }
+  for i = 0; i < dataset_base_findings.length(); i = i + 1 {
+    let _ = emit_global(dataset_base_findings[i])
+  }
+
+  let all_citations : Array[CitationAuditResult] = []
+  let per_row : Array[BatchRowProvenanceResult] = []
+  let mut total_assistant_turns = 0
+  let mut turns_with_citations = 0
+  let mut turns_missing_citations = 0
+  let mut total_citations = 0
+  let mut verified_citations = 0
+  let mut unverifiable_citations = 0
+  let mut failed_citations = 0
+  let mut clock_skew_tolerated_count = 0
+
+  for ti = 0; ti < items.length(); ti = ti + 1 {
+    let pt = items[ti]
+    let tid = pt.trajectory.id
+    let t_base : Array[Finding] = if base_consumed_tid.contains(tid) {
+      []
+    } else {
+      base_consumed_tid.set(tid, true)
+      match base_by_traj.get(tid) {
+        Some(arr) => arr
+        None => []
+      }
+    }
+    let row_findings : Array[Finding] = []
+    let row_citations : Array[CitationAuditResult] = []
+    let emit_row = fn(f : Finding) -> Int32 {
+      if is_rule_ignored(config.base.ignored_rules, f.rule_id) {
+        return -3
+      }
+      row_findings.push(f)
+      combined.push(f)
+      combined.length() - 1
+    }
+    let sc = audit_single_trajectory_provenance(
+      pt,
+      config,
+      t_base,
+      fn(cid) { dup_call_global.contains(cid) },
+      Some(row_citations),
+      emit_row,
+      fn(_cid, _tp, _cp, _kp, _kind, _fidx, _sfidx) { () },
+    )
+    for cr in row_citations {
+      all_citations.push(cr)
+    }
+    let mut rp0 = 0
+    for f in row_findings {
+      if f.severity is P0Critical {
+        rp0 = rp0 + 1
+      }
+    }
+    per_row.push({
+      row_idx: ti,
+      verdict: if rp0 == 0 {
+        Go
+      } else {
+        Hold
+      },
+      findings: row_findings,
+      citation_results: row_citations,
+    })
+    total_assistant_turns = total_assistant_turns + sc.total_assistant_turns
+    turns_with_citations = turns_with_citations + sc.turns_with_citations
+    turns_missing_citations = turns_missing_citations +
+      sc.turns_missing_citations
+    total_citations = total_citations + sc.total_citations
+    verified_citations = verified_citations + sc.verified_citations
+    unverifiable_citations = unverifiable_citations + sc.unverifiable_citations
+    failed_citations = failed_citations + sc.failed_citations
+    clock_skew_tolerated_count = clock_skew_tolerated_count +
+      sc.clock_skew_tolerated_count
+  }
+
+  let mut p0 = 0
+  let mut p1 = 0
+  let mut p2 = 0
+  for i = 0; i < combined.length(); i = i + 1 {
+    match combined[i].severity {
+      P0Critical => p0 = p0 + 1
+      P1Warning => p1 = p1 + 1
+      P2Info => p2 = p2 + 1
+    }
+  }
+  let raw_score = 100 - p0 * 25 - p1 * 7 - p2 * 2
+  let score = if raw_score < 0 { 0 } else { raw_score }
+  let verdict = if p0 == 0 && score >= config.base.min_go_score {
+    Go
+  } else {
+    Hold
+  }
+  let report : ProvenanceAuditReport = {
+    base,
+    verdict,
+    score,
+    p0_count: p0,
+    p1_count: p1,
+    p2_count: p2,
+    summary: {
+      total_assistant_turns,
+      turns_with_citations,
+      turns_missing_citations,
+      total_citations,
+      verified_citations,
+      unverifiable_citations,
+      failed_citations,
+      clock_skew_tolerated_count,
+      not_applicable: total_assistant_turns == 0,
+    },
+    findings: combined,
+    citation_results: all_citations,
+  }
+  (report, per_row, dup_call_global)
+}
+
+///|
 /// Convenience entry point: parse JSONL with optional provenance fields and audit in one call.
 pub fn audit_provenance_jsonl(
   jsonl : String,

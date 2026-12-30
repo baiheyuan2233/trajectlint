@@ -9,6 +9,8 @@ import {
 // Values
 pub fn audit_jsonl(String, config? : AuditConfig) -> Result[AuditReport, String]
 
+pub fn audit_provenance_batch_detailed(Array[ProvenanceTrajectory], config? : ProvenanceConfig) -> (ProvenanceAuditReport, Array[BatchRowProvenanceResult], Map[String, Bool])
+
 pub fn audit_provenance_jsonl(String, config? : ProvenanceConfig) -> Result[ProvenanceAuditReport, String]
 
 pub fn audit_provenance_trajectories(Array[ProvenanceTrajectory], config? : ProvenanceConfig) -> ProvenanceAuditReport
@@ -26,6 +28,8 @@ pub fn b2_scan_dup_ids_json(String) -> String
 pub fn backward_reachable(CausalGraph, Array[Int32], Bool) -> Array[Int32]
 
 pub fn build_causal_graph(Int32, ProvenanceTrajectory) -> CausalGraph
+
+pub fn build_causal_graph_with_parents(Int32, ProvenanceTrajectory, Array[(String, String)]) -> (CausalGraph, Array[String])
 
 pub fn check_no_duplicate_json_keys(String) -> Result[Unit, String]
 
@@ -45,7 +49,11 @@ pub fn cycle_sccs(Array[Array[Int32]], CausalGraph) -> Array[Array[Int32]]
 
 pub fn diagnose_causal_jsonl(String) -> Result[CausalDiagnosisReport, String]
 
+pub fn diagnose_causal_with_parents_jsonl(String, Array[(String, String)]) -> Result[CausalDiagnosisReport, String]
+
 pub fn diagnose_single_trajectory(Int32, ProvenanceTrajectory, max_export_nodes? : Int32, max_export_edges? : Int32) -> (TrajectoryCausalReport, Verdict)
+
+pub fn diagnose_single_trajectory_with_context(Int32, ProvenanceTrajectory, Array[Finding], Array[CitationAuditResult], Verdict, parent_links? : Array[(String, String)], max_export_nodes? : Int32, max_export_edges? : Int32) -> (TrajectoryCausalReport, Verdict)
 
 pub fn extract_host(String) -> String
 
@@ -74,6 +82,8 @@ pub fn is_spa_or_challenge_shell(String) -> Bool
 pub fn minimize_fault_jsonl(String, String, Int32) -> Result[MinimizeReport, String]
 
 pub fn minimize_fault_repro_jsonl(String, String, Int32) -> Result[MinimizeReproEnvelope, String]
+
+pub fn minimize_fault_selected_jsonl(String, String, Int32, Int32, Int32, Int32, Int32) -> Result[MinimizeReport, String]
 
 pub fn parse_audit_instant(String) -> Result[AuditInstant, String]
 
@@ -210,6 +220,13 @@ pub fn B2TwoPassSession::new(config? : ProvenanceConfig, max_findings? : Int32) 
 pub fn B2TwoPassSession::new_publishable(config? : ProvenanceConfig, max_findings? : Int32) -> Self
 pub fn B2TwoPassSession::rule_counts_snapshot(Self) -> Map[String, Int32]
 
+pub(all) struct BatchRowProvenanceResult {
+  row_idx : Int32
+  verdict : Verdict
+  findings : Array[Finding]
+  citation_results : Array[CitationAuditResult]
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum CallExecutionMode {
   Sync
@@ -259,6 +276,7 @@ pub(all) enum CausalEdgeKind {
   RetryChain
   AnswerCites
   ParallelGroupMember
+  ParentChild
   TemporalPrecedence
 }
 
@@ -368,7 +386,9 @@ pub struct LogicalTargetBinding {
 
 #derive(Eq, @debug.Debug, @json.ToJson)
 pub struct MinimizeReport {
+  status : String
   target_rule : String
+  target_coordinate : String
   seed : Int32
   original_rows : Int32
   original_turns : Int32

@@ -23,6 +23,7 @@ pub(all) enum CausalEdgeKind {
   RetryChain
   AnswerCites
   ParallelGroupMember
+  ParentChild
   TemporalPrecedence
 }
 
@@ -187,6 +188,38 @@ fn claim_role_tag(role : ClaimRole) -> String {
     Supporting => "supporting"
     NegativeEvidence => "negative_evidence"
   }
+}
+
+///|
+/// Build a causal dependency graph with optional explicit `parent_call_id` links
+/// (`(child_call_id, parent_call_id)`). Never conflates parent-child ordering
+/// with `parallel_group` permission.
+pub fn build_causal_graph_with_parents(
+  row : Int32,
+  pt : ProvenanceTrajectory,
+  parent_links : Array[(String, String)],
+) -> (CausalGraph, Array[String]) {
+  let g = build_causal_graph(row, pt)
+  let missing_parents : Array[String] = []
+  for pair in parent_links {
+    let (child_id, parent_id) = pair
+    if child_id == "" || parent_id == "" {
+      continue
+    }
+    let child_nodes = g.call_start_nodes.get(child_id)
+    let parent_nodes = g.call_start_nodes.get(parent_id)
+    match (parent_nodes, child_nodes) {
+      (Some(pns), Some(cns)) =>
+        for pn in pns {
+          for cn in cns {
+            causal_add_edge(g, pn, cn, ParentChild, Explicit, 0L)
+          }
+        }
+      (None, Some(_)) => missing_parents.push(parent_id)
+      _ => ()
+    }
+  }
+  (g, missing_parents)
 }
 
 ///|

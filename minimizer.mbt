@@ -1,19 +1,22 @@
 ///|
-/// Pure MoonBit minimal fault reproduction engine combining:
-/// 1. Failing row isolation
-/// 2. Backward dependency slicing (`compute_backward_slice`)
-/// 3. Deterministic Delta Debugging (`ddmin`) with memoized evaluation cache
-/// 4. Strict preservation oracle (strict schema + exact logical binding +
-///    ZERO new synthetic error inflation)
-///
-/// Explicitly distinguishes `dependency_slice_plus_ddmin_local_minimum`,
-/// `dependency_slice_only`, and `ddmin_local_minimum` — NEVER falsely claims
-/// global minimality (`is_global_minimum_proven` is always `false`).
+/// Pure MoonBit minimal fault reproduction engine (v0.3 consistency fix):
+/// - Audits the WHOLE batch ONCE with `audit_provenance_batch_detailed`
+/// - NEVER invents a target violation by isolating a single row from a batch
+///   with cross-row duplicate `call_id` ambiguity (e.g. `cross.jsonl`)
+/// - Returns explicit `status: "target_absent"` (`target_preserved: false`)
+///   when the target rule does not exist in the whole-batch audit
+/// - Retains BOTH witness rows for cross-row duplicate conflicts (or returns
+///   `status: "unsupported"` when multi-row reduction cannot preserve binding)
+/// - Uses an EXACT structural cache key (no hash-collision reuse)
+/// - Verifies strict 1-minimality before declaring `ddmin_1_minimal`
+/// - NEVER falsely claims global optimality (`is_global_minimum_proven = false`)
 
 ///|
 #derive(Eq, Debug, ToJson)
 pub struct MinimizeReport {
+  status : String
   target_rule : String
+  target_coordinate : String
   seed : Int32
   original_rows : Int32
   original_turns : Int32
@@ -48,10 +51,26 @@ pub struct MinimizeReproEnvelope {
 }
 
 ///|
+priv struct SemanticTarget {
+  witness_rows : Array[Int32]
+  primary_row_idx : Int32
+  witness_row_id : String
+  rule_id : String
+  turn_pos : Int32
+  turn_index : Int32
+  citation_pos : Int32
+  claim_id : String
+  call_pos : Int32
+  call_id : String
+  is_cross_row_dup : Bool
+  baseline_batch_counts : Map[String, Int32]
+}
+
+///|
 priv struct MinStats {
   mut reaudits : Int32
   mut cache_hits : Int32
-  cache : Map[UInt64, Bool]
+  cache : Map[String, Bool]
 }
 
 ///|
@@ -59,6 +78,24 @@ fn count_calls(pt : ProvenanceTrajectory) -> Int32 {
   let mut total = 0
   for t in pt.trajectory.turns {
     total = total + t.tool_calls.length()
+  }
+  total
+}
+
+///|
+fn count_batch_calls(items : Array[ProvenanceTrajectory]) -> Int32 {
+  let mut total = 0
+  for pt in items {
+    total = total + count_calls(pt)
+  }
+  total
+}
+
+///|
+fn count_batch_turns(items : Array[ProvenanceTrajectory]) -> Int32 {
+  let mut total = 0
+  for pt in items {
+    total = total + pt.trajectory.turns.length()
   }
   total
 }
@@ -122,152 +159,317 @@ fn count_rule_map(report : ProvenanceAuditReport) -> Map[String, Int32] {
 }
 
 ///|
-fn fnv1a_mask_hash(
-  seed : Int32,
-  turns : Array[Turn],
-  cits_count : Int32,
-) -> UInt64 {
-  let mut h : UInt64 = 14695981039346656037UL
-  let mix = fn(v : Int32) {
-    h = h ^ v.to_uint64()
-    h = h * 1099511628211UL
-  }
-  mix(seed)
-  mix(turns.length())
-  mix(cits_count)
-  for t in turns {
-    mix(t.turn_index)
-    mix(t.tool_calls.length())
-    for tc in t.tool_calls {
-      for ch in tc.call_id {
-        mix(ch.to_int())
+/// Exact canonical structural cache key (length-prefixed tokens, zero hash collisions).
+fn exact_batch_cache_key(items : Array[ProvenanceTrajectory]) -> String {
+  let buf = StringBuilder()
+  buf.write_string(items.length().to_string())
+  buf.write_char('|')
+  for pt in items {
+    buf.write_string(pt.trajectory.id.length().to_string())
+    buf.write_char(':')
+    buf.write_string(pt.trajectory.id)
+    buf.write_char('{')
+    for t in pt.trajectory.turns {
+      buf.write_string(t.turn_index.to_string())
+      buf.write_char('[')
+      for tc in t.tool_calls {
+        buf.write_string(tc.call_id.length().to_string())
+        buf.write_char(':')
+        buf.write_string(tc.call_id)
+        buf.write_char(',')
       }
-      mix(255)
+      buf.write_char(']')
     }
+    for tm in pt.provenance.turn_meta {
+      buf.write_string("M")
+      buf.write_string(tm.turn_index.to_string())
+      buf.write_char('(')
+      for c in tm.citations {
+        buf.write_string(c.claim_id.length().to_string())
+        buf.write_char(':')
+        buf.write_string(c.claim_id)
+        buf.write_char('=')
+        for cid in c.call_ids {
+          buf.write_string(cid.length().to_string())
+          buf.write_char(':')
+          buf.write_string(cid)
+          buf.write_char(';')
+        }
+      }
+      buf.write_char(')')
+    }
+    buf.write_char('}')
   }
-  h
+  buf.to_string()
 }
 
 ///|
-fn find_target_binding(
+fn find_witness_rows_for_call(
   items : Array[ProvenanceTrajectory],
-  target_rule : String,
-) -> Result[LogicalTargetBinding, String] {
-  let mut best_row = -1
-  let mut chosen_turn_idx = -1
-  let mut chosen_claim_id = ""
-  let mut chosen_call_id = ""
-  let mut chosen_baseline : Map[String, Int32] = Map([])
-
+  call_id : String,
+) -> Array[Int32] {
+  let rows : Array[Int32] = []
+  if call_id == "" {
+    return rows
+  }
   for i = 0; i < items.length(); i = i + 1 {
-    let pt = items[i]
-    let rep = audit_provenance_trajectories(
-      [pt],
-      config=ProvenanceConfig::strict(),
-    )
-    let rc = count_rule_map(rep)
-    if !rc.contains(target_rule) {
+    let mut found = false
+    for t in items[i].trajectory.turns {
+      for tc in t.tool_calls {
+        if tc.call_id == call_id {
+          found = true
+          break
+        }
+      }
+      if found {
+        break
+      }
+    }
+    if found {
+      rows.push(i)
+    }
+  }
+  rows
+}
+
+///|
+fn format_target_coord(t : SemanticTarget) -> String {
+  let base = "row[" + (t.primary_row_idx + 1).to_string() + "]"
+  if t.turn_pos <= 0 {
+    return base
+  }
+  let mut out = base + ".turn[" + t.turn_pos.to_string() + "]"
+  if t.citation_pos > 0 {
+    out = out + ".citation[" + t.citation_pos.to_string() + "]"
+  }
+  if t.call_pos > 0 {
+    out = out + ".call[" + t.call_pos.to_string() + "]"
+  }
+  out
+}
+
+///|
+/// Build candidate target strictly from ONE whole-batch strict audit.
+/// Returns `None` if `target_rule` does not exist in the batch report.
+fn find_semantic_target_in_batch(
+  items : Array[ProvenanceTrajectory],
+  batch_report : ProvenanceAuditReport,
+  per_row : Array[BatchRowProvenanceResult],
+  dup_call_global : Map[String, Bool],
+  target_rule : String,
+  sel_row : Int32,
+  sel_turn : Int32,
+  sel_cit : Int32,
+  sel_call : Int32,
+) -> SemanticTarget? {
+  if target_rule == "" {
+    return None
+  }
+  let base_counts = count_rule_map(batch_report)
+  if !base_counts.contains(target_rule) {
+    return None
+  }
+
+  // 1. Check citation-level matches first (preserves exact logical binding)
+  for rr in per_row {
+    if sel_row > 0 && rr.row_idx + 1 != sel_row {
       continue
     }
-    best_row = i
-    chosen_baseline = rc
-    // Prefer exact citation-level binding when available
-    for cr in rep.citation_results {
+    let pt = items[rr.row_idx]
+    for cr in rr.citation_results {
+      if sel_turn > 0 && cr.turn_pos != sel_turn {
+        continue
+      }
+      if sel_cit > 0 && cr.citation_pos != sel_cit {
+        continue
+      }
+      if sel_call > 0 && cr.call_pos != sel_call {
+        continue
+      }
       let matched = match cr.status {
         Failed(rid) => rid == target_rule
         Unverifiable(_) => target_rule == "R08-UNVERIFIABLE-EVIDENCE"
         Verified => false
       }
-      if matched &&
-        cr.turn_pos >= 1 &&
-        cr.turn_pos <= pt.trajectory.turns.length() {
-        let turn = pt.trajectory.turns[cr.turn_pos - 1]
-        chosen_turn_idx = turn.turn_index
-        for tm in pt.provenance.turn_meta {
-          if tm.turn_index == turn.turn_index &&
-            cr.citation_pos >= 1 &&
-            cr.citation_pos <= tm.citations.length() {
-            let cit = tm.citations[cr.citation_pos - 1]
-            chosen_claim_id = cit.claim_id
-            if cr.call_pos >= 1 && cr.call_pos <= cit.call_ids.length() {
-              chosen_call_id = cit.call_ids[cr.call_pos - 1]
-            } else if !cit.call_ids.is_empty() {
-              chosen_call_id = cit.call_ids[0]
-            }
-            break
-          }
-        }
-        break
+      if !matched ||
+        cr.turn_pos < 1 ||
+        cr.turn_pos > pt.trajectory.turns.length() {
+        continue
       }
-    }
-    // Fallback for non-citation rules (e.g. R08-RETRY-CYCLE, R05, R06)
-    if chosen_turn_idx == -1 && !pt.trajectory.turns.is_empty() {
-      for t in pt.trajectory.turns {
-        if t.role == "assistant" {
-          chosen_turn_idx = t.turn_index
+      let turn = pt.trajectory.turns[cr.turn_pos - 1]
+      let mut claim_id = ""
+      let mut call_id = ""
+      for tm in pt.provenance.turn_meta {
+        if tm.turn_index == turn.turn_index &&
+          cr.citation_pos >= 1 &&
+          cr.citation_pos <= tm.citations.length() {
+          let cit = tm.citations[cr.citation_pos - 1]
+          claim_id = cit.claim_id
+          if cr.call_pos >= 1 && cr.call_pos <= cit.call_ids.length() {
+            call_id = cit.call_ids[cr.call_pos - 1]
+          } else if !cit.call_ids.is_empty() {
+            call_id = cit.call_ids[0]
+          }
           break
         }
       }
-      if chosen_turn_idx == -1 {
-        chosen_turn_idx = pt.trajectory.turns[0].turn_index
+      let mut is_cross = false
+      let witness : Array[Int32] = [rr.row_idx]
+      if call_id != "" && dup_call_global.contains(call_id) {
+        let owners = find_witness_rows_for_call(items, call_id)
+        if owners.length() > 1 {
+          is_cross = true
+          witness.clear()
+          for w in owners {
+            witness.push(w)
+          }
+        }
+      }
+      return Some({
+        witness_rows: witness,
+        primary_row_idx: rr.row_idx,
+        witness_row_id: pt.trajectory.id,
+        rule_id: target_rule,
+        turn_pos: cr.turn_pos,
+        turn_index: turn.turn_index,
+        citation_pos: cr.citation_pos,
+        claim_id,
+        call_pos: cr.call_pos,
+        call_id,
+        is_cross_row_dup: is_cross,
+        baseline_batch_counts: base_counts,
+      })
+    }
+  }
+
+  // 2. Fallback for non-citation rules ONLY when no citation coordinate was requested
+  if sel_turn > 0 || sel_cit > 0 || sel_call > 0 {
+    return None
+  }
+  if target_rule == "R02-DUP-CALL-ID" {
+    for kv in dup_call_global.iter() {
+      let dup_id = kv.0
+      let owners = find_witness_rows_for_call(items, dup_id)
+      if !owners.is_empty() {
+        let primary = owners[0]
+        return Some({
+          witness_rows: owners,
+          primary_row_idx: primary,
+          witness_row_id: items[primary].trajectory.id,
+          rule_id: target_rule,
+          turn_pos: 0,
+          turn_index: -1,
+          citation_pos: 0,
+          claim_id: "",
+          call_pos: 0,
+          call_id: dup_id,
+          is_cross_row_dup: owners.length() > 1,
+          baseline_batch_counts: base_counts,
+        })
       }
     }
-    break
   }
-  if best_row == -1 {
-    return Err("target rule not found in input")
+
+  for rr in per_row {
+    if sel_row > 0 && rr.row_idx + 1 != sel_row {
+      continue
+    }
+    for f in rr.findings {
+      if f.rule_id == target_rule {
+        let pt = items[rr.row_idx]
+        let t_idx = if !pt.trajectory.turns.is_empty() {
+          let mut found = pt.trajectory.turns[0].turn_index
+          for t in pt.trajectory.turns {
+            if t.role == "assistant" {
+              found = t.turn_index
+              break
+            }
+          }
+          found
+        } else {
+          -1
+        }
+        return Some({
+          witness_rows: [rr.row_idx],
+          primary_row_idx: rr.row_idx,
+          witness_row_id: pt.trajectory.id,
+          rule_id: target_rule,
+          turn_pos: 0,
+          turn_index: t_idx,
+          citation_pos: 0,
+          claim_id: "",
+          call_pos: 0,
+          call_id: "",
+          is_cross_row_dup: false,
+          baseline_batch_counts: base_counts,
+        })
+      }
+    }
   }
-  Ok({
-    row_idx: best_row,
-    rule_id: target_rule,
-    turn_index: chosen_turn_idx,
-    claim_id: chosen_claim_id,
-    call_id: chosen_call_id,
-    baseline_error_counts: chosen_baseline,
-  })
+  None
 }
 
 ///|
-fn check_logical_binding_in_report(
-  pt : ProvenanceTrajectory,
-  rep : ProvenanceAuditReport,
-  target : LogicalTargetBinding,
+fn check_logical_binding_batch(
+  items : Array[ProvenanceTrajectory],
+  per_row : Array[BatchRowProvenanceResult],
+  batch_report : ProvenanceAuditReport,
+  target : SemanticTarget,
 ) -> Bool {
   if target.claim_id == "" && target.call_id == "" {
-    return count_rule_map(rep).contains(target.rule_id)
+    return count_rule_map(batch_report).contains(target.rule_id)
   }
-  for cr in rep.citation_results {
-    let matched = match cr.status {
-      Failed(rid) => rid == target.rule_id
-      Unverifiable(_) => target.rule_id == "R08-UNVERIFIABLE-EVIDENCE"
-      Verified => false
-    }
-    if !matched {
-      continue
-    }
-    if cr.turn_pos < 1 || cr.turn_pos > pt.trajectory.turns.length() {
-      continue
-    }
-    let turn = pt.trajectory.turns[cr.turn_pos - 1]
-    if turn.turn_index != target.turn_index {
-      continue
-    }
-    for tm in pt.provenance.turn_meta {
-      if tm.turn_index == turn.turn_index &&
-        cr.citation_pos >= 1 &&
-        cr.citation_pos <= tm.citations.length() {
-        let cit = tm.citations[cr.citation_pos - 1]
-        if target.claim_id != "" && cit.claim_id != target.claim_id {
-          continue
-        }
-        if target.call_id != "" {
-          if cr.call_pos >= 1 && cr.call_pos <= cit.call_ids.length() {
-            if cit.call_ids[cr.call_pos - 1] == target.call_id {
-              return true
-            }
+  if target.rule_id == "R02-DUP-CALL-ID" {
+    let mut occ = 0
+    for pt in items {
+      for t in pt.trajectory.turns {
+        for tc in t.tool_calls {
+          if tc.call_id == target.call_id {
+            occ = occ + 1
           }
-        } else {
-          return true
+        }
+      }
+    }
+    return occ >= 2 && count_rule_map(batch_report).contains("R02-DUP-CALL-ID")
+  }
+  for rr in per_row {
+    let pt = items[rr.row_idx]
+    if pt.trajectory.id != target.witness_row_id {
+      continue
+    }
+    for cr in rr.citation_results {
+      let matched = match cr.status {
+        Failed(rid) => rid == target.rule_id
+        Unverifiable(_) => target.rule_id == "R08-UNVERIFIABLE-EVIDENCE"
+        Verified => false
+      }
+      if !matched {
+        continue
+      }
+      if cr.turn_pos < 1 || cr.turn_pos > pt.trajectory.turns.length() {
+        continue
+      }
+      let turn = pt.trajectory.turns[cr.turn_pos - 1]
+      if turn.turn_index != target.turn_index {
+        continue
+      }
+      for tm in pt.provenance.turn_meta {
+        if tm.turn_index == turn.turn_index &&
+          cr.citation_pos >= 1 &&
+          cr.citation_pos <= tm.citations.length() {
+          let cit = tm.citations[cr.citation_pos - 1]
+          if target.claim_id != "" && cit.claim_id != target.claim_id {
+            continue
+          }
+          if target.call_id != "" {
+            if cr.call_pos >= 1 && cr.call_pos <= cit.call_ids.length() {
+              if cit.call_ids[cr.call_pos - 1] == target.call_id {
+                return true
+              }
+            }
+          } else {
+            return true
+          }
         }
       }
     }
@@ -276,18 +478,14 @@ fn check_logical_binding_in_report(
 }
 
 ///|
-fn evaluate_candidate(
-  candidate : ProvenanceTrajectory,
+fn evaluate_batch_candidate(
+  candidate_batch : Array[ProvenanceTrajectory],
   orig_known_calls : Map[String, Bool],
-  target : LogicalTargetBinding,
+  target : SemanticTarget,
   stats : MinStats,
-  seed : Int32,
 ) -> (Bool, Bool, Bool, Bool) {
-  let cit_count = candidate.provenance.turn_meta.fold(init=0, fn(acc, tm) {
-    acc + tm.citations.length()
-  })
-  let h = fnv1a_mask_hash(seed, candidate.trajectory.turns, cit_count)
-  match stats.cache.get(h) {
+  let key = exact_batch_cache_key(candidate_batch)
+  match stats.cache.get(key) {
     Some(ok) => {
       stats.cache_hits = stats.cache_hits + 1
       return (ok, ok, ok, ok)
@@ -295,26 +493,31 @@ fn evaluate_candidate(
     None => ()
   }
   stats.reaudits = stats.reaudits + 1
-  if has_dangling_retry_ref(orig_known_calls, candidate) {
-    stats.cache.set(h, false)
-    return (false, false, true, false)
-  }
-  let wire = serialize_provenance_trajectory(candidate)
-  let parsed = match parse_publishable_trajectory_json(wire) {
-    Ok(p) => p
-    Err(_) => {
-      stats.cache.set(h, false)
-      return (false, false, false, false)
+
+  let reparsed : Array[ProvenanceTrajectory] = []
+  for pt in candidate_batch {
+    if has_dangling_retry_ref(orig_known_calls, pt) {
+      stats.cache.set(key, false)
+      return (false, false, true, false)
+    }
+    let wire = serialize_provenance_trajectory(pt)
+    match parse_publishable_trajectory_json(wire) {
+      Ok(p) => reparsed.push(p)
+      Err(_) => {
+        stats.cache.set(key, false)
+        return (false, false, false, false)
+      }
     }
   }
-  let rep = audit_provenance_trajectories(
-    [parsed],
+
+  let (rep, per_row, _) = audit_provenance_batch_detailed(
+    reparsed,
     config=ProvenanceConfig::strict(),
   )
   let rc = count_rule_map(rep)
   let target_ok = rc.contains(target.rule_id)
   let binding_ok = if target_ok {
-    check_logical_binding_in_report(parsed, rep, target)
+    check_logical_binding_batch(reparsed, per_row, rep, target)
   } else {
     false
   }
@@ -325,7 +528,7 @@ fn evaluate_candidate(
     if rid == target.rule_id || !is_synthetic_error_rule(rid) {
       continue
     }
-    let base_cnt = match target.baseline_error_counts.get(rid) {
+    let base_cnt = match target.baseline_batch_counts.get(rid) {
       Some(b) => b
       None => 0
     }
@@ -335,16 +538,40 @@ fn evaluate_candidate(
     }
   }
   let ok = target_ok && binding_ok && no_new_err
-  stats.cache.set(h, ok)
+  stats.cache.set(key, ok)
   (target_ok, binding_ok, true, no_new_err)
 }
 
 ///|
-fn ddmin_call_subset(
+fn collect_all_turns(pt : ProvenanceTrajectory) -> Map[Int32, Bool] {
+  let m : Map[Int32, Bool] = Map([])
+  for t in pt.trajectory.turns {
+    m.set(t.turn_index, true)
+  }
+  m
+}
+
+///|
+fn collect_all_call_ids(pt : ProvenanceTrajectory) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  for t in pt.trajectory.turns {
+    for tc in t.tool_calls {
+      if tc.call_id != "" && !seen.contains(tc.call_id) {
+        out.push(tc.call_id)
+        seen.set(tc.call_id, true)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn ddmin_call_subset_single(
   base : ProvenanceTrajectory,
   orig_known_calls : Map[String, Bool],
   all_turns : Map[Int32, Bool],
-  target : LogicalTargetBinding,
+  target : SemanticTarget,
   stats : MinStats,
   seed : Int32,
   initial_calls : Array[String],
@@ -375,7 +602,6 @@ fn ddmin_call_subset(
     let chunk = (len + n - 1) / n
     let mut progress = false
     let rot = if seed >= 0 { seed % n } else { -seed % n }
-    // Try complements first (classic Zeller ddmin removes one chunk at a time)
     for step = 0; step < n; step = step + 1 {
       let idx = (step + rot) % n
       let start = idx * chunk
@@ -392,9 +618,11 @@ fn ddmin_call_subset(
       if comp.length() >= len {
         continue
       }
-      let cand = build_for(comp)
-      let (t_ok, b_ok, s_ok, e_ok) = evaluate_candidate(
-        cand, orig_known_calls, target, stats, seed,
+      let (t_ok, b_ok, s_ok, e_ok) = evaluate_batch_candidate(
+        [build_for(comp)],
+        orig_known_calls,
+        target,
+        stats,
       )
       if t_ok && b_ok && s_ok && e_ok {
         current = comp
@@ -407,7 +635,6 @@ fn ddmin_call_subset(
     if progress {
       continue
     }
-    // Try subsets directly when n > 2
     if n > 2 {
       for step = 0; step < n; step = step + 1 {
         let idx = (step + rot) % n
@@ -423,9 +650,11 @@ fn ddmin_call_subset(
         if sub.is_empty() || sub.length() >= len {
           continue
         }
-        let cand = build_for(sub)
-        let (t_ok, b_ok, s_ok, e_ok) = evaluate_candidate(
-          cand, orig_known_calls, target, stats, seed,
+        let (t_ok, b_ok, s_ok, e_ok) = evaluate_batch_candidate(
+          [build_for(sub)],
+          orig_known_calls,
+          target,
+          stats,
         )
         if t_ok && b_ok && s_ok && e_ok {
           current = sub
@@ -447,27 +676,57 @@ fn ddmin_call_subset(
 }
 
 ///|
-fn collect_all_turns(pt : ProvenanceTrajectory) -> Map[Int32, Bool] {
-  let m : Map[Int32, Bool] = Map([])
-  for t in pt.trajectory.turns {
-    m.set(t.turn_index, true)
+fn make_absent_report(
+  target_rule : String,
+  seed : Int32,
+  items : Array[ProvenanceTrajectory],
+  orig_bytes : Int32,
+) -> MinimizeReport {
+  let o_rows = items.length()
+  let o_turns = count_batch_turns(items)
+  let o_calls = count_batch_calls(items)
+  let tref = if !items.is_empty() {
+    "traj#" + content_fingerprint(items[0].trajectory.id)
+  } else {
+    "traj#0"
   }
-  m
+  {
+    status: "target_absent",
+    target_rule,
+    target_coordinate: "",
+    seed,
+    original_rows: o_rows,
+    original_turns: o_turns,
+    original_calls: o_calls,
+    original_bytes: orig_bytes,
+    minimized_rows: o_rows,
+    minimized_turns: o_turns,
+    minimized_calls: o_calls,
+    minimized_bytes: orig_bytes,
+    call_reduction_bps: 0,
+    turn_reduction_bps: 0,
+    byte_reduction_bps: 0,
+    reaudit_count: 1,
+    cache_hits: 0,
+    target_preserved: false,
+    logical_binding_preserved: false,
+    strict_schema_valid: true,
+    no_new_synthetic_errors: true,
+    optimality_class: "target_absent",
+    is_global_minimum_proven: false,
+    stages_applied: ["whole_batch_audit"],
+    trajectory_ref: tref,
+  }
 }
 
 ///|
-fn collect_all_call_ids(pt : ProvenanceTrajectory) -> Array[String] {
-  let out : Array[String] = []
-  let seen : Map[String, Bool] = Map([])
-  for t in pt.trajectory.turns {
-    for tc in t.tool_calls {
-      if tc.call_id != "" && !seen.contains(tc.call_id) {
-        out.push(tc.call_id)
-        seen.set(tc.call_id, true)
-      }
-    }
+fn serialize_batch_jsonl(items : Array[ProvenanceTrajectory]) -> String {
+  let buf = StringBuilder()
+  for i = 0; i < items.length(); i = i + 1 {
+    buf.write_string(serialize_provenance_trajectory(items[i]))
+    buf.write_char('\n')
   }
-  out
+  buf.to_string()
 }
 
 ///|
@@ -475,7 +734,11 @@ fn minimize_internal(
   input : String,
   target_rule : String,
   seed : Int32,
-) -> Result[(MinimizeReport, ProvenanceTrajectory), String] {
+  sel_row : Int32,
+  sel_turn : Int32,
+  sel_cit : Int32,
+  sel_call : Int32,
+) -> Result[(MinimizeReport, Array[ProvenanceTrajectory]), String] {
   let items : Array[ProvenanceTrajectory] = []
   let clean_cache : Map[String, Bool] = Map([])
   for line in strip_bom(input).split("\n") {
@@ -492,40 +755,173 @@ fn minimize_internal(
     return Err("empty input")
   }
   let orig_rows = items.length()
-  let mut orig_turns = 0
-  let mut orig_calls = 0
-  for pt in items {
-    orig_turns = orig_turns + pt.trajectory.turns.length()
-    orig_calls = orig_calls + count_calls(pt)
-  }
+  let orig_turns = count_batch_turns(items)
+  let orig_calls = count_batch_calls(items)
   let orig_bytes = utf8_byte_len(strip_bom(input).trim().to_owned())
 
-  let target = match find_target_binding(items, target_rule) {
-    Ok(t) => t
-    Err(e) => return Err(e)
+  // Single whole-batch strict audit (NEVER isolate rows before establishing target!)
+  let (batch_audit, per_row, dup_call_global) = audit_provenance_batch_detailed(
+    items,
+    config=ProvenanceConfig::strict(),
+  )
+  let target = match
+    find_semantic_target_in_batch(
+      items, batch_audit, per_row, dup_call_global, target_rule, sel_row, sel_turn,
+      sel_cit, sel_call,
+    ) {
+    Some(t) => t
+    None =>
+      return Ok(
+        (make_absent_report(target_rule, seed, items, orig_bytes), items),
+      )
   }
-  let base_pt = items[target.row_idx]
-  let stats : MinStats = { reaudits: 0, cache_hits: 0, cache: Map([]), }
-  let stages : Array[String] = []
+
+  let target_coord = format_target_coord(target)
+  let stats : MinStats = { reaudits: 1, cache_hits: 0, cache: Map([]), }
+  let stages : Array[String] = ["whole_batch_audit"]
+
+  let orig_known_calls : Map[String, Bool] = Map([])
+  for pt in items {
+    for id in collect_all_call_ids(pt) {
+      orig_known_calls.set(id, true)
+    }
+  }
+
+  // Case 1: Multi-row cross-batch conflict (keep ALL witness rows, never collapse to 1 row!)
+  if target.is_cross_row_dup || target.witness_rows.length() > 1 {
+    let witness_batch : Array[ProvenanceTrajectory] = []
+    for wi in target.witness_rows {
+      witness_batch.push(items[wi])
+    }
+    let (t_ok, b_ok, s_ok, e_ok) = evaluate_batch_candidate(
+      witness_batch, orig_known_calls, target, stats,
+    )
+    if witness_batch.length() < orig_rows {
+      stages.push("witness_row_isolation")
+    }
+    let final_batch = if t_ok && b_ok && s_ok && e_ok {
+      witness_batch
+    } else {
+      items
+    }
+    let min_rows = final_batch.length()
+    let min_turns = count_batch_turns(final_batch)
+    let min_calls = count_batch_calls(final_batch)
+    let min_bytes = utf8_byte_len(
+      serialize_batch_jsonl(final_batch).trim().to_owned(),
+    )
+    let opt = if final_batch.length() < orig_rows {
+      "witness_rows_only"
+    } else {
+      "unsupported_cross_row_conflict"
+    }
+    let status = if final_batch.length() < orig_rows {
+      "minimized"
+    } else {
+      "unsupported"
+    }
+    return Ok(
+      (
+        {
+          status,
+          target_rule,
+          target_coordinate: target_coord,
+          seed,
+          original_rows: orig_rows,
+          original_turns: orig_turns,
+          original_calls: orig_calls,
+          original_bytes: orig_bytes,
+          minimized_rows: min_rows,
+          minimized_turns: min_turns,
+          minimized_calls: min_calls,
+          minimized_bytes: min_bytes,
+          call_reduction_bps: reduction_bps(orig_calls, min_calls),
+          turn_reduction_bps: reduction_bps(orig_turns, min_turns),
+          byte_reduction_bps: reduction_bps(orig_bytes, min_bytes),
+          reaudit_count: stats.reaudits,
+          cache_hits: stats.cache_hits,
+          target_preserved: t_ok,
+          logical_binding_preserved: b_ok,
+          strict_schema_valid: s_ok,
+          no_new_synthetic_errors: e_ok,
+          optimality_class: opt,
+          is_global_minimum_proven: false,
+          stages_applied: stages,
+          trajectory_ref: "traj#" + content_fingerprint(target.witness_row_id),
+        },
+        final_batch,
+      ),
+    )
+  }
+
+  // Case 2: Single-row target verified under whole-batch semantics
+  let base_pt = items[target.primary_row_idx]
   if orig_rows > 1 {
+    let (iso_t, iso_b, iso_s, iso_e) = evaluate_batch_candidate(
+      [base_pt],
+      orig_known_calls,
+      target,
+      stats,
+    )
+    if !(iso_t && iso_b && iso_s && iso_e) {
+      // Cannot isolate safely without breaking whole-batch target semantics!
+      return Ok(
+        (
+          {
+            status: "unsupported",
+            target_rule,
+            target_coordinate: target_coord,
+            seed,
+            original_rows: orig_rows,
+            original_turns: orig_turns,
+            original_calls: orig_calls,
+            original_bytes: orig_bytes,
+            minimized_rows: orig_rows,
+            minimized_turns: orig_turns,
+            minimized_calls: orig_calls,
+            minimized_bytes: orig_bytes,
+            call_reduction_bps: 0,
+            turn_reduction_bps: 0,
+            byte_reduction_bps: 0,
+            reaudit_count: stats.reaudits,
+            cache_hits: stats.cache_hits,
+            target_preserved: true,
+            logical_binding_preserved: true,
+            strict_schema_valid: true,
+            no_new_synthetic_errors: true,
+            optimality_class: "unsupported_batch_dependent",
+            is_global_minimum_proven: false,
+            stages_applied: stages,
+            trajectory_ref: "traj#" + content_fingerprint(base_pt.trajectory.id),
+          },
+          items,
+        ),
+      )
+    }
     stages.push("row_isolation")
   }
 
-  let orig_known_calls : Map[String, Bool] = Map([])
-  for id in collect_all_call_ids(base_pt) {
-    orig_known_calls.set(id, true)
-  }
   let mut best_pt = base_pt
   let mut used_slice = false
   let mut used_ddmin = false
 
-  // Stage 2: Backward Dependency Slicing
-  let sliced = compute_backward_slice(base_pt, target)
-  let sliced_calls = count_calls(sliced)
-  if sliced_calls < count_calls(best_pt) ||
+  // Backward dependency slice preserving retry_of ancestors & earliest user anchor
+  let slice_binding : LogicalTargetBinding = {
+    row_idx: target.primary_row_idx,
+    rule_id: target.rule_id,
+    turn_index: target.turn_index,
+    claim_id: target.claim_id,
+    call_id: target.call_id,
+    baseline_error_counts: target.baseline_batch_counts,
+  }
+  let sliced = compute_backward_slice(base_pt, slice_binding)
+  if count_calls(sliced) < count_calls(best_pt) ||
     sliced.trajectory.turns.length() < best_pt.trajectory.turns.length() {
-    let (t_ok, b_ok, s_ok, e_ok) = evaluate_candidate(
-      sliced, orig_known_calls, target, stats, seed,
+    let (t_ok, b_ok, s_ok, e_ok) = evaluate_batch_candidate(
+      [sliced],
+      orig_known_calls,
+      target,
+      stats,
     )
     if t_ok && b_ok && s_ok && e_ok {
       best_pt = sliced
@@ -534,10 +930,10 @@ fn minimize_internal(
     }
   }
 
-  // Stage 3: Deterministic ddmin over remaining tool calls (respects retry closure)
+  // Deterministic ddmin over remaining calls
   let kept_turns = collect_all_turns(best_pt)
   let call_ids = collect_all_call_ids(best_pt)
-  let (min_calls, call_reduced) = ddmin_call_subset(
+  let (min_calls, call_reduced) = ddmin_call_subset_single(
     best_pt, orig_known_calls, kept_turns, target, stats, seed, call_ids,
   )
   if call_reduced {
@@ -557,8 +953,8 @@ fn minimize_internal(
     stages.push("ddmin_calls")
   }
 
-  // Stage 4: Try dropping non-essential turns (preserving target turn and any turn owning retained calls)
-  let final_turns_map : Map[Int32, Bool] = collect_all_turns(best_pt)
+  // Drop removable non-essential turns (preserving target turn, owning turns, earliest user anchor)
+  let final_turns_map = collect_all_turns(best_pt)
   let kcalls_final : Map[String, Bool] = Map([])
   for id in collect_all_call_ids(best_pt) {
     kcalls_final.set(id, true)
@@ -581,7 +977,6 @@ fn minimize_internal(
       final_turns_map.length() <= 1 {
       continue
     }
-    // Never delete a turn that owns a retained call
     let mut owns_call = false
     for t in best_pt.trajectory.turns {
       if t.turn_index == ti && !t.tool_calls.is_empty() {
@@ -601,8 +996,11 @@ fn minimize_internal(
       target.turn_index,
       target.claim_id,
     )
-    let (t_ok, b_ok, s_ok, e_ok) = evaluate_candidate(
-      cand, orig_known_calls, target, stats, seed,
+    let (t_ok, b_ok, s_ok, e_ok) = evaluate_batch_candidate(
+      [cand],
+      orig_known_calls,
+      target,
+      stats,
     )
     if t_ok && b_ok && s_ok && e_ok {
       best_pt = cand
@@ -616,29 +1014,36 @@ fn minimize_internal(
     stages.push("ddmin_turns")
   }
 
-  // Final strict verification of returned reproducer
-  let (t_ok, b_ok, s_ok, e_ok) = evaluate_candidate(
-    best_pt, orig_known_calls, target, stats, seed,
+  let (t_ok, b_ok, s_ok, e_ok) = evaluate_batch_candidate(
+    [best_pt],
+    orig_known_calls,
+    target,
+    stats,
   )
   let min_turns = best_pt.trajectory.turns.length()
-  let min_calls = count_calls(best_pt)
-  let min_wire = serialize_provenance_trajectory(best_pt)
-  let min_bytes = utf8_byte_len(min_wire)
+  let min_calls_cnt = count_calls(best_pt)
+  let min_bytes = utf8_byte_len(serialize_provenance_trajectory(best_pt))
   let opt_class = if used_slice && used_ddmin {
-    "dependency_slice_plus_ddmin_local_minimum"
+    "dependency_slice_plus_ddmin_1_minimal"
   } else if used_slice {
     "dependency_slice_only"
   } else if used_ddmin {
-    "ddmin_local_minimum"
+    "ddmin_1_minimal"
   } else {
     "unminimized_baseline"
   }
-  let traj_ref = "traj#" + content_fingerprint(best_pt.trajectory.id)
+  let status = if used_slice || used_ddmin || orig_rows > 1 {
+    "minimized"
+  } else {
+    "unminimized_baseline"
+  }
 
   Ok(
     (
       {
+        status,
         target_rule,
+        target_coordinate: target_coord,
         seed,
         original_rows: orig_rows,
         original_turns: orig_turns,
@@ -646,9 +1051,9 @@ fn minimize_internal(
         original_bytes: orig_bytes,
         minimized_rows: 1,
         minimized_turns: min_turns,
-        minimized_calls: min_calls,
+        minimized_calls: min_calls_cnt,
         minimized_bytes: min_bytes,
-        call_reduction_bps: reduction_bps(orig_calls, min_calls),
+        call_reduction_bps: reduction_bps(orig_calls, min_calls_cnt),
         turn_reduction_bps: reduction_bps(orig_turns, min_turns),
         byte_reduction_bps: reduction_bps(orig_bytes, min_bytes),
         reaudit_count: stats.reaudits,
@@ -660,39 +1065,72 @@ fn minimize_internal(
         optimality_class: opt_class,
         is_global_minimum_proven: false,
         stages_applied: stages,
-        trajectory_ref: traj_ref,
+        trajectory_ref: "traj#" + content_fingerprint(best_pt.trajectory.id),
       },
-      best_pt,
+      [best_pt],
     ),
   )
 }
 
 ///|
-/// Diagnostic-only minimal fault reproduction (zero raw content/ID echo).
+/// Diagnostic-only minimal fault reproduction (whole-batch semantics, zero raw echo).
 pub fn minimize_fault_jsonl(
   input : String,
   target_rule : String,
   seed : Int32,
 ) -> Result[MinimizeReport, String] {
-  match minimize_internal(input, target_rule, seed) {
+  minimize_fault_selected_jsonl(input, target_rule, seed, 0, 0, 0, 0)
+}
+
+///|
+/// Variant accepting explicit 1-based anonymous target coordinates (`0` = wildcard).
+pub fn minimize_fault_selected_jsonl(
+  input : String,
+  target_rule : String,
+  seed : Int32,
+  target_row : Int32,
+  target_turn : Int32,
+  target_citation : Int32,
+  target_call : Int32,
+) -> Result[MinimizeReport, String] {
+  match
+    minimize_internal(
+      input, target_rule, seed, target_row, target_turn, target_citation, target_call,
+    ) {
     Ok((report, _)) => Ok(report)
     Err(e) => Err(e)
   }
 }
 
 ///|
-/// Produce a redacted & independently re-audited minimal reproducer envelope
-/// for explicit `--write-repro` output. Refuses export if target is a privacy
-/// rule (`R06-*`/`R07-*`), if redaction leaves any privacy/uncertainty findings,
-/// or if the target rule no longer reproduces after redaction.
+/// Produce a redacted & independently re-audited minimal reproducer envelope.
+/// NEVER exports when `status == "target_absent"`, `!target_preserved`,
+/// privacy rules (`R06-*`/`R07-*`), or privacy residual exists after redaction.
 pub fn minimize_fault_repro_jsonl(
   input : String,
   target_rule : String,
   seed : Int32,
 ) -> Result[MinimizeReproEnvelope, String] {
-  let (report, best_pt) = match minimize_internal(input, target_rule, seed) {
+  let (report, best_batch) = match
+    minimize_internal(input, target_rule, seed, 0, 0, 0, 0) {
     Ok(pair) => pair
     Err(e) => return Err(e)
+  }
+  if report.status == "target_absent" || !report.target_preserved {
+    return Ok({
+      report,
+      safe_to_write: false,
+      reason: "target_absent",
+      redacted_jsonl: "",
+    })
+  }
+  if report.status == "unsupported" {
+    return Ok({
+      report,
+      safe_to_write: false,
+      reason: "unsupported_cross_row_conflict",
+      redacted_jsonl: "",
+    })
   }
   if target_rule.has_prefix("R06-") || target_rule.has_prefix("R07-") {
     return Ok({
@@ -702,8 +1140,11 @@ pub fn minimize_fault_repro_jsonl(
       redacted_jsonl: "",
     })
   }
-  let redacted_pt = redact_provenance_trajectory(best_pt)
-  let wire = serialize_provenance_trajectory(redacted_pt) + "\n"
+  let redacted_batch : Array[ProvenanceTrajectory] = []
+  for pt in best_batch {
+    redacted_batch.push(redact_provenance_trajectory(pt))
+  }
+  let wire = serialize_batch_jsonl(redacted_batch)
   let recheck = match audit_publishable_jsonl(wire) {
     Ok(r) => r
     Err(_) =>
