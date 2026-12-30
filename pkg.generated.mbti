@@ -123,6 +123,8 @@ pub fn render_provenance_markdown(ProvenanceAuditReport) -> String
 
 pub fn replay_wait_jsonl(String) -> Result[WaitReplay, String]
 
+pub fn replay_wait_partial_jsonl(String) -> Result[WaitReplay, String]
+
 pub fn scan_line_call_ids(String, Array[String]) -> Unit
 
 pub fn scan_line_call_ids_checked(String, Array[String]) -> Result[Unit, String]
@@ -382,13 +384,19 @@ pub(all) struct Finding {
 
 #derive(Eq, @debug.Debug, @json.ToJson)
 pub struct HoldoutEvaluation {
+  evaluation_scope : String
   split_independent : Bool
+  temporal_non_overlap : Bool
+  statistical_independence_proven : Bool
   split_status : String
+  split_validation_reason : String
   train_row_count : Int32
   eval_row_count : Int32
   train_answers : Int32
   eval_answers : Int32
   eval_total_citations : Int32
+  eval_observed_verdict : String
+  eval_observed_p0 : Int32
   frozen_p90_budget_ms : Int64
   frozen_p95_budget_ms : Int64
   policies : Array[PolicyMetricRow]
@@ -444,6 +452,7 @@ pub struct MinimizeReproEnvelope {
 
 #derive(Eq, @debug.Debug, @json.ToJson)
 pub struct PolicyComparisonReport {
+  wait_semantics : String
   rows : Int32
   answers : Int32
   total_citations : Int32
@@ -456,7 +465,21 @@ pub struct PolicyComparisonReport {
   observed_latency_p95_ms : Int64
   observed_latency_p99_ms : Int64
   percentile_budget_window_mode : String
+  full_batch_evaluation : PolicyEvaluationCohort
   holdout_evaluation : HoldoutEvaluation
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct PolicyEvaluationCohort {
+  evaluation_scope : String
+  row_count : Int32
+  answers : Int32
+  total_citations : Int32
+  observed_verdict : String
+  observed_p0 : Int32
+  budget_source_summary : String
+  policies : Array[PolicyMetricRow]
+  pareto_frontier_ids : Array[String]
 }
 
 #derive(Eq, @debug.Debug, @json.ToJson)
@@ -465,7 +488,12 @@ pub struct PolicyMetricRow {
   family : String
   budget_ms : Int64
   epistemic_class : String
+  evaluation_scope : String
+  budget_source : String
   budget_window_mode : String
+  eval_row_count : Int32
+  eval_answers : Int32
+  eval_total_citations : Int32
   observed_verdict : String
   projected_verdict : String
   cannot_override_observed_hold : Bool
@@ -473,6 +501,9 @@ pub struct PolicyMetricRow {
   late_evidence : Int32
   abstention_rate_bps : Int32
   abstained_answers : Int32
+  ready_claims : Int32
+  blocked_claims : Int32
+  rescued_claims : Int32
   latency_p50_ms : Int64
   latency_p95_ms : Int64
   latency_p99_ms : Int64
@@ -748,6 +779,7 @@ pub struct WaitPolicyResult {
 
 #derive(Eq, @debug.Debug, @json.ToJson)
 pub struct WaitReplay {
+  wait_semantics : String
   rows : Int32
   answers : Int32
   candidates : Int32
