@@ -16,6 +16,12 @@ const REQUIRED_PATHS = [
   'auditor.mbt',
   'provenance.mbt',
   'wait_replay.mbt',
+  'causal_graph.mbt',
+  'causal_analysis.mbt',
+  'root_cause.mbt',
+  'dependency_slice.mbt',
+  'minimizer.mbt',
+  'recorder.mbt',
   'cmd/bridge/bridge.mbt',
   'cmd/main/main.mbt',
 ]

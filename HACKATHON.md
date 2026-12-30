@@ -78,6 +78,15 @@ node review/new-13.mjs
 node review/followup-13.mjs
 ```
 
+## 6. v0.3 开发分支增量核对（未覆盖 Mooncakes 0.2.0）
+
+- 因果依赖图与根因定位：`causal_graph.mbt`、`causal_analysis.mbt`、`root_cause.mbt`、`scripts/verify_causal.mjs`
+- 最小故障复现引擎：`dependency_slice.mbt`、`minimizer.mbt`、`scripts/verify_minimizer.mjs`
+- 7 类反事实策略对照与 Pareto 前沿：`wait_replay.mbt`、`scripts/verify_policy_lab.mjs`
+- 五页离线 WasmGC 诊断工作台：`scripts/build_lab.mjs`、`scripts/verify_workbench.mjs`
+- 纯 MoonBit 轨迹采集 SDK 与独立评测：`recorder.mbt`、`scripts/eval_fault_diagnosis.mjs`、`docs/v0.3-architecture.md`
+- 真实声明：`moon.mod` 维持 `0.2.0` 不覆盖已发布版本；`independent_third_party_adoption = 0`。
+
 ## 6. 当前发布候选状态快照（`review-1987b75` 发布前最终收口）
 
 - **已实测**：`moon test` 核心 `75/75`（6 组 WASM/JS 目标；Linux Native 由 CI 覆盖）、适配器 `moon_trace` `84/84` & `openhands` `84/84`、`verify_paired_and_adapters` `104` 表驱动（含 `fields.mjs` 18 例完整 schema/类型/隐私覆盖，源码与解压包完全一致）+ `200` 随机对象（0 误放行、0 回显）、`verify_publishable_api` `27/27`、`verify_worker_isolation` `4 × 20 × 8 × 2 = 1,280` 项检查、`verify_native_producer_consumer` `10/10`（纯 MoonBit 自建工程）、`demo_live_async_producer`（纯 MoonBit 引擎 + JS Promise 启动屏障真实重叠调度，`overlap_verified: true`，仓外中文空格目录运行）、`verify_evidence_index`（自动生成 + 8 项阴性自测含 `lostLinks`/`changedNumbers`/`removedDemo`）、`verify_acceptance_generator` `36/36`（含全部 7 项 `counts.py` 严格整数/归档大小/worker 乘积/嵌套演示断言）、`verify_scale_curve_gate` `13` 故障 + `4` Oracle、`verify_openhands_review` `35/35`（精确 `BigInt` 超几何 95% CI，12,300 区间 `0` 边界差异）。CI 已拆出独立 `canonical-cli-build` Linux 作业供 6 项 CLI 矩阵并行消费，并设 `release-gate` 汇总 `check`（含 macOS）、`native-ubuntu` 与全部 6 项矩阵。详见 [docs/evidence-index.md](docs/evidence-index.md)。

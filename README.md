@@ -21,6 +21,24 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 
 本功能只在仓库开发版提供，未包含在 Mooncakes 0.2.0 或上方发布时的归档里。模拟固定其他事件，用已知的未来交付时间做事后分析，不改变输入、原始裁决或 CI 放行条件。
 
+## 仓库新增 · Agent 故障诊断、最小复现与反事实策略引擎（v0.3 开发分支）
+
+> **发布口径**：`moon.mod` 仍保持 `0.2.0`，不覆盖已发布的 Mooncakes `0.2.0`；下列能力已在本仓库纯 MoonBit 核心与离线 WasmGC 工作台中实现并验证，计划在后续 `0.3.0` 统一发布。
+
+1. **因果依赖图与根因定位**（`causal_graph.mbt` / `causal_analysis.mbt` / `root_cause.mbt`）：将用户输入、助手回答、工具启动/完成/交付、引用、重试建模为有向图，区分 `Explicit` 与 `Inferred`（纯时间顺序绝不当作因果）；提供非递归 `O(V+E)` Kahn 拓扑排序、迭代 Tarjan SCC 环检测、反向 BFS 与 DAG 关键路径，并按 `ProvableViolation` / `CandidateRootCause` / `InsufficientEvidence` 三类认识论输出零原值回显诊断。
+2. **最小故障复现引擎**（`dependency_slice.mbt` / `minimizer.mbt`）：结合行隔离、反向依赖切片（含 `retry_of` 与最早用户锚点闭包）、确定性种子 `ddmin` 和 FNV-1a 结果缓存，严格校验重审后的 Schema、逻辑引用绑定与零新增合成错误；默认仅输出诊断 JSON，`--write-repro` 会先独立脱敏并重审（拒绝导出 `R06-*`/`R07-*` 或残留隐私风险）。10,003 调用合成重试超时样本实测缩减至 2 调用（`99.98%`）。明确标注局部最小 / 依赖切片，不宣称全局最优。
+3. **7 类反事实策略对照与 Pareto 前沿**（`wait_replay.mbt`）：对照 `immediate_answer`、`fixed_wait`、`wait_all_required`、`percentile_budget`（P90/P95）、`abstain_on_timeout`、`delay_claim_on_partial` 和 `timeout_then_retry`（强制标记 `unverifiable_requires_rerun`，绝不用模拟 `GO` 覆盖真实 `HOLD`），输出精确整数最近秩 `P50/P95/P99` 与可验证 Pareto 前沿。
+4. **五页离线 WasmGC 故障诊断工作台**（`scripts/build_lab.mjs`）：`Overview` / `Timeline` / `Causal Graph` / `Minimal Reproducer` / `Policy Lab`，严格 `connect-src 'none'` CSP、零 WasmGC 宿主导入、大图聚合分页、脱敏报告导出。
+5. **纯 MoonBit 轨迹采集 SDK**（`recorder.mbt`）：记录 `trace_id`、`call_id`、`parent_call_id`、`started_at`、`finished_at`、`delivered_at`、`answer_at`、`citation_ids`、`retry_of`；缺失交付时间或引用时绝不伪造字段，直接产出 `HOLD` / `InsufficientEvidence`。
+
+详见 [v0.3 架构、复杂度、生态调研与局限说明](docs/v0.3-architecture.md)。所有自建消费与演示工程均明确标注，**不虚构独立第三方采用（`independent_third_party_adoption = 0`）**。
+
+```sh
+node cli.mjs --diagnose examples/future_evidence.jsonl
+node cli.mjs --minimize --target-rule R08-FUTURE-EVIDENCE examples/future_evidence.jsonl
+node cli.mjs --compare-policies examples/future_evidence.jsonl
+```
+
 ## 先试一次 · 不联网的证据时间线
 
 **想看现场计时？** 从包含此功能的 [Actions 构建](https://github.com/baiheyuan2233/trajectlint/actions) 下载 `trajectlint-replay`，解压后运行 `node live.mjs`。两次回答相同，分别在收到价格之前和之后报出 89 元。将生成的两份 JSONL 拖入同包网页复核，或用 Node 22 / 24 运行 `node verify.mjs` 比较 12 组输入的批量、流式和 WasmGC 结果。详见[实验说明](scripts/replay/README.md)。本地按 CI 构建网页和独立 CLI 后，执行 `python scripts/build_replay.py`，输出在 `_build/replay/`。
