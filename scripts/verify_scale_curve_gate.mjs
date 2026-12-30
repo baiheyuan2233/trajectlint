@@ -13,23 +13,30 @@ function makeValidPayload(profile, rowsList, dupsList) {
       for (const d of dupsList) {
         const o = computeOracle(profile, rows, d)
         const returnedTotal = Math.min(o.p0_count, 2000)
+        const truncatedTotal = Math.max(0, o.p0_count - 2000)
         const returnedDup = Math.min(o.dup_call_p0, returnedTotal)
         results.push({
-          mode, profile, rows, dup_pct: d, status: 'ok',
+          mode, api: 'publishable',
+          api_fn: mode === 'b1' ? 'stream_begin_publishable' : 'b2_begin_publishable',
+          profile, rows, dup_pct: d, status: 'ok',
           total_calls: o.total_calls,
           unique_ids_expected: o.unique_ids,
           dup_call_p0: {observed_total: o.dup_call_p0, returned: returnedDup, truncated: o.dup_call_p0 - returnedDup, expected: o.dup_call_p0},
           unverifiable_citations: o.unverifiable_citations,
           p0_count: o.p0_count,
           findings_returned: returnedTotal,
+          truncated_findings: truncatedTotal,
           citation_conserved: true,
           verdict: o.verdict,
+          ms: 123.45,
+          rss_after_last_chunk_KiB: 135000,
+          rss_after_finish_KiB: 138000,
           maxRSS_KiB: 140000,
         })
       }
     }
   }
-  return {profile, results}
+  return {api: 'publishable', profile, calls_per_row: profile === 'light' ? 1 : 6, results}
 }
 
 // Check exact oracle values cited in independent review
@@ -46,26 +53,27 @@ assert(verifyScalePayload(validLight, 'light', [1000, 10000, 50000], [0, 5, 20])
 const validMulti6 = makeValidPayload('multi6', [1000, 10000], [0, 5, 20])
 assert(verifyScalePayload(validMulti6, 'multi6', [1000, 10000], [0, 5, 20]).ok === true, 'valid multi6 12 must pass')
 
-// Fault injections
-const dropped = structuredClone(validLight); dropped.results.pop()
-assert(verifyScalePayload(dropped, 'light').ok === false, 'dropped point must fail')
+// Fault injections (incl. all 5 review-e41f511 scale-fault.mjs regressions!)
+const faults = [
+  ['dropped', p => { p.results.pop() }, validLight, 'light'],
+  ['forged', p => { p.results[1].verdict = 'GO' }, validLight, 'light'],
+  ['badObs', p => { p.results[5].dup_call_p0.observed_total = 654 }, validMulti6, 'multi6'],
+  ['badUnique', p => { p.results[7].unique_ids_expected += 15 }, validLight, 'light'],
+  ['wrongProfile', p => { p.profile = 'multi6' }, validLight, 'light'],
+  ['overBudget', p => { p.results[0].status = 'stopped_budget'; p.results[0].maxRSS_KiB = 2000000 }, validLight, 'light'],
+  ['badConserv', p => { p.results[0].citation_conserved = false }, validLight, 'light'],
+  // review-e41f511 scale-fault.mjs 5 previously-accepted faults + incorrectTotal:
+  ['otherApi', p => { const r = p.results.find(x => x.rows === 10000 && x.dup_pct === 20 && x.mode === 'b1'); r.api = 'compat'; r.api_fn = 'other' }, validMulti6, 'multi6'],
+  ['missingTiming', p => { const r = p.results.find(x => x.rows === 10000 && x.dup_pct === 20 && x.mode === 'b1'); delete r.ms }, validMulti6, 'multi6'],
+  ['badRSS', p => { const r = p.results.find(x => x.rows === 10000 && x.dup_pct === 20 && x.mode === 'b1'); r.maxRSS_KiB = -1 }, validMulti6, 'multi6'],
+  ['negativeTruncated', p => { const r = p.results.find(x => x.rows === 10000 && x.dup_pct === 20 && x.mode === 'b1'); r.dup_call_p0.returned = r.dup_call_p0.observed_total + 1; r.dup_call_p0.truncated = -1 }, validMulti6, 'multi6'],
+  ['wrongTruncatedTotal', p => { const r = p.results.find(x => x.rows === 10000 && x.dup_pct === 20 && x.mode === 'b1'); r.truncated_findings = 0 }, validMulti6, 'multi6'],
+  ['incorrectTotal', p => { const r = p.results.find(x => x.rows === 10000 && x.dup_pct === 20 && x.mode === 'b1'); r.dup_call_p0.observed_total = 0 }, validMulti6, 'multi6'],
+]
+for (const [name, fn, base, prof] of faults) {
+  const c = structuredClone(base)
+  fn(c)
+  assert(verifyScalePayload(c, prof).ok === false, `fault '${name}' must fail`)
+}
 
-const forged = structuredClone(validLight); forged.results[1].verdict = 'GO'
-assert(verifyScalePayload(forged, 'light').ok === false, 'forged verdict must fail')
-
-const badObs = structuredClone(validMulti6); badObs.results[5].dup_call_p0.observed_total = 654
-assert(verifyScalePayload(badObs, 'multi6').ok === false, 'truncated 654 disguised as observed_total must fail')
-
-const badUnique = structuredClone(validLight); badUnique.results[7].unique_ids_expected += 15
-assert(verifyScalePayload(badUnique, 'light').ok === false, 'off-by-15 unique_ids must fail')
-
-const wrongProfile = structuredClone(validLight); wrongProfile.profile = 'multi6'
-assert(verifyScalePayload(wrongProfile, 'light').ok === false, 'wrong profile must fail')
-
-const overBudget = structuredClone(validLight); overBudget.results[0].status = 'stopped_budget'; overBudget.results[0].maxRSS_KiB = 2000000
-assert(verifyScalePayload(overBudget, 'light').ok === false, 'over-budget must fail')
-
-const badConserv = structuredClone(validLight); badConserv.results[0].citation_conserved = false
-assert(verifyScalePayload(badConserv, 'light').ok === false, 'broken conservation must fail')
-
-console.log(JSON.stringify({ok: true, checks_passed: 7, oracle_checks: 4}))
+console.log(JSON.stringify({ok: true, checks_passed: faults.length, oracle_checks: 4}))

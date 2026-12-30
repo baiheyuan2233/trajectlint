@@ -95,8 +95,49 @@ export function computeOracle(profile, rows, dupRate) {
   return {total_calls: totalCalls, unique_ids: uniqueIds, dup_call_p0: dupCallP0, unverifiable_citations: unverifiableCitations, p0_count: p0Count, verdict: p0Count > 0 ? 'HOLD' : 'GO'}
 }
 
+export function computeOracleFromFile(filePath) {
+  const counts = new Map()
+  const refs = []
+  let totalCalls = 0
+  const text = readFileSync(filePath, 'utf8')
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const t = JSON.parse(trimmed)
+    for (const turn of t.turns) {
+      for (const c of turn.tool_calls ?? []) {
+        totalCalls++
+        counts.set(c.call_id, (counts.get(c.call_id) ?? 0) + 1)
+      }
+      for (const c of turn.citations ?? []) refs.push(...c.call_ids)
+    }
+  }
+  const uniqueIds = counts.size
+  let dupCallP0 = 0
+  for (const n of counts.values()) if (n > 1) dupCallP0 += (n - 1)
+  const unverifiableCitations = refs.filter(id => (counts.get(id) ?? 0) > 1).length
+  const p0Count = dupCallP0 + unverifiableCitations
+  return {total_calls: totalCalls, unique_ids: uniqueIds, dup_call_p0: dupCallP0, unverifiable_citations: unverifiableCitations, p0_count: p0Count, verdict: p0Count > 0 ? 'HOLD' : 'GO'}
+}
+
+function isNonnegSafeInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+}
+function isPosSafeInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+}
+function expectedApiFn(mode, api) {
+  if (mode === 'b1') return api === 'publishable' ? 'stream_begin_publishable' : 'stream_begin'
+  if (mode === 'b2') return api === 'publishable' ? 'b2_begin_publishable' : 'b2_begin'
+  return ''
+}
+
 export function verifyScalePayload(payload, expectedProfile = 'light', expectedRowsList = null, expectedDupsList = [0, 5, 20]) {
   if (payload?.profile !== expectedProfile) return {ok: false, reason: `profile_mismatch:${payload?.profile}!=${expectedProfile}`}
+  const expApi = payload?.api
+  if (expApi !== 'publishable' && expApi !== 'compat') return {ok: false, reason: `invalid_payload_api:${expApi}`}
+  const expCallsPerRow = expectedProfile === 'light' ? 1 : 6
+  if (payload?.calls_per_row !== expCallsPerRow) return {ok: false, reason: `calls_per_row_mismatch:${payload?.calls_per_row}!=${expCallsPerRow}`}
   const results = payload?.results
   if (!Array.isArray(results)) return {ok: false, reason: 'missing_results_array'}
   const expRows = expectedRowsList ?? (expectedProfile === 'light' ? [1000, 10000, 50000] : [1000, 10000])
@@ -106,24 +147,48 @@ export function verifyScalePayload(payload, expectedProfile = 'light', expectedR
   const failures = []
 
   for (const x of results) {
+    if (!x || typeof x !== 'object') { failures.push('non_object_result'); continue }
     if (x.profile !== expectedProfile) { failures.push(`wrong_row_profile:${x.mode}|${x.rows}|${x.dup_pct}`); continue }
     const key = `${x.mode}|${x.rows}|${x.dup_pct}`
     if (seen.has(key)) { failures.push(`duplicate_point:${key}`); continue }
     seen.add(key)
     if (x.status !== 'ok') { failures.push(`non_ok:${key}:${x.status}`); continue }
-    if (!Number.isFinite(x.maxRSS_KiB) || x.maxRSS_KiB > BUDGET_KIB) failures.push(`over_budget:${key}:${x.maxRSS_KiB}`)
+    if (x.api !== expApi) failures.push(`api_mismatch:${key}:${x.api}!=${expApi}`)
+    const expFn = expectedApiFn(x.mode, expApi)
+    if (x.api_fn !== expFn) failures.push(`api_fn_mismatch:${key}:${x.api_fn}!=${expFn}`)
+    if (typeof x.ms !== 'number' || !Number.isFinite(x.ms) || x.ms <= 0) failures.push(`invalid_ms:${key}:${x.ms}`)
+    if (!isPosSafeInt(x.maxRSS_KiB) || x.maxRSS_KiB > BUDGET_KIB) failures.push(`invalid_or_over_budget_rss:${key}:${x.maxRSS_KiB}`)
+    for (const rk of ['rss_after_last_chunk_KiB', 'rss_after_finish_KiB']) {
+      if (rk in x && (!isPosSafeInt(x[rk]) || x[rk] > BUDGET_KIB)) failures.push(`invalid_${rk}:${key}:${x[rk]}`)
+    }
     const oracle = computeOracle(expectedProfile, x.rows, x.dup_pct)
-    if (x.total_calls !== oracle.total_calls) failures.push(`total_calls:${key}:${x.total_calls}!=${oracle.total_calls}`)
-    if (x.unique_ids_expected !== oracle.unique_ids) failures.push(`unique_ids:${key}:${x.unique_ids_expected}!=${oracle.unique_ids}`)
+    if (!isNonnegSafeInt(x.total_calls) || x.total_calls !== oracle.total_calls) failures.push(`total_calls:${key}:${x.total_calls}!=${oracle.total_calls}`)
+    if (!isNonnegSafeInt(x.unique_ids_expected) || x.unique_ids_expected !== oracle.unique_ids) failures.push(`unique_ids:${key}:${x.unique_ids_expected}!=${oracle.unique_ids}`)
     if (x.verdict !== oracle.verdict) failures.push(`verdict:${key}:${x.verdict}!=${oracle.verdict}`)
-    if (x.p0_count !== oracle.p0_count) failures.push(`p0_count:${key}:${x.p0_count}!=${oracle.p0_count}`)
+    if (!isNonnegSafeInt(x.p0_count) || x.p0_count !== oracle.p0_count) failures.push(`p0_count:${key}:${x.p0_count}!=${oracle.p0_count}`)
     if (!x.dup_call_p0 || typeof x.dup_call_p0 !== 'object') { failures.push(`dup_call_p0_shape:${key}`); continue }
-    if (x.dup_call_p0.observed_total !== oracle.dup_call_p0) failures.push(`dup_observed:${key}:${x.dup_call_p0.observed_total}!=${oracle.dup_call_p0}`)
-    if (x.dup_call_p0.expected !== oracle.dup_call_p0) failures.push(`dup_expected:${key}:${x.dup_call_p0.expected}!=${oracle.dup_call_p0}`)
-    if (x.dup_call_p0.observed_total !== x.dup_call_p0.returned + x.dup_call_p0.truncated) failures.push(`dup_trunc_sum:${key}`)
-    if (x.unverifiable_citations !== oracle.unverifiable_citations) failures.push(`unverif:${key}:${x.unverifiable_citations}!=${oracle.unverifiable_citations}`)
+    const d = x.dup_call_p0
+    if (!isNonnegSafeInt(d.observed_total) || !isNonnegSafeInt(d.returned) || !isNonnegSafeInt(d.truncated) || !isNonnegSafeInt(d.expected)) {
+      failures.push(`dup_call_p0_invalid_int:${key}`)
+      continue
+    }
+    if (d.observed_total !== oracle.dup_call_p0) failures.push(`dup_observed:${key}:${d.observed_total}!=${oracle.dup_call_p0}`)
+    if (d.expected !== oracle.dup_call_p0) failures.push(`dup_expected:${key}:${d.expected}!=${oracle.dup_call_p0}`)
+    if (d.observed_total !== d.returned + d.truncated) failures.push(`dup_trunc_sum:${key}`)
+    if (!isNonnegSafeInt(x.findings_returned)) failures.push(`invalid_findings_returned:${key}`)
     const expFindings = Math.min(oracle.p0_count, MAX_FINDINGS)
     if (x.findings_returned !== expFindings) failures.push(`findings_returned:${key}:${x.findings_returned}!=${expFindings}`)
+    if (d.returned > x.findings_returned || x.findings_returned > MAX_FINDINGS) failures.push(`dup_returned_over_limit:${key}`)
+    const expTruncTotal = Math.max(0, oracle.p0_count - MAX_FINDINGS)
+    if (!isNonnegSafeInt(x.truncated_findings) || x.truncated_findings !== expTruncTotal) {
+      failures.push(`truncated_findings:${key}:${x.truncated_findings}!=${expTruncTotal}`)
+    }
+    if (isNonnegSafeInt(x.truncated_findings) && d.truncated > x.truncated_findings) {
+      failures.push(`dup_trunc_exceeds_total:${key}:${d.truncated}>${x.truncated_findings}`)
+    }
+    if (!isNonnegSafeInt(x.unverifiable_citations) || x.unverifiable_citations !== oracle.unverifiable_citations) {
+      failures.push(`unverif:${key}:${x.unverifiable_citations}!=${oracle.unverifiable_citations}`)
+    }
     if (x.citation_conserved !== true) failures.push(`citation_not_conserved:${key}`)
   }
   for (const m of expModes) {
@@ -144,6 +209,7 @@ export function verifyLightScalePayload(payload) {
 
 async function worker(mode, api, profile, rows, dupRate, filePath) {
   const m = await import(pathToFileURL(bridgePath))
+  const rssAfterLoad = process.resourceUsage().maxRSS
   const isPub = api === 'publishable'
   const t0 = performance.now()
   let out = ''
@@ -204,19 +270,19 @@ async function worker(mode, api, profile, rows, dupRate, filePath) {
   const rssAfterFinish = process.resourceUsage().maxRSS
   const rep = JSON.parse(out)
   const ms = performance.now() - t0
+  const rssAfterJsonParse = process.resourceUsage().maxRSS
   const p = rep.provenance
   const observedDup = rep.rule_counts?.['R02-DUP-CALL-ID'] ?? 0
   const returnedDup = rep.findings.filter(f => f.rule_id === 'R02-DUP-CALL-ID').length
-  const oracle = computeOracle(profile, rows, dupRate)
+  // Oracle is intentionally computed in the PARENT process from the actual generated file,
+  // keeping worker timing and RSS high-watermarks strictly free of oracle allocations!
   console.log(JSON.stringify({
     mode, api, api_fn: apiFn, profile, rows, dup_pct: dupRate, status: 'ok',
     total_calls: rep.total_calls,
-    unique_ids_expected: oracle.unique_ids,
     dup_call_p0: {
       observed_total: observedDup,
       returned: returnedDup,
       truncated: observedDup - returnedDup,
-      expected: oracle.dup_call_p0,
     },
     unverifiable_citations: p.unverifiable_citations,
     p0_count: rep.p0_count,
@@ -225,8 +291,10 @@ async function worker(mode, api, profile, rows, dupRate, filePath) {
     citation_conserved: (p.verified_citations + p.failed_citations + p.unverifiable_citations) === p.total_citations,
     verdict: rep.verdict,
     ms: Number(ms.toFixed(2)),
+    rss_after_load_KiB: rssAfterLoad,
     rss_after_last_chunk_KiB: rssAfterLastChunk,
     rss_after_finish_KiB: rssAfterFinish,
+    rss_after_json_parse_KiB: rssAfterJsonParse,
     maxRSS_KiB: process.resourceUsage().maxRSS,
   }))
 }
@@ -274,12 +342,16 @@ if (isMain) {
           const data = lines.join('\n')
           writeFileSync(f, data, 'utf8')
           const bytes = Buffer.byteLength(data, 'utf8')
+          const oracle = computeOracleFromFile(f)
           for (const mode of ['b1', 'b2']) {
             const p = spawnSync(process.execPath, [process.argv[1], '--worker', mode, api, profile, String(rows), String(dupRate), f], {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024})
             if (p.status !== 0) {
               results.push({mode, api, profile, rows, dup_pct: dupRate, bytes, status: 'error', error: (p.stderr || '').slice(0, 200)})
             } else {
-              results.push({bytes, ...JSON.parse(p.stdout.trim())})
+              const w = JSON.parse(p.stdout.trim())
+              w.unique_ids_expected = oracle.unique_ids
+              w.dup_call_p0.expected = oracle.dup_call_p0
+              results.push({bytes, ...w})
             }
           }
           rmSync(f, {force: true})
@@ -292,6 +364,7 @@ if (isMain) {
         calls_per_row: profile === 'light' ? 1 : 6,
         memory_budget_KiB: BUDGET_KIB,
         max_findings_default: MAX_FINDINGS,
+        rss_watermark_note: 'RSS high-watermarks (maxRSS_KiB) are monotonically non-decreasing peak values; NEVER subtract two maxRSS values to estimate net live memory delta.',
         results,
       }
       mkdirSync(dirname(outPath), {recursive: true})

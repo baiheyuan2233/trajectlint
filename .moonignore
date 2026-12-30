@@ -15,3 +15,4 @@ cli.mjs
 cli.test.mjs
 trajectlint_validate.mjs
 examples/native_producer_consumer/
+examples/registry_smoke_consumer/
