@@ -171,13 +171,227 @@ fn is_allowed_sidecar_turn_key(k : String) -> Bool {
   k == "turn_index" ||
   k == "timestamp" ||
   k == "citations" ||
-  k == "cited_call_ids" ||
   k == "content"
 }
 
 ///|
 fn is_allowed_sidecar_cit_key(k : String) -> Bool {
-  k == "claim_id" || k == "span_ids" || k == "call_ids" || k == "role"
+  k == "claim_id" || k == "span_ids" || k == "role"
+}
+
+///|
+/// Raw lexical check verifying every `"turn_index"` JSON number token in sidecar
+/// is a mathematically exact positive Int32 (`1..2147483647`) BEFORE float parsing.
+/// Rejects `1.00000000000000001`, `1.25`, `0`, `-1`, strings, objects, etc. (zero echo).
+fn check_sidecar_raw_turn_index_tokens(raw : String) -> Result[Unit, String] {
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i).to_int()
+    if c == 34 {
+      let mut p = i + 1
+      let mut has_esc = false
+      while p < n {
+        let ch = raw.code_unit_at(p).to_int()
+        if ch == 92 {
+          has_esc = true
+          p = p + 2
+        } else if ch == 34 {
+          break
+        } else {
+          p = p + 1
+        }
+      }
+      if p >= n {
+        return Err("structural_error: unterminated string in sidecar")
+      }
+      let key_raw = raw.clamped_view(start=i + 1, end=p).to_owned()
+      let is_turn_idx = key_raw == "turn_index" ||
+        (
+          has_esc &&
+          (@json.parse(raw.clamped_view(start=i, end=p + 1).to_owned()) catch {
+            _ => Json::null()
+          }) ==
+          Json::string("turn_index")
+        )
+      let mut j = p + 1
+      while j < n {
+        let ws = raw.code_unit_at(j).to_int()
+        if ws == 32 || ws == 9 || ws == 10 || ws == 13 {
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      if is_turn_idx && j < n && raw.code_unit_at(j).to_int() == 58 {
+        let mut vs = j + 1
+        while vs < n {
+          let ws = raw.code_unit_at(vs).to_int()
+          if ws == 32 || ws == 9 || ws == 10 || ws == 13 {
+            vs = vs + 1
+          } else {
+            break
+          }
+        }
+        let mut ve = vs
+        while ve < n {
+          let d = raw.code_unit_at(ve).to_int()
+          if d == 32 ||
+            d == 9 ||
+            d == 10 ||
+            d == 13 ||
+            d == 44 ||
+            d == 125 ||
+            d == 93 {
+            break
+          }
+          ve = ve + 1
+        }
+        if !is_exact_pos_int32_token(raw, vs, ve) {
+          return Err(
+            "structural_error: invalid exact positive integer in sidecar turn_index",
+          )
+        }
+        i = ve
+        continue
+      }
+      i = p + 1
+      continue
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+///|
+fn is_exact_pos_int32_token(s : String, start : Int32, end_pos : Int32) -> Bool {
+  if start >= end_pos {
+    return false
+  }
+  let mut p = start
+  if s.code_unit_at(p).to_int() == 45 {
+    return false
+  }
+  let int_start = p
+  let first = s.code_unit_at(p).to_int()
+  if first == 48 {
+    p = p + 1
+  } else if first >= 49 && first <= 57 {
+    p = p + 1
+    while p < end_pos {
+      let c = s.code_unit_at(p).to_int()
+      if c >= 48 && c <= 57 {
+        p = p + 1
+      } else {
+        break
+      }
+    }
+  } else {
+    return false
+  }
+  let int_end = p
+  let mut frac_start = p
+  let mut frac_end = p
+  if p < end_pos && s.code_unit_at(p).to_int() == 46 {
+    p = p + 1
+    frac_start = p
+    while p < end_pos {
+      let c = s.code_unit_at(p).to_int()
+      if c >= 48 && c <= 57 {
+        p = p + 1
+      } else {
+        break
+      }
+    }
+    frac_end = p
+    if frac_end == frac_start {
+      return false
+    }
+  }
+  let mut exp_val : Int64 = 0L
+  if p < end_pos {
+    let ec = s.code_unit_at(p).to_int()
+    if ec == 101 || ec == 69 {
+      p = p + 1
+      let mut exp_neg = false
+      if p < end_pos {
+        let sc = s.code_unit_at(p).to_int()
+        if sc == 45 {
+          exp_neg = true
+          p = p + 1
+        } else if sc == 43 {
+          p = p + 1
+        }
+      }
+      let exp_start = p
+      while p < end_pos {
+        let c = s.code_unit_at(p).to_int()
+        if c >= 48 && c <= 57 {
+          let d = (c - 48).to_int64()
+          if exp_val < 2_000_000_000L {
+            exp_val = exp_val * 10L + d
+          }
+          p = p + 1
+        } else {
+          break
+        }
+      }
+      if p == exp_start {
+        return false
+      }
+      if exp_neg {
+        exp_val = -exp_val
+      }
+    }
+  }
+  if p != end_pos {
+    return false
+  }
+  let int_len = int_end - int_start
+  let frac_len = frac_end - frac_start
+  let total_digits = int_len + frac_len
+  let mut first_nz = -1
+  let mut last_nz = -1
+  for idx = 0; idx < total_digits; idx = idx + 1 {
+    let cu = if idx < int_len {
+      s.code_unit_at(int_start + idx).to_int()
+    } else {
+      s.code_unit_at(frac_start + (idx - int_len)).to_int()
+    }
+    if cu != 48 {
+      if first_nz < 0 {
+        first_nz = idx
+      }
+      last_nz = idx
+    }
+  }
+  if first_nz < 0 {
+    return false // turn_index must be >= 1
+  }
+  let trailing_zeros = total_digits - 1 - last_nz
+  let net_exp = exp_val - frac_len.to_int64() + trailing_zeros.to_int64()
+  if net_exp < 0L {
+    return false
+  }
+  let sig_len = (last_nz - first_nz + 1).to_int64()
+  if sig_len + net_exp > 10L {
+    return false
+  }
+  let mut val : Int64 = 0L
+  for idx = first_nz; idx <= last_nz; idx = idx + 1 {
+    let cu = if idx < int_len {
+      s.code_unit_at(int_start + idx).to_int()
+    } else {
+      s.code_unit_at(frac_start + (idx - int_len)).to_int()
+    }
+    val = val * 10L + (cu - 48).to_int64()
+  }
+  let mut k : Int64 = 0L
+  while k < net_exp {
+    val = val * 10L
+    k = k + 1L
+  }
+  val >= 1L && val <= 2147483647L
 }
 
 ///|
@@ -1628,6 +1842,10 @@ pub fn audit_moon_trace_with_sidecar(
         "structural_error: duplicate JSON key or depth violation in sidecar",
       )
   }
+  match check_sidecar_raw_turn_index_tokens(clean_sidecar_json) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
 
   let src_audit = match audit_moon_trace_jsonl(clean_trace_jsonl) {
     Ok(r) => r
@@ -2062,20 +2280,23 @@ pub fn audit_moon_trace_with_sidecar(
           "sidecar_content",
           tc,
         )
-      Some(v) =>
-        scan_json_value_for_privacy(
-          sc_priv,
-          findings,
-          bound.trace_idx,
-          "sidecar." + tloc + ".content",
-          "sidecar_content",
-          v,
-          false,
+      Some(_) =>
+        return Err(
+          "structural_error: invalid content type in sidecar " +
+          tloc +
+          " (expected string)",
         )
       None => ()
     }
     match to.get("timestamp") {
-      Some(String(ts_raw)) =>
+      Some(String(ts_raw)) => {
+        match @tl.parse_iso8601_ms(ts_raw) {
+          Ok(_) => ()
+          Err(_) =>
+            return Err(
+              "structural_error: invalid RFC 3339 timestamp in sidecar " + tloc,
+            )
+        }
         scan_string_for_privacy(
           sc_priv,
           findings,
@@ -2084,33 +2305,29 @@ pub fn audit_moon_trace_with_sidecar(
           "sidecar_id",
           ts_raw,
         )
-      _ => ()
+      }
+      Some(_) =>
+        return Err(
+          "structural_error: invalid timestamp type in sidecar " + tloc,
+        )
+      None => ()
     }
-    match to.get("cited_call_ids") {
-      Some(Array(cid_arr)) =>
-        for cci = 0; cci < cid_arr.length(); cci = cci + 1 {
-          match cid_arr[cci] {
-            String(cs) =>
-              scan_string_for_privacy(
-                sc_priv,
-                findings,
-                bound.trace_idx,
-                "sidecar." +
-                tloc +
-                ".cited_call_ids[" +
-                (cci + 1).to_string() +
-                "]",
-                "sidecar_id",
-                cs,
-              )
-            _ => ()
-          }
+    match to.get("turn_index") {
+      Some(Number(n, ..)) =>
+        if n < 1.0 || n > 2147483647.0 || n.floor() != n {
+          return Err("structural_error: invalid turn_index in sidecar " + tloc)
         }
-      _ => ()
+      Some(_) =>
+        return Err(
+          "structural_error: invalid turn_index type in sidecar " + tloc,
+        )
+      None => ()
     }
     let role = match to.get("role") {
       Some(String(s)) => s
-      _ => ""
+      Some(_) =>
+        return Err("structural_error: invalid role type in sidecar " + tloc)
+      None => ""
     }
     if role != "user" &&
       role != "assistant" &&
@@ -2126,6 +2343,20 @@ pub fn audit_moon_trace_with_sidecar(
       continue
     }
     if role != "assistant" {
+      match to.get("citations") {
+        None => ()
+        Some(Array(ca)) =>
+          if ca.length() > 0 {
+            return Err(
+              "structural_error: non-assistant turn contains non-empty citations in sidecar " +
+              tloc,
+            )
+          }
+        Some(_) =>
+          return Err(
+            "structural_error: invalid citations type in sidecar " + tloc,
+          )
+      }
       continue
     }
     assistant_turns = assistant_turns + 1
@@ -2198,28 +2429,6 @@ pub fn audit_moon_trace_with_sidecar(
           )
         None => ()
       }
-      match co.get("call_ids") {
-        Some(Array(cid_arr)) =>
-          for cci = 0; cci < cid_arr.length(); cci = cci + 1 {
-            match cid_arr[cci] {
-              String(cs) =>
-                scan_string_for_privacy(
-                  sc_priv,
-                  findings,
-                  bound.trace_idx,
-                  "sidecar." +
-                  cit_loc +
-                  ".call_ids[" +
-                  (cci + 1).to_string() +
-                  "]",
-                  "sidecar_id",
-                  cs,
-                )
-              _ => ()
-            }
-          }
-        _ => ()
-      }
       let mut cit_role_norm = "supporting"
       let mut cit_role_invalid = false
       match co.get("role") {
@@ -2277,7 +2486,11 @@ pub fn audit_moon_trace_with_sidecar(
         }
         let target_sid = match span_ids[si] {
           String(s) => s.trim().to_owned()
-          _ => ""
+          _ =>
+            return Err(
+              "structural_error: invalid span_ids element type in sidecar " +
+              cit_loc,
+            )
         }
         if target_sid != "" {
           scan_string_for_privacy(
@@ -2531,7 +2744,8 @@ pub fn audit_moon_trace_with_sidecar(
   let mut has_pairing_p0 = false
   for i = 0; i < findings.length(); i = i + 1 {
     if findings[i].severity == "P0" &&
-      findings[i].rule_id != "PAIRED-SOURCE-TRACE-INVALID" {
+      findings[i].rule_id != "PAIRED-SOURCE-TRACE-INVALID" &&
+      !findings[i].rule_id.has_prefix("R06-") {
       has_pairing_p0 = true
       break
     }
