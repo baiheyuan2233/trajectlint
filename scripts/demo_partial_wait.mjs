@@ -1,8 +1,9 @@
 // Offline 4-point comparison demo verifying partial-delivery wait replay
-// (0ms, 100ms, 500ms, 2000ms) against independent real timestamp-shifted
-// strict audits.
+// (0ms, 100ms, 500ms, 2000ms) across `replay_wait_partial` and `compare_policies`
+// against independent real timestamp-shifted strict audits, plus explicit
+// `next_turn`, cross-day rollover, and legacy `replay_wait` contract separation.
 import assert from 'node:assert/strict'
-import {compare_policies, audit_publishable} from '../_build/js/release/build/cmd/bridge/bridge.js'
+import {compare_policies, replay_wait, replay_wait_partial, audit_publishable} from '../_build/js/release/build/cmd/bridge/bridge.js'
 
 const iso = ms => new Date(Date.UTC(2026, 11, 1) + ms).toISOString()
 const partial = {
@@ -41,6 +42,14 @@ const partial = {
 
 const raw = JSON.stringify(partial)
 const sim = JSON.parse(compare_policies(raw))
+const rp = JSON.parse(replay_wait_partial(raw))
+const leg = JSON.parse(replay_wait(raw))
+
+assert.equal(sim.wait_semantics, 'partial_delivery')
+assert.equal(rp.wait_semantics, 'partial_delivery')
+assert.equal(leg.wait_semantics, 'legacy_all_or_nothing')
+assert.equal(leg.policies.find(p => p.budget_ms === 500).late_edges, 2) // documented legacy contract
+
 const rows = []
 for (const ms of [0, 100, 500, 2000]) {
   const shifted = structuredClone(partial)
@@ -49,7 +58,11 @@ for (const ms of [0, 100, 500, 2000]) {
   const actualLate = actual.rule_counts['R08-FUTURE-EVIDENCE'] ?? 0
   const pid = ms === 0 ? 'immediate_answer' : `fixed_wait_${ms}ms`
   const pred = sim.policies.find(p => p.policy_id === pid)
+  const rpRow = rp.policies.find(p => p.budget_ms === ms)
   assert.equal(pred.late_evidence, actualLate, `late mismatch at ${ms}ms`)
+  assert.equal(rpRow.late_edges, actualLate, `replay_wait_partial late mismatch at ${ms}ms`)
+  assert.equal(rpRow.verdict, actual.verdict, `replay_wait_partial verdict mismatch at ${ms}ms`)
+  assert.equal(rpRow.p0, actual.p0_count, `replay_wait_partial p0 mismatch at ${ms}ms`)
   assert.equal(pred.residual_violations, actual.p0_count, `p0 mismatch at ${ms}ms`)
   assert.equal(pred.projected_verdict, actual.verdict, `verdict mismatch at ${ms}ms`)
   assert.equal(pred.evidence_coverage_bps, (2 - actualLate) * 5000, `coverage mismatch at ${ms}ms`)
@@ -57,13 +70,28 @@ for (const ms of [0, 100, 500, 2000]) {
     wait_ms: ms,
     actual_verdict: actual.verdict,
     sim_verdict: pred.projected_verdict,
+    replay_partial_verdict: rpRow.verdict,
     actual_late: actualLate,
     sim_late: pred.late_evidence,
+    replay_partial_late: rpRow.late_edges,
+    legacy_late: leg.policies.find(p => p.budget_ms === ms).late_edges,
     coverage_pct: pred.evidence_coverage_bps / 100,
     actual_p99_ms: pred.latency_p99_ms,
   })
 }
-// Boundary checks: 199/200/201 ms & cross-day rollover
+
+// Boundary check: next_turn at 07.000Z rescues +200ms without resolving +2000ms
+const nextTurnCase = structuredClone(partial)
+nextTurnCase.turns.push({turn_index: 3, role: 'user', timestamp: iso(7000), content: 'follow-up'})
+const ntRaw = JSON.stringify(nextTurnCase)
+const ntSim = JSON.parse(compare_policies(ntRaw))
+const ntRp = JSON.parse(replay_wait_partial(ntRaw))
+assert.equal(ntSim.policies.find(p => p.policy_id === 'fixed_wait_500ms').late_evidence, 1)
+assert.equal(ntRp.policies.find(p => p.budget_ms === 500).late_edges, 1)
+assert.equal(ntSim.policies.find(p => p.policy_id === 'fixed_wait_2000ms').late_evidence, 1)
+assert.equal(ntRp.policies.find(p => p.budget_ms === 2000).late_edges, 1)
+
+// Boundary check: cross-day midnight rollover
 const crossDay = structuredClone(partial)
 crossDay.turns[0].timestamp = '2026-12-01T23:59:50.000Z'
 crossDay.turns[1].timestamp = '2026-12-01T23:59:59.800Z'
@@ -73,9 +101,20 @@ crossDay.turns[1].tool_calls[0].delivered_at = '2026-12-02T00:00:00.000Z' // +20
 crossDay.turns[1].tool_calls[1].started_at = '2026-12-01T23:59:51.500Z'
 crossDay.turns[1].tool_calls[1].finished_at = '2026-12-01T23:59:53.000Z'
 crossDay.turns[1].tool_calls[1].delivered_at = '2026-12-02T00:00:00.800Z' // +1000ms across midnight
-const cdSim = JSON.parse(compare_policies(JSON.stringify(crossDay)))
+const cdRaw = JSON.stringify(crossDay)
+const cdSim = JSON.parse(compare_policies(cdRaw))
+const cdRp = JSON.parse(replay_wait_partial(cdRaw))
 assert.equal(cdSim.policies.find(p => p.policy_id === 'fixed_wait_500ms').late_evidence, 1)
+assert.equal(cdRp.policies.find(p => p.budget_ms === 500).late_edges, 1)
 assert.equal(cdSim.policies.find(p => p.policy_id === 'fixed_wait_2000ms').late_evidence, 0)
+assert.equal(cdRp.policies.find(p => p.budget_ms === 2000).late_edges, 0)
 assert.equal(cdSim.policies.find(p => p.policy_id === 'fixed_wait_2000ms').projected_verdict, 'GO')
 
-console.log(JSON.stringify({ok: true, cross_day_ok: true, points: rows}))
+console.log(JSON.stringify({
+  ok: true,
+  wait_semantics: 'partial_delivery',
+  legacy_contract_separated: true,
+  next_turn_ok: true,
+  cross_day_ok: true,
+  points: rows,
+}))
