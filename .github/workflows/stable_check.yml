@@ -171,6 +171,21 @@ jobs:
           name: acceptance-manifest-empty-proof-${{ matrix.os }}
           path: _build/acceptance/empty/acceptance-manifest.json
 
+      - name: Compare live deliveries across batch, streaming and embedded WasmGC
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python scripts/build_replay.py
+          else python3 scripts/build_replay.py
+          fi
+
+      - name: Upload portable replay kit
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: trajectlint-replay
+          path: _build/replay/
+          if-no-files-found: error
+
       - name: Generate REAL runtime acceptance evidence (all required suites + archive binding)
         run: node scripts/generate_acceptance_manifest.mjs --run --strict --require-archives --results-dir _build/acceptance/real/raw --out _build/acceptance/real/acceptance-manifest.json
 

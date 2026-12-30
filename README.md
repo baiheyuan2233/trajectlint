@@ -11,6 +11,8 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 
 ## 先试一次 · 不联网的证据时间线
 
+**想看现场计时？** 从包含此功能的 [Actions 构建](https://github.com/baiheyuan2233/trajectlint/actions) 下载 `trajectlint-replay`，解压后运行 `node live.mjs`。两次回答相同，分别在收到价格之前和之后报出 89 元。将生成的两份 JSONL 拖入同包网页复核，或用 Node 22 / 24 运行 `node verify.mjs` 比较 12 组输入的批量、流式和 WasmGC 结果。详见[实验说明](scripts/replay/README.md)。本地按 CI 构建网页和独立 CLI 后，执行 `python scripts/build_replay.py`，输出在 `_build/replay/`。
+
 在 GitHub Actions 成功的构建中下载 `trajectlint-offline-lab` 并解压，或在仓库根目录执行以下命令。
 
 ```sh
