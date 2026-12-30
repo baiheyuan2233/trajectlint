@@ -15,6 +15,15 @@ function runStep(name, cmd, args, cwd = process.cwd()) {
   console.log(`PASS ${name}`)
 }
 
+function findPython() {
+  for (const bin of ['python3', 'python']) {
+    const r = spawnSync(bin, ['--version'], {encoding: 'utf8'})
+    if (!r.error && r.status === 0 && /Python 3\./.test(r.stdout + r.stderr)) return bin
+  }
+  throw new Error('Python 3 not found')
+}
+
+const pyBin = findPython()
 const root = process.cwd()
 const steps = [
   ['moon check --deny-warn', 'moon', ['check', '--deny-warn']],
@@ -82,9 +91,23 @@ const steps = [
   ['build_cli_bundle', process.execPath, ['scripts/build_cli_bundle.mjs']],
   ['verify_cli_bundle', process.execPath, ['scripts/verify_cli_bundle.mjs']],
   ['verify_parity', process.execPath, ['scripts/verify_parity.mjs']],
+  ['build_replay.py', pyBin, ['scripts/build_replay.py']],
+  ['verify_workflows', process.execPath, ['scripts/verify_workflows.mjs']],
+  ['replay/experiment', process.execPath, ['_build/replay/experiment.mjs']],
 ]
 
 for (const [name, cmd, args, cwd] of steps) {
   runStep(name, cmd, args, cwd || root)
 }
+const dirtyCheck = spawnSync('git', ['status', '--porcelain'], {cwd: root, encoding: 'utf8'})
+if (dirtyCheck.error) throw dirtyCheck.error
+if (dirtyCheck.status !== 0) {
+  console.error(`FAIL [${dirtyCheck.status}] git status --porcelain`)
+  process.exit(dirtyCheck.status || 1)
+}
+if ((dirtyCheck.stdout || '').trim() !== '') {
+  console.error('FAIL dirty working tree after verification:\n' + dirtyCheck.stdout)
+  process.exit(1)
+}
+console.log('PASS clean git status --porcelain')
 console.log(JSON.stringify({ok: true, steps_passed: steps.length}))
