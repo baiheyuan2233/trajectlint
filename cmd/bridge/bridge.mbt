@@ -284,3 +284,29 @@ pub fn diagnose_causal(input : String) -> String {
     Err(_) => ""
   }
 }
+
+///|
+#export_name("minimize_fault")
+pub fn minimize_fault(
+  input : String,
+  target_rule : String,
+  seed : Int32,
+) -> String {
+  match @lib.minimize_fault_jsonl(input, target_rule, seed) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}
+
+///|
+#export_name("minimize_fault_repro")
+pub fn minimize_fault_repro(
+  input : String,
+  target_rule : String,
+  seed : Int32,
+) -> String {
+  match @lib.minimize_fault_repro_jsonl(input, target_rule, seed) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}

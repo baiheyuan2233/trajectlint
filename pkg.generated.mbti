@@ -31,6 +31,8 @@ pub fn check_no_duplicate_json_keys(String) -> Result[Unit, String]
 
 pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
 
+pub fn compute_backward_slice(ProvenanceTrajectory, LogicalTargetBinding) -> ProvenanceTrajectory
+
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
 
 pub fn content_fingerprint(String) -> String
@@ -67,6 +69,10 @@ pub fn is_clean_identifier(String, allowed_domains? : Array[String]) -> Bool
 
 pub fn is_spa_or_challenge_shell(String) -> Bool
 
+pub fn minimize_fault_jsonl(String, String, Int32) -> Result[MinimizeReport, String]
+
+pub fn minimize_fault_repro_jsonl(String, String, Int32) -> Result[MinimizeReproEnvelope, String]
+
 pub fn parse_audit_instant(String) -> Result[AuditInstant, String]
 
 pub fn parse_iso8601_ms(String) -> Result[Int64, String]
@@ -82,6 +88,10 @@ pub fn parse_provenance_trajectory_json(String) -> Result[ProvenanceTrajectory, 
 pub fn parse_publishable_trajectory_json(String, clean_id_cache? : Map[String, Bool]) -> Result[ProvenanceTrajectory, String]
 
 pub fn parse_trajectory_json(String) -> Result[Trajectory, String]
+
+pub fn rebuild_sliced_trajectory(ProvenanceTrajectory, Map[Int32, Bool], Map[String, Bool], Bool, Int32, String) -> ProvenanceTrajectory
+
+pub fn redact_provenance_trajectory(ProvenanceTrajectory) -> ProvenanceTrajectory
 
 pub fn redact_sensitive(String, allowed_domains? : Array[String]) -> String
 
@@ -100,6 +110,8 @@ pub fn replay_wait_jsonl(String) -> Result[WaitReplay, String]
 pub fn scan_line_call_ids(String, Array[String]) -> Unit
 
 pub fn scan_line_call_ids_checked(String, Array[String]) -> Result[Unit, String]
+
+pub fn serialize_provenance_trajectory(ProvenanceTrajectory) -> String
 
 pub fn tarjan_scc(CausalGraph) -> Array[Array[Int32]]
 
@@ -340,6 +352,51 @@ pub(all) struct Finding {
   trajectory_id : String
   location : String
   message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub struct LogicalTargetBinding {
+  row_idx : Int32
+  rule_id : String
+  turn_index : Int32
+  claim_id : String
+  call_id : String
+  baseline_error_counts : Map[String, Int32]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct MinimizeReport {
+  target_rule : String
+  seed : Int32
+  original_rows : Int32
+  original_turns : Int32
+  original_calls : Int32
+  original_bytes : Int32
+  minimized_rows : Int32
+  minimized_turns : Int32
+  minimized_calls : Int32
+  minimized_bytes : Int32
+  call_reduction_bps : Int32
+  turn_reduction_bps : Int32
+  byte_reduction_bps : Int32
+  reaudit_count : Int32
+  cache_hits : Int32
+  target_preserved : Bool
+  logical_binding_preserved : Bool
+  strict_schema_valid : Bool
+  no_new_synthetic_errors : Bool
+  optimality_class : String
+  is_global_minimum_proven : Bool
+  stages_applied : Array[String]
+  trajectory_ref : String
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct MinimizeReproEnvelope {
+  report : MinimizeReport
+  safe_to_write : Bool
+  reason : String
+  redacted_jsonl : String
 }
 
 #derive(Eq, @debug.Debug)

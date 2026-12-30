@@ -23,7 +23,7 @@ function resolveBridgeUrl() {
   throw new Error('trajectlint JS bridge not found')
 }
 
-let bridge, audit, audit_provenance, audit_publishable, diagnose_causal, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
+let bridge, audit, audit_provenance, audit_publishable, diagnose_causal, minimize_fault, minimize_fault_repro, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
 let validator
 
 function time(ns) {
@@ -170,6 +170,10 @@ async function run(args) {
   let strict = false
   let stream = false
   let diagnose = false
+  let minimize = false
+  let targetRule = 'R08-FUTURE-EVIDENCE'
+  let seed = 1337
+  let writeRepro = null
   while (args.length > 0 && args[0].startsWith('--')) {
     const flag = args.shift()
     if (flag === '--otlp') otlp = true
@@ -181,6 +185,20 @@ async function run(args) {
       stream = true
     } else if (flag === '--diagnose') {
       diagnose = true
+    } else if (flag === '--minimize') {
+      minimize = true
+    } else if (flag === '--target-rule') {
+      const val = args.shift()
+      requireValid(Boolean(val))
+      targetRule = val
+    } else if (flag === '--seed') {
+      const val = args.shift()
+      requireValid(val !== undefined && /^-?\d+$/.test(val))
+      seed = Number.parseInt(val, 10) | 0
+    } else if (flag === '--write-repro') {
+      const val = args.shift()
+      requireValid(Boolean(val) && val !== '-')
+      writeRepro = val
     } else {
       throw new Error('unknown flag')
     }
@@ -188,6 +206,30 @@ async function run(args) {
   const [file, flag, destination] = args
   requireValid(Boolean(file))
   requireValid(args.length === 1 || (args.length === 3 && flag === '--redact' && Boolean(destination) && destination !== '-'))
+  if (minimize) {
+    requireValid(!destination && !otlp && !stream && !diagnose && Boolean(minimize_fault))
+    const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
+    const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
+    validator.validateJsonlText(input)
+    const t0 = performance.now()
+    if (writeRepro) {
+      requireValid(Boolean(minimize_fault_repro))
+      const out = minimize_fault_repro(input, targetRule, seed)
+      requireValid(out !== '')
+      const env = JSON.parse(out)
+      const runtime_ms = Math.round(performance.now() - t0)
+      if (!env.safe_to_write || !env.redacted_jsonl) {
+        return {...env.report, runtime_ms, written: false, safe_to_write: false, reason: env.reason, verdict: 'HOLD'}
+      }
+      writeFileSync(writeRepro, env.redacted_jsonl, {flag: 'wx', mode: 0o600})
+      return {...env.report, runtime_ms, written: true, safe_to_write: true, reason: env.reason, verdict: 'HOLD'}
+    }
+    const out = minimize_fault(input, targetRule, seed)
+    requireValid(out !== '')
+    const rep = JSON.parse(out)
+    const runtime_ms = Math.round(performance.now() - t0)
+    return {...rep, runtime_ms, written: false, verdict: rep.target_preserved ? 'HOLD' : 'ERR'}
+  }
   if (diagnose) {
     requireValid(!destination && !otlp && !stream && Boolean(diagnose_causal))
     const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
@@ -233,6 +275,8 @@ try {
   ;({audit, audit_provenance, redact, stream_abort, stream_begin, stream_feed, stream_finish} = bridge)
   audit_publishable = typeof bridge.audit_publishable === 'function' ? bridge.audit_publishable : null
   diagnose_causal = typeof bridge.diagnose_causal === 'function' ? bridge.diagnose_causal : null
+  minimize_fault = typeof bridge.minimize_fault === 'function' ? bridge.minimize_fault : null
+  minimize_fault_repro = typeof bridge.minimize_fault_repro === 'function' ? bridge.minimize_fault_repro : null
   stream_begin_publishable = typeof bridge.stream_begin_publishable === 'function' ? bridge.stream_begin_publishable : null
   stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
   validator = createTrajectlintValidator(redact)
@@ -242,7 +286,7 @@ try {
 } catch {
   console.error(JSON.stringify({
     error: 'Invalid arguments, missing bridge, input, unsupported fields, or file I/O failure',
-    usage: 'node cli.mjs [--otlp] [--stream] [--provenance|--provenance-strict] [--diagnose] FILE|- [--redact NEW_FILE]',
+    usage: 'node cli.mjs [--otlp] [--stream] [--provenance|--provenance-strict] [--diagnose] [--minimize [--target-rule RULE] [--seed N] [--write-repro NEW_FILE]] FILE|- [--redact NEW_FILE]',
   }))
   process.exitCode = 2
 }
