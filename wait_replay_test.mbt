@@ -197,22 +197,47 @@ test "compare_policies: independent chronological holdout does not leak train in
     #|{"id":"d2","overall_status":"success","unresolved_items":[],"referenced_call_ids":["s2","p2"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-02T00:00:00.000Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-02T00:00:06.000Z","content":"a","citations":[{"claim_id":"c1","call_ids":["s2"],"role":"supporting"},{"claim_id":"c2","call_ids":["p2"],"role":"supporting"}],"tool_calls":[{"call_id":"s2","tool_name":"st","url":"https://s.invalid/1","started_at":"2026-12-02T00:00:00.500Z","finished_at":"2026-12-02T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-02T00:00:02.500Z","status":"success","http_status":200,"content":"Synthetic valid inventory record exceeding sixty-four UTF-8 bytes day two."},{"call_id":"p2","tool_name":"pr","url":"https://s.invalid/2","started_at":"2026-12-02T00:00:01.500Z","finished_at":"2026-12-02T00:00:03.500Z","execution_mode":"async","delivered_at":"2026-12-02T00:00:05.000Z","status":"success","http_status":200,"content":"Synthetic valid price record exceeding sixty-four UTF-8 bytes day two."}]}]}
   let r = @trajectlint.compare_policies_jsonl(day1 + "\n" + day2).unwrap()
   assert_true(r.holdout_evaluation.split_independent)
+  assert_true(r.holdout_evaluation.temporal_non_overlap)
+  assert_false(r.holdout_evaluation.statistical_independence_proven)
   assert_eq(r.holdout_evaluation.split_status, "chronological_holdout")
   assert_eq(r.holdout_evaluation.train_row_count, 1)
   assert_eq(r.holdout_evaluation.eval_row_count, 1)
   assert_eq(r.holdout_evaluation.frozen_p90_budget_ms, 2000L)
-  let p90 = r.policies
+  // Top-level full_batch cohort: fixed_wait_2000ms and percentile_budget_p90 (2000ms) MUST match!
+  let full_fixed = r.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "fixed_wait_2000ms" })
+    .unwrap()
+  let full_p90 = r.policies
     .iter()
     .find_first(fn(x) { x.policy_id == "percentile_budget_p90" })
     .unwrap()
-  assert_eq(p90.budget_ms, 2000L)
-  assert_eq(p90.latency_p99_ms, 0L)
-  assert_eq(p90.residual_violations, 0)
-  assert_eq(p90.projected_verdict, "GO")
-  // Replacing day1 with a different late value (e.g. 09.000Z -> 3000ms budget) keeps eval metrics identical (0ms wait, GO)
+  assert_eq(full_fixed.evaluation_scope, "full_batch")
+  assert_eq(full_p90.evaluation_scope, "full_batch")
+  assert_eq(full_p90.budget_ms, 2000L)
+  assert_eq(full_fixed.observed_verdict, full_p90.observed_verdict)
+  assert_eq(full_fixed.latency_p99_ms, full_p90.latency_p99_ms)
+  assert_false(full_p90.pareto_optimal)
+  // Holdout cohort: fixed_wait_2000ms and percentile_budget_p90 MUST match with 0ms wait / GO!
+  let h_fixed = r.holdout_evaluation.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "fixed_wait_2000ms" })
+    .unwrap()
+  let h_p90 = r.holdout_evaluation.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "percentile_budget_p90" })
+    .unwrap()
+  assert_eq(h_p90.evaluation_scope, "holdout_eval")
+  assert_eq(h_p90.budget_ms, 2000L)
+  assert_eq(h_p90.latency_p99_ms, 0L)
+  assert_eq(h_p90.residual_violations, 0)
+  assert_eq(h_p90.projected_verdict, "GO")
+  assert_eq(h_fixed.observed_verdict, h_p90.observed_verdict)
+  assert_eq(h_fixed.latency_p99_ms, h_p90.latency_p99_ms)
+  // Replacing day1 with a different late value (09.000Z -> 3000ms budget) keeps holdout eval identical (0ms, GO)
   let day1b = day1.replace(old="08.000Z", new="09.000Z")
   let r2 = @trajectlint.compare_policies_jsonl(day1b + "\n" + day2).unwrap()
-  let p90b = r2.policies
+  let p90b = r2.holdout_evaluation.policies
     .iter()
     .find_first(fn(x) { x.policy_id == "percentile_budget_p90" })
     .unwrap()
@@ -220,4 +245,194 @@ test "compare_policies: independent chronological holdout does not leak train in
   assert_eq(p90b.latency_p99_ms, 0L)
   assert_eq(p90b.residual_violations, 0)
   assert_eq(p90b.projected_verdict, "GO")
+}
+
+///|
+test "compare_policies_split: shared complete time-window validation catches all invalid splits" {
+  let day1 =
+    #|{"id":"d1","overall_status":"success","unresolved_items":[],"referenced_call_ids":["s1","p1"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00.000Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06.000Z","content":"a","citations":[{"claim_id":"c1","call_ids":["s1"],"role":"supporting"},{"claim_id":"c2","call_ids":["p1"],"role":"supporting"}],"tool_calls":[{"call_id":"s1","tool_name":"st","url":"https://s.invalid/1","started_at":"2026-12-01T00:00:00.500Z","finished_at":"2026-12-01T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:02.500Z","status":"success","http_status":200,"content":"Synthetic valid inventory record exceeding sixty-four UTF-8 bytes day one."},{"call_id":"p1","tool_name":"pr","url":"https://s.invalid/2","started_at":"2026-12-01T00:00:01.500Z","finished_at":"2026-12-01T00:00:03.500Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:08.000Z","status":"success","http_status":200,"content":"Synthetic valid price record exceeding sixty-four UTF-8 bytes day one."}]}]}
+  let day2 = day1
+    .replace_all(old="\"id\":\"d1\"", new="\"id\":\"d2\"")
+    .replace_all(old="12-01", new="12-02")
+    .replace_all(old="s1", new="s2")
+    .replace_all(old="p1", new="p2")
+    .replace_all(old="08.000Z", new="05.000Z")
+  // 1. Forward strictly non-overlapping
+  let fwd = @trajectlint.compare_policies_split_jsonl(day1, day2).unwrap()
+  assert_true(fwd.holdout_evaluation.split_independent)
+  assert_true(fwd.holdout_evaluation.temporal_non_overlap)
+  assert_false(fwd.holdout_evaluation.statistical_independence_proven)
+  assert_eq(fwd.holdout_evaluation.split_status, "chronological_holdout")
+  // 2. Identical input -> NOT independent & excluded from Pareto
+  let same = @trajectlint.compare_policies_split_jsonl(day1, day1).unwrap()
+  assert_false(same.holdout_evaluation.split_independent)
+  assert_eq(
+    same.holdout_evaluation.split_status,
+    "non_independent_overlap_or_tie",
+  )
+  let same_p90 = same.holdout_evaluation.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "percentile_budget_p90" })
+    .unwrap()
+  assert_false(same_p90.pareto_optimal)
+  // 3. Reverse (future train -> past eval) -> NOT independent & excluded from Pareto
+  let rev = @trajectlint.compare_policies_split_jsonl(day2, day1).unwrap()
+  assert_false(rev.holdout_evaluation.split_independent)
+  assert_eq(
+    rev.holdout_evaluation.split_status,
+    "non_independent_reverse_window",
+  )
+  let rev_p90 = rev.holdout_evaluation.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "percentile_budget_p90" })
+    .unwrap()
+  assert_false(rev_p90.pareto_optimal)
+  // 4. Exact same instant tie (train delivery == eval start) -> NOT independent
+  let tie_eval = day2.replace(
+    old="2026-12-02T00:00:00.000Z",
+    new="2026-12-01T00:00:08.000Z",
+  )
+  let tie = @trajectlint.compare_policies_split_jsonl(day1, tie_eval).unwrap()
+  assert_false(tie.holdout_evaluation.split_independent)
+  // 5. +1ms gap -> valid chronological_holdout
+  let gap_eval = day2.replace(
+    old="2026-12-02T00:00:00.000Z",
+    new="2026-12-01T00:00:08.001Z",
+  )
+  let gap = @trajectlint.compare_policies_split_jsonl(day1, gap_eval).unwrap()
+  assert_true(gap.holdout_evaluation.split_independent)
+  // 6. Timezone equivalence (+08:00 equals Z) -> tie detected!
+  let tz_eval = day2.replace(
+    old="2026-12-02T00:00:00.000Z",
+    new="2026-12-01T08:00:08.000+08:00",
+  )
+  let tz = @trajectlint.compare_policies_split_jsonl(day1, tz_eval).unwrap()
+  assert_false(tz.holdout_evaluation.split_independent)
+  // 7. Train final delivery crosses into eval window -> overlap detected!
+  let cross_tr = day1.replace(
+    old="2026-12-01T00:00:08.000Z",
+    new="2026-12-02T00:00:00.100Z",
+  )
+  let cross = @trajectlint.compare_policies_split_jsonl(cross_tr, day2).unwrap()
+  assert_false(cross.holdout_evaluation.split_independent)
+  // 8. Missing async delivered_at -> incomplete_timestamps
+  let no_del = day1.replace(
+    old="\"delivered_at\":\"2026-12-01T00:00:08.000Z\",",
+    new="",
+  )
+  let inc = @trajectlint.compare_policies_split_jsonl(no_del, day2).unwrap()
+  assert_false(inc.holdout_evaluation.split_independent)
+  assert_eq(
+    inc.holdout_evaluation.split_status,
+    "non_independent_incomplete_timestamps",
+  )
+  // 9. Unordered rows inside train/eval still work accurately
+  let day1b = day1
+    .replace_all(old="\"id\":\"d1\"", new="\"id\":\"d1b\"")
+    .replace_all(old="2026-12-01T00:", new="2026-12-01T01:")
+    .replace_all(old="s1", new="s1b")
+    .replace_all(old="p1", new="p1b")
+  let unord = @trajectlint.compare_policies_split_jsonl(
+    day1b + "\n" + day1,
+    day2,
+  ).unwrap()
+  assert_true(unord.holdout_evaluation.split_independent)
+}
+
+///|
+test "replay_wait_partial matches compare_policies on 100/500/2000ms and legacy keeps label" {
+  let partial =
+    #|{"id":"partial","overall_status":"success","unresolved_items":[],"referenced_call_ids":["stock","price"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00.000Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06.000Z","content":"a","citations":[{"claim_id":"in_stock","call_ids":["stock"],"role":"supporting"},{"claim_id":"sale_price","call_ids":["price"],"role":"supporting"}],"tool_calls":[{"call_id":"stock","tool_name":"stock_lookup","url":"https://shop.invalid/stock","started_at":"2026-12-01T00:00:00.500Z","finished_at":"2026-12-01T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:06.200Z","status":"success","http_status":200,"content":"Synthetic inventory record for item 13. Available in warehouse A, with twelve units."},{"call_id":"price","tool_name":"price_lookup","url":"https://shop.invalid/price","started_at":"2026-12-01T00:00:01.500Z","finished_at":"2026-12-01T00:00:03.500Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:08.000Z","status":"success","http_status":200,"content":"Synthetic price record for item 13. Current retail price is CNY 89, effective now."}]}]}
+  let leg = @trajectlint.replay_wait_jsonl(partial).unwrap()
+  assert_eq(leg.wait_semantics, "legacy_all_or_nothing")
+  assert_eq(leg.policies[2].late_edges, 2)
+  let par = @trajectlint.replay_wait_partial_jsonl(partial).unwrap()
+  let cmp = @trajectlint.compare_policies_jsonl(partial).unwrap()
+  assert_eq(par.wait_semantics, "partial_delivery")
+  assert_eq(cmp.wait_semantics, "partial_delivery")
+  for pair in [(1, 100L, 2), (2, 500L, 1), (3, 2000L, 0)] {
+    let (idx, cap, exp) = pair
+    assert_eq(par.policies[idx].late_edges, exp)
+    let p = cmp.policies
+      .iter()
+      .find_first(fn(x) {
+        x.policy_id == "fixed_wait_" + cap.to_string() + "ms"
+      })
+      .unwrap()
+    assert_eq(p.late_evidence, exp)
+    assert_eq(par.policies[idx].verdict, p.projected_verdict)
+  }
+  // next_turn boundary: turn 3 at 07.000Z rescues +200ms without crossing 07.000Z
+  let with_next = partial.replace(
+    old="}]}]}",
+    new="}]},{\"turn_index\":3,\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:07.000Z\",\"content\":\"follow-up\"}]}",
+  )
+  let par_n = @trajectlint.replay_wait_partial_jsonl(with_next).unwrap()
+  assert_eq(par_n.policies[2].late_edges, 1)
+  assert_eq(par_n.policies[3].late_edges, 1)
+}
+
+///|
+test "wait_first_delivery_280ms covers staged, timeout, simultaneous, reversed, atomic, and retry" {
+  let mk = fn(
+    d_stock : String,
+    d_price : String,
+    cites_json : String,
+  ) -> String {
+    "{\"id\":\"wf\",\"overall_status\":\"success\",\"unresolved_items\":[],\"referenced_call_ids\":[\"stock\",\"price\"],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"content\":\"q\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-01T00:00:06.000Z\",\"content\":\"a\",\"citations\":" +
+    cites_json +
+    ",\"tool_calls\":[{\"call_id\":\"stock\",\"tool_name\":\"stock_lookup\",\"url\":\"https://shop.invalid/stock\",\"started_at\":\"2026-12-01T00:00:00.500Z\",\"finished_at\":\"2026-12-01T00:00:02.000Z\",\"execution_mode\":\"async\",\"delivered_at\":\"" +
+    d_stock +
+    "\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic inventory record for item 13 exceeding sixty-four UTF-8 bytes cleanly.\"},{\"call_id\":\"price\",\"tool_name\":\"price_lookup\",\"url\":\"https://shop.invalid/price\",\"started_at\":\"2026-12-01T00:00:01.000Z\",\"finished_at\":\"2026-12-01T00:00:03.000Z\",\"execution_mode\":\"async\",\"delivered_at\":\"" +
+    d_price +
+    "\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic price record for item 13 exceeding sixty-four UTF-8 bytes cleanly.\"}]}]}"
+  }
+  let two = "[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\"],\"role\":\"supporting\"},{\"claim_id\":\"sale_price\",\"call_ids\":[\"price\"],\"role\":\"supporting\"}]"
+  let one = "[{\"claim_id\":\"bundle\",\"call_ids\":[\"stock\",\"price\"],\"role\":\"supporting\"}]"
+  let pick = fn(s : String) {
+    @trajectlint.compare_policies_jsonl(s).unwrap().policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "wait_first_delivery_280ms" })
+    .unwrap()
+  }
+  // Staged (140ms / 440ms): rescues 1 claim
+  let p_st = pick(
+    mk("2026-12-01T00:00:06.140Z", "2026-12-01T00:00:06.440Z", two),
+  )
+  assert_eq(p_st.late_evidence, 1)
+  assert_eq(p_st.ready_claims, 1)
+  assert_eq(p_st.blocked_claims, 1)
+  assert_eq(p_st.rescued_claims, 1)
+  assert_eq(p_st.timeout_cost_ms, 0L)
+  // First delivery timeout (350ms / 600ms)
+  let p_to = pick(
+    mk("2026-12-01T00:00:06.350Z", "2026-12-01T00:00:06.600Z", two),
+  )
+  assert_eq(p_to.late_evidence, 2)
+  assert_eq(p_to.ready_claims, 0)
+  assert_eq(p_to.rescued_claims, 0)
+  assert_eq(p_to.timeout_cost_ms, 280L)
+  // Simultaneous arrival (160ms / 160ms) -> GO
+  let p_sim = pick(
+    mk("2026-12-01T00:00:06.160Z", "2026-12-01T00:00:06.160Z", two),
+  )
+  assert_eq(p_sim.late_evidence, 0)
+  assert_eq(p_sim.ready_claims, 2)
+  assert_eq(p_sim.blocked_claims, 0)
+  assert_eq(p_sim.projected_verdict, "GO")
+  // Reversed order (stock 440ms, price 140ms) -> rescues 1 claim (sale_price)
+  let p_rev = pick(
+    mk("2026-12-01T00:00:06.440Z", "2026-12-01T00:00:06.140Z", two),
+  )
+  assert_eq(p_rev.late_evidence, 1)
+  assert_eq(p_rev.ready_claims, 1)
+  assert_eq(p_rev.rescued_claims, 1)
+  // Single atomic 2-evidence claim (140ms / 440ms) -> still blocked!
+  let p_grp = pick(
+    mk("2026-12-01T00:00:06.140Z", "2026-12-01T00:00:06.440Z", one),
+  )
+  assert_eq(p_grp.late_evidence, 1)
+  assert_eq(p_grp.ready_claims, 0)
+  assert_eq(p_grp.blocked_claims, 1)
+  assert_eq(p_grp.rescued_claims, 0)
 }
