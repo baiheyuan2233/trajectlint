@@ -40,7 +40,28 @@ node wait.mjs samples/02-on-time.jsonl
 4. 对可模拟回答，取所有引用的最晚可用时刻。并行调用的等待取最大值，不能相加。只允许显式异步调用造成需要等待的差值。记录一个造成最大延迟的调用位置。旧 `replay_wait_jsonl` 在触及下一轮时间或超过 60 秒时保持不动；`replay_wait_partial_jsonl` 会钳制在 `next_turn` 之前 1ms 以便挽回更早交付的引用。
 5. 每档均从原始轨迹开始运行完整严格审计，包括隐私、失败恢复和时序约束，不根据迟交数推算 GO。details 最多列 100 项，omitted 记录未展示数量。row 是去掉空行后的记录序号，turn 与 critical_call 均从 1 起。没有定位时为 0。策略统计在截断前生成。
 
-预算超限时，时序复审保持原回答不变。成本列采用两种口径。`wait_upper_ms` 只计算能在预算内等齐的回答；`modeled_total_ms` 另加未等齐的可模拟回答数乘预算（`timeout_cost_ms`）。单位为毫秒，三项使用十进制字符串。0 档不启动计时器。超过 60 秒、缺失交付或其他已排除的回答不计入成本，不能把该数当作整个系统的总成本。模型未模拟排队、取消、资源争用、后续事件重排、重新生成答案或用户反馈；不构成上线延迟预测。模拟 GO 不证明原记录可发布或回答属实。
+预算超限时，时序复审保持原回答不变。成本口径严格区分两个入口：
+
+- **`replay_wait_partial_jsonl` 与 `compare_policies_jsonl`（`partial_delivery`，推荐）**：共用 `AnswerWaitLedgerEntry` 单回答账本。`modeled_total_ms`（及 `wait_upper_ms`）严格等于各回答实际推进时长之和（绝不将超时上限重复叠加！）；`timeout_cost_ms` 是超时回答实际消耗的推进时长，是 `modeled_total_ms` 的**子集**（恒满足 `0 <= timeout_cost_ms <= modeled_total_ms`）。若有额外业务惩罚，必须单独记录在 `extra_penalty_ms` / `extra_penalty_unit` / `extra_penalty_basis`（默认 `0` / `"none"` / `"none"`），绝不叠入耗时。截止原因四分列：`delivered_complete`（交付齐备）、`budget_exhausted`（预算耗尽）、`next_turn_interrupted`（下一轮中断）、`unsimulatable`（不可模拟）。
+- **`replay_wait_jsonl`（`legacy_all_or_nothing`，旧兼容入口）**：保持原有口径与标签（`wait_upper_ms` 仅计预算内等齐回答，`modeled_total_ms` 另加超时数 × 完整预算），仅用于兼容历史 `verify_wait.mjs` 回归，不与 `partial_delivery` 混用。
+
+### 主张边界与首次交付语义
+
+- **逻辑主张原子性（`claim_boundary_contract: "logical_claim_id_per_answer"`）**：同一回答内相同的非空 `claim_id` 合并为一个逻辑主张；空 `claim_id` 条目按位置独立；跨回答/跨记录复用同名 `claim_id` 相互独立。`count_claim_readiness` 与 `delay_claim_on_partial` 同步执行该契约，将一条主张拆成两条同名记录与合并写两条 `call_ids` 的 `ready_claims` / `blocked_claims` / `deferred_claims` / `pareto_optimal` 完全一致。
+- **首次交付触发（`wait_trigger_mode: "first_new_late_delivery"`）**：`wait_first_delivery_280ms` 等待首个**新增迟到交付**（`delivered_at > answer_at`，上限 280 ms），而非已经先到齐的旧调用；若一份已先到齐且另一份在 +2000 ms 交付，仍会等待至 280 ms 超时并标记 `budget_exhausted`。
+
+### 配对误差与实测对照
+
+- `scripts/lib/paired_metrics.mjs` 强制按稳定匿名 `(scenario_id, repeat_index)` 绑定预测与实测（绝不按排序位置配对），对重复键、缺失配对或预算不一致直接报错；分别汇报 `max_paired_abs_delta_ms`、`mean_paired_abs_delta_ms`、`quantile_p50_delta_ms` 与 `quantile_p95_delta_ms`。未执行组一律输出 `null`。独立计时的两次运行包含 OS 定时器与事件循环调度噪声，不能归因于算法本身。
+- `scripts/demo_staged_async_prediction.mjs` 在执行任何等待策略前先冻结 `frozen_p90_budget_ms` 与逐场景预测，并实际执行全部 5 组策略（`immediate_answer`、`wait_first_delivery_280ms`、`fixed_wait_500ms`、`percentile_budget_p90`、`wait_all_required`），同时保留未执行组（`fixed_wait_2000ms`）与不可模拟组（`timeout_then_retry_500ms`）。
+
+### 仓外开源 Agent 验证（自建接入）
+
+- `integration/external_pocketflow/` 固定了 MIT 许可的 `The-Pocket/PocketFlow`（SHA `f74d023f93607b8c3268133339a5e532a949898c`），通过最小补丁接入 Python 版 `TrajectLintRecorder`，离线完成：缺失元数据拒不伪造（`HOLD` + `R08-UNVERIFIABLE-EVIDENCE`）→ 未修复故障发现与因果定位 → 最小复现 → 策略模拟 → 切换等待策略重新执行验证。
+- 分类声明：`maintainer_instrumented_external_oss_example`（**自建接入**，非仅格式兼容，且 `independent_third_party_adoption: 0`）。
+- 一键复现：`node scripts/verify_external_pocketflow.mjs`。
+
+模型未模拟排队、取消、资源争用、后续事件重排、重新生成答案或用户反馈；不构成上线延迟预测。模拟 GO 不证明原记录可发布或回答属实。
 
 ## 现场测量超时开销
 

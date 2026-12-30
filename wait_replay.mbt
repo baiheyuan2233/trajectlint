@@ -1,4 +1,23 @@
 ///|
+/// Per-answer wait ledger entry using anonymous coordinates only.
+/// Under `partial_delivery`, `timeout_spent_ms` is a STRICT subset of
+/// `actual_advance_ms` (never added on top). Any hypothetical business penalty
+/// is kept strictly separate in `extra_penalty_ms`.
+#derive(ToJson, Eq, Debug)
+pub struct AnswerWaitLedgerEntry {
+  row : Int32
+  turn : Int32
+  budget_ms : Int64
+  actual_advance_ms : Int64
+  cutoff_reason : String
+  timed_out : Bool
+  timeout_spent_ms : Int64
+  extra_penalty_ms : Int64
+  extra_penalty_unit : String
+  extra_penalty_basis : String
+}
+
+///|
 /// One fixed policy evaluated by rerunning strict audit. No rewritten trace is exported.
 #derive(ToJson, Eq, Debug)
 pub struct WaitPolicyResult {
@@ -8,6 +27,13 @@ pub struct WaitPolicyResult {
   timed_out_candidates : Int32
   timeout_cost_ms : Int64
   modeled_total_ms : Int64
+  budget_exhausted_count : Int32
+  next_turn_interrupted_count : Int32
+  delivered_complete_count : Int32
+  unsimulatable_count : Int32
+  extra_penalty_ms : Int64
+  extra_penalty_unit : String
+  extra_penalty_basis : String
   late_edges : Int32
   verified : Int32
   unverifiable : Int32
@@ -405,6 +431,13 @@ pub fn replay_wait_jsonl(input : String) -> Result[WaitReplay, String] {
       timed_out_candidates: timeouts,
       timeout_cost_ms: timeout_cost,
       modeled_total_ms: cost + timeout_cost,
+      budget_exhausted_count: timeouts,
+      next_turn_interrupted_count: 0,
+      delivered_complete_count: answers - candidates - excluded + shifted,
+      unsimulatable_count: excluded,
+      extra_penalty_ms: 0L,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
       late_edges: late,
       verified: r.summary.verified_citations,
       unverifiable: r.summary.unverifiable_citations,
@@ -486,36 +519,39 @@ pub fn replay_wait_partial_jsonl(input : String) -> Result[WaitReplay, String] {
   }
   let policies : Array[WaitPolicyResult] = []
   for cap in [0, 100, 500, 2000, 10000, 60000] {
-    let (_, r, _, waits, timeout_cost, _, shifted, timeouts) = shift_batch_partial_delivery(
+    let s = shift_batch_partial_delivery(
       items,
       answer_stats,
       cap.to_int64(),
       false,
       cfg,
     )
-    let mut cost = 0L
-    for w in waits {
-      cost = cost + w
-    }
     let mut late = 0
-    for edge in r.citation_results {
+    for edge in s.report.citation_results {
       if edge.status is Failed("R08-FUTURE-EVIDENCE") {
         late = late + 1
       }
     }
     policies.push({
       budget_ms: cap,
-      shifted_answers: shifted,
-      wait_upper_ms: cost,
-      timed_out_candidates: timeouts,
-      timeout_cost_ms: timeout_cost,
-      modeled_total_ms: cost + timeout_cost,
+      shifted_answers: s.shifted_count,
+      wait_upper_ms: s.total_advance_ms,
+      timed_out_candidates: s.timeout_count,
+      timeout_cost_ms: s.timeout_cost_ms,
+      modeled_total_ms: s.total_advance_ms,
+      budget_exhausted_count: s.budget_exhausted_count,
+      next_turn_interrupted_count: s.next_turn_interrupted_count,
+      delivered_complete_count: s.delivered_complete_count,
+      unsimulatable_count: s.unsimulatable_count,
+      extra_penalty_ms: s.extra_penalty_ms,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
       late_edges: late,
-      verified: r.summary.verified_citations,
-      unverifiable: r.summary.unverifiable_citations,
-      failed: r.summary.failed_citations,
-      p0: r.p0_count,
-      verdict: if r.verdict is Go {
+      verified: s.report.summary.verified_citations,
+      unverifiable: s.report.summary.unverifiable_citations,
+      failed: s.report.summary.failed_citations,
+      p0: s.report.p0_count,
+      verdict: if s.report.verdict is Go {
         "GO"
       } else {
         "HOLD"
@@ -566,6 +602,16 @@ pub struct PolicyMetricRow {
   latency_p99_ms : Int64
   retry_cost : Int32
   timeout_cost_ms : Int64
+  modeled_total_ms : Int64
+  budget_exhausted_count : Int32
+  next_turn_interrupted_count : Int32
+  delivered_complete_count : Int32
+  unsimulatable_count : Int32
+  extra_penalty_ms : Int64
+  extra_penalty_unit : String
+  extra_penalty_basis : String
+  wait_trigger_mode : String
+  claim_boundary_contract : String
   residual_violations : Int32
   unverifiable_count : Int32
   original_unverifiable_citations : Int32
@@ -1041,37 +1087,73 @@ fn abstain_assistant_turn(
 }
 
 ///|
-/// Shared partial-delivery advancement & strict re-audit core used by BOTH
-/// `replay_wait_partial_jsonl` and `evaluate_policy_suite`.
-/// - When `wait_first_only == false`: advances each eligible answer up to
-///   `min(latest_instant, t_ans + cap)`, clamped strictly before `next_turn`.
-/// - When `wait_first_only == true`: advances each eligible answer up to
+priv struct ShiftLedgerSummary {
+  batch : Array[ProvenanceTrajectory]
+  report : ProvenanceAuditReport
+  row_results : Array[BatchRowProvenanceResult]
+  ledger : Array[AnswerWaitLedgerEntry]
+  waits : Array[Int64]
+  total_advance_ms : Int64
+  timeout_cost_ms : Int64
+  unrep_total : Int32
+  shifted_count : Int32
+  timeout_count : Int32
+  delivered_complete_count : Int32
+  budget_exhausted_count : Int32
+  next_turn_interrupted_count : Int32
+  unsimulatable_count : Int32
+  extra_penalty_ms : Int64
+}
+
+///|
+/// Logical claim boundary contract (`logical_claim_id_per_answer`):
+/// - Non-empty `claim_id` values within the SAME assistant turn merge into ONE
+///   logical claim so splitting one claim across multiple citation objects can
+///   never inflate `ready_claims` or split atomic deferral.
+/// - Empty `claim_id` entries remain independent by position.
+/// - Cross-answer / cross-row reuse of the same `claim_id` is independent.
+fn logical_claim_key(cit : AnswerCitation, cit_pos : Int32) -> String {
+  if cit.claim_id != "" {
+    "id:" + cit.claim_id
+  } else {
+    "anon:" + cit_pos.to_string()
+  }
+}
+
+///|
+/// Shared partial-delivery advancement, per-answer wait ledger & strict re-audit
+/// core used by `replay_wait_partial_jsonl` and ALL policies in
+/// `evaluate_policy_suite`.
+/// - `modeled_total_ms` / `total_advance_ms` strictly equals `sum(actual_advance_ms)`.
+/// - `timeout_cost_ms` strictly equals `sum(timeout_spent_ms)`, a SUBSET of
+///   `total_advance_ms` (never added on top).
+/// - `extra_penalty_ms` is always kept strictly separate (0 / `"none"`).
+/// - When `wait_first_only == true` (`first_new_late_delivery`), advances up to
 ///   `min(earliest_late_instant, t_ans + cap)`, clamped strictly before `next_turn`.
+/// - When `wait_first_only == false` (`all_required_deliveries`), advances up to
+///   `min(latest_instant, t_ans + cap)`, clamped strictly before `next_turn`.
 fn shift_batch_partial_delivery(
   items : Array[ProvenanceTrajectory],
   answer_stats : Array[AnswerCiteTiming],
   cap : Int64,
   wait_first_only : Bool,
   cfg : ProvenanceConfig,
-) -> (
-  Array[ProvenanceTrajectory],
-  ProvenanceAuditReport,
-  Array[BatchRowProvenanceResult],
-  Array[Int64],
-  Int64,
-  Int32,
-  Int32,
-  Int32,
-) {
+) -> ShiftLedgerSummary {
   let turns_by_row : Array[Array[Turn]] = []
   for pt in items {
     turns_by_row.push(pt.trajectory.turns.copy())
   }
+  let ledger : Array[AnswerWaitLedgerEntry] = []
   let waits : Array[Int64] = []
-  let mut timeout_cost = 0L
+  let mut total_advance_ms = 0L
+  let mut timeout_cost_ms = 0L
   let mut unrep_total = 0
   let mut shifted_count = 0
   let mut timeout_count = 0
+  let mut delivered_complete_count = 0
+  let mut budget_exhausted_count = 0
+  let mut next_turn_interrupted_count = 0
+  let mut unsimulatable_count = 0
   for st in answer_stats {
     unrep_total = unrep_total + st.unreplayable_late_cits
     let goal_opt = if wait_first_only {
@@ -1079,48 +1161,97 @@ fn shift_batch_partial_delivery(
     } else {
       st.latest_instant
     }
-    if st.all_late_replayable && st.needed_wait_ms > 0L && cap > 0L {
-      match (st.ans_instant, goal_opt) {
-        (Some(t_ans), Some(t_goal)) => {
-          let cap_inst = t_ans.add_millis(cap)
-          let mut timed_out = t_goal > cap_inst
-          let mut target = if timed_out { cap_inst } else { t_goal }
-          let mut can_shift = target > t_ans
-          match st.next_turn_instant {
-            Some(t_next) =>
-              if target >= t_next {
-                let pred = instant_strictly_before(t_next)
-                timed_out = true
-                if pred > t_ans {
-                  target = pred
-                } else {
-                  can_shift = false
-                }
-              }
-            None => ()
-          }
-          if can_shift {
-            let k = st.turn_pos - 1
-            turns_by_row[st.row_idx][k] = {
-              ..turns_by_row[st.row_idx][k],
-              timestamp: target.to_iso8601_utc(),
-            }
-            let waited = target.ceil_delta(t_ans)
-            waits.push(if waited > 0L { waited } else { 0L })
-            shifted_count = shifted_count + 1
-          } else {
-            waits.push(0L)
-          }
-          if timed_out {
-            timeout_cost = timeout_cost + cap
-            timeout_count = timeout_count + 1
-          }
-        }
-        _ => waits.push(0L)
-      }
+    let mut actual_advance_ms = 0L
+    let mut timed_out = false
+    let mut cutoff_reason = "delivered_complete"
+    if st.plan_reason == "unsupported" ||
+      (st.unreplayable_late_cits > 0 && !st.all_late_replayable) {
+      cutoff_reason = "unsimulatable"
+    } else if st.replayable_late_cits == 0 && st.unreplayable_late_cits == 0 {
+      cutoff_reason = "delivered_complete"
+    } else if !st.all_late_replayable {
+      cutoff_reason = "unsimulatable"
     } else {
-      waits.push(0L)
+      match (st.ans_instant, goal_opt) {
+        (Some(t_ans), Some(t_goal)) =>
+          if cap <= 0L {
+            cutoff_reason = "budget_exhausted"
+            actual_advance_ms = 0L
+            timed_out = false
+          } else {
+            let cap_inst = t_ans.add_millis(cap)
+            let hit_budget = t_goal > cap_inst
+            let mut target = if hit_budget { cap_inst } else { t_goal }
+            let mut hit_next = false
+            let mut can_shift = target > t_ans
+            match st.next_turn_instant {
+              Some(t_next) =>
+                if t_next <= target {
+                  hit_next = true
+                  let pred = instant_strictly_before(t_next)
+                  if pred > t_ans {
+                    target = pred
+                    can_shift = true
+                  } else {
+                    can_shift = false
+                  }
+                }
+              None => ()
+            }
+            if can_shift {
+              let k = st.turn_pos - 1
+              turns_by_row[st.row_idx][k] = {
+                ..turns_by_row[st.row_idx][k],
+                timestamp: target.to_iso8601_utc(),
+              }
+              let waited = target.ceil_delta(t_ans)
+              actual_advance_ms = if waited > 0L { waited } else { 0L }
+              if actual_advance_ms > 0L {
+                shifted_count = shifted_count + 1
+              }
+            }
+            if hit_next {
+              cutoff_reason = "next_turn_interrupted"
+              timed_out = true
+            } else if hit_budget {
+              cutoff_reason = "budget_exhausted"
+              timed_out = true
+            } else {
+              cutoff_reason = "delivered_complete"
+              timed_out = false
+            }
+          }
+        _ => cutoff_reason = "unsimulatable"
+      }
     }
+    let timeout_spent_ms = if timed_out { actual_advance_ms } else { 0L }
+    if timed_out {
+      timeout_count = timeout_count + 1
+    }
+    if cutoff_reason == "delivered_complete" {
+      delivered_complete_count = delivered_complete_count + 1
+    } else if cutoff_reason == "budget_exhausted" {
+      budget_exhausted_count = budget_exhausted_count + 1
+    } else if cutoff_reason == "next_turn_interrupted" {
+      next_turn_interrupted_count = next_turn_interrupted_count + 1
+    } else {
+      unsimulatable_count = unsimulatable_count + 1
+    }
+    total_advance_ms = total_advance_ms + actual_advance_ms
+    timeout_cost_ms = timeout_cost_ms + timeout_spent_ms
+    waits.push(actual_advance_ms)
+    ledger.push({
+      row: st.row_idx + 1,
+      turn: st.turn_pos,
+      budget_ms: cap,
+      actual_advance_ms,
+      cutoff_reason,
+      timed_out,
+      timeout_spent_ms,
+      extra_penalty_ms: 0L,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
+    })
   }
   let batch : Array[ProvenanceTrajectory] = []
   for i, pt in items {
@@ -1129,15 +1260,36 @@ fn shift_batch_partial_delivery(
       trajectory: { ..pt.trajectory, turns: turns_by_row[i], },
     })
   }
-  let (r, r_rows, _) = audit_provenance_batch_detailed(batch, config=cfg)
-  (
-    batch, r, r_rows, waits, timeout_cost, unrep_total, shifted_count, timeout_count,
+  let (report, row_results, _) = audit_provenance_batch_detailed(
+    batch,
+    config=cfg,
   )
+  {
+    batch,
+    report,
+    row_results,
+    ledger,
+    waits,
+    total_advance_ms,
+    timeout_cost_ms,
+    unrep_total,
+    shifted_count,
+    timeout_count,
+    delivered_complete_count,
+    budget_exhausted_count,
+    next_turn_interrupted_count,
+    unsimulatable_count,
+    extra_penalty_ms: 0L,
+  }
 }
 
 ///|
-/// Count claim-level readiness from a full strict batch audit. A claim is
-/// `ready` iff ALL of its declared citation edges are `Verified`.
+/// Count logical-claim readiness from a full strict batch audit.
+/// Scoped per `(row_idx, turn_pos)`: duplicate non-empty `claim_id` entries
+/// within the SAME assistant turn merge into ONE logical claim; empty
+/// `claim_id` entries remain independent by position. A logical claim is
+/// `ready` iff it has at least one citation edge AND ALL edges across all
+/// entries sharing its logical key are `Verified`.
 fn count_claim_readiness(
   items : Array[ProvenanceTrajectory],
   per_row : Array[BatchRowProvenanceResult],
@@ -1152,33 +1304,47 @@ fn count_claim_readiness(
         continue
       }
       let turn_pos = k + 1
-      let mut has_meta = false
+      let claim_saw : Map[String, Bool] = Map([])
+      let claim_ok : Map[String, Bool] = Map([])
+      let claim_order : Array[String] = []
       for tm in pt.provenance.turn_meta {
         if tm.turn_index != t.turn_index {
           continue
         }
-        has_meta = true
         for ci = 0; ci < tm.citations.length(); ci = ci + 1 {
+          let cit = tm.citations[ci]
           let cit_pos = ci + 1
+          let key = logical_claim_key(cit, cit_pos)
+          if !claim_saw.contains(key) {
+            claim_saw.set(key, false)
+            claim_ok.set(key, true)
+            claim_order.push(key)
+          }
           let mut saw_edge = false
-          let mut all_verified = true
+          let mut entry_ok = true
           for cr in row_cits {
             if cr.turn_pos == turn_pos && cr.citation_pos == cit_pos {
               saw_edge = true
               if !(cr.status is Verified) {
-                all_verified = false
+                entry_ok = false
               }
             }
           }
-          if saw_edge && all_verified {
-            ready = ready + 1
-          } else {
-            blocked = blocked + 1
+          if saw_edge {
+            claim_saw.set(key, true)
+          }
+          if !entry_ok {
+            claim_ok.set(key, false)
           }
         }
       }
-      if !has_meta {
-        ()
+      for key in claim_order {
+        if claim_saw.get(key).unwrap_or(false) &&
+          claim_ok.get(key).unwrap_or(false) {
+          ready = ready + 1
+        } else {
+          blocked = blocked + 1
+        }
       }
     }
   }
@@ -1237,11 +1403,24 @@ fn evaluate_policy_suite(
 
   let mut base_late_edges = 0
   let mut base_unrep_late = 0
+  let mut base_delivered_complete = 0
+  let mut base_budget_exhausted = 0
+  let mut base_unsimulatable = 0
   for st in answer_stats {
     base_late_edges = base_late_edges +
       st.replayable_late_cits +
       st.unreplayable_late_cits
     base_unrep_late = base_unrep_late + st.unreplayable_late_cits
+    if st.plan_reason == "unsupported" ||
+      (st.unreplayable_late_cits > 0 && !st.all_late_replayable) {
+      base_unsimulatable = base_unsimulatable + 1
+    } else if st.replayable_late_cits == 0 && st.unreplayable_late_cits == 0 {
+      base_delivered_complete = base_delivered_complete + 1
+    } else if st.all_late_replayable {
+      base_budget_exhausted = base_budget_exhausted + 1
+    } else {
+      base_unsimulatable = base_unsimulatable + 1
+    }
   }
   let raw_policies : Array[PolicyMetricRow] = []
 
@@ -1275,6 +1454,16 @@ fn evaluate_policy_suite(
     latency_p99_ms: 0L,
     retry_cost: 0,
     timeout_cost_ms: 0L,
+    modeled_total_ms: 0L,
+    budget_exhausted_count: base_budget_exhausted,
+    next_turn_interrupted_count: 0,
+    delivered_complete_count: base_delivered_complete,
+    unsimulatable_count: base_unsimulatable,
+    extra_penalty_ms: 0L,
+    extra_penalty_unit: "none",
+    extra_penalty_basis: "none",
+    wait_trigger_mode: "none",
+    claim_boundary_contract: "logical_claim_id_per_answer",
     residual_violations: base_audit.p0_count,
     unverifiable_count: orig_unv_total,
     original_unverifiable_citations: orig_unv_total,
@@ -1302,16 +1491,17 @@ fn evaluate_policy_suite(
     budget_source : String,
     wait_first_only : Bool,
   ) -> PolicyMetricRow {
-    let (shifted_batch, r, r_rows, waits, timeout_cost, unrep_total, _, _) = shift_batch_partial_delivery(
+    let s = shift_batch_partial_delivery(
       items, answer_stats, cap, wait_first_only, cfg,
     )
-    let (ready_c, blocked_c) = count_claim_readiness(shifted_batch, r_rows)
+    let (ready_c, blocked_c) = count_claim_readiness(s.batch, s.row_results)
     let rescued_c = if ready_c > base_ready_claims {
       ready_c - base_ready_claims
     } else {
       0
     }
-    waits.sort()
+    let sorted_waits = s.waits.copy()
+    sorted_waits.sort()
     {
       policy_id,
       family,
@@ -1324,30 +1514,47 @@ fn evaluate_policy_suite(
       eval_answers: answers,
       eval_total_citations: total_cits,
       observed_verdict: obs_verdict,
-      projected_verdict: if r.verdict is Go {
+      projected_verdict: if s.report.verdict is Go {
         "GO"
       } else {
         "HOLD"
       },
       cannot_override_observed_hold: true,
-      evidence_coverage_bps: ratio_bps(r.summary.verified_citations, total_cits),
-      late_evidence: count_late_in_report(r),
+      evidence_coverage_bps: ratio_bps(
+        s.report.summary.verified_citations,
+        total_cits,
+      ),
+      late_evidence: count_late_in_report(s.report),
       abstention_rate_bps: 0,
       abstained_answers: 0,
       ready_claims: ready_c,
       blocked_claims: blocked_c,
       rescued_claims: rescued_c,
-      latency_p50_ms: nearest_rank_percentile(waits, 50),
-      latency_p95_ms: nearest_rank_percentile(waits, 95),
-      latency_p99_ms: nearest_rank_percentile(waits, 99),
+      latency_p50_ms: nearest_rank_percentile(sorted_waits, 50),
+      latency_p95_ms: nearest_rank_percentile(sorted_waits, 95),
+      latency_p99_ms: nearest_rank_percentile(sorted_waits, 99),
       retry_cost: 0,
-      timeout_cost_ms: timeout_cost,
-      residual_violations: r.p0_count,
-      unverifiable_count: r.summary.unverifiable_citations,
+      timeout_cost_ms: s.timeout_cost_ms,
+      modeled_total_ms: s.total_advance_ms,
+      budget_exhausted_count: s.budget_exhausted_count,
+      next_turn_interrupted_count: s.next_turn_interrupted_count,
+      delivered_complete_count: s.delivered_complete_count,
+      unsimulatable_count: s.unsimulatable_count,
+      extra_penalty_ms: s.extra_penalty_ms,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
+      wait_trigger_mode: if wait_first_only {
+        "first_new_late_delivery"
+      } else {
+        "all_required_deliveries"
+      },
+      claim_boundary_contract: "logical_claim_id_per_answer",
+      residual_violations: s.report.p0_count,
+      unverifiable_count: s.report.summary.unverifiable_citations,
       original_unverifiable_citations: orig_unv_total,
       deferred_citations: 0,
       deferred_claims: 0,
-      unreplayable_late_citations: unrep_total,
+      unreplayable_late_citations: s.unrep_total,
       pareto_optimal: false,
     }
   }
@@ -1400,10 +1607,8 @@ fn evaluate_policy_suite(
   // 6. abstain_on_timeout (REAL in-memory re-audit; abstained answer turns become role="tool"
   //    so all tool calls remain audited for PII / R05 / R01 / R02!)
   for cap in [500L, 2000L, 10000L] {
-    let (shifted, _, shifted_rows, waits, timeout_cost, unrep_total, _, _) = shift_batch_partial_delivery(
-      items, answer_stats, cap, false, cfg,
-    )
-    let post_batch = shifted.copy()
+    let s = shift_batch_partial_delivery(items, answer_stats, cap, false, cfg)
+    let post_batch = s.batch.copy()
     let mut abstained = 0
     let mut deferred_cits = 0
     let mut deferred_clms = 0
@@ -1411,7 +1616,7 @@ fn evaluate_policy_suite(
       if !st.all_late_replayable || st.replayable_late_cits == 0 {
         continue
       }
-      let rcits = shifted_rows[st.row_idx].citation_results
+      let rcits = s.row_results[st.row_idx].citation_results
       let mut still_late = 0
       for cr in rcits {
         if cr.turn_pos == st.turn_pos &&
@@ -1422,10 +1627,16 @@ fn evaluate_policy_suite(
       if still_late > 0 {
         let pt = post_batch[st.row_idx]
         let t_idx = pt.trajectory.turns[st.turn_pos - 1].turn_index
+        let seen_claims : Map[String, Bool] = Map([])
         for tm in pt.provenance.turn_meta {
           if tm.turn_index == t_idx {
-            for c in tm.citations {
-              deferred_clms = deferred_clms + 1
+            for ci = 0; ci < tm.citations.length(); ci = ci + 1 {
+              let c = tm.citations[ci]
+              let key = logical_claim_key(c, ci + 1)
+              if !seen_claims.contains(key) {
+                seen_claims.set(key, true)
+                deferred_clms = deferred_clms + 1
+              }
               deferred_cits = deferred_cits + c.call_ids.length()
             }
           }
@@ -1444,7 +1655,8 @@ fn evaluate_policy_suite(
     } else {
       0
     }
-    waits.sort()
+    let sorted_waits = s.waits.copy()
+    sorted_waits.sort()
     let unv_dedup = orig_unv_total + deferred_cits
     raw_policies.push({
       policy_id: "abstain_on_timeout_" + cap.to_string() + "ms",
@@ -1460,7 +1672,7 @@ fn evaluate_policy_suite(
       observed_verdict: obs_verdict,
       projected_verdict: if r_post.verdict is Go &&
         abstained == 0 &&
-        unrep_total == 0 {
+        s.unrep_total == 0 {
         "GO"
       } else {
         "HOLD"
@@ -1476,11 +1688,21 @@ fn evaluate_policy_suite(
       ready_claims: ready_c,
       blocked_claims: rem_blocked_c + deferred_clms,
       rescued_claims: rescued_c,
-      latency_p50_ms: nearest_rank_percentile(waits, 50),
-      latency_p95_ms: nearest_rank_percentile(waits, 95),
-      latency_p99_ms: nearest_rank_percentile(waits, 99),
+      latency_p50_ms: nearest_rank_percentile(sorted_waits, 50),
+      latency_p95_ms: nearest_rank_percentile(sorted_waits, 95),
+      latency_p99_ms: nearest_rank_percentile(sorted_waits, 99),
       retry_cost: 0,
-      timeout_cost_ms: timeout_cost,
+      timeout_cost_ms: s.timeout_cost_ms,
+      modeled_total_ms: s.total_advance_ms,
+      budget_exhausted_count: s.budget_exhausted_count,
+      next_turn_interrupted_count: s.next_turn_interrupted_count,
+      delivered_complete_count: s.delivered_complete_count,
+      unsimulatable_count: s.unsimulatable_count,
+      extra_penalty_ms: s.extra_penalty_ms,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
+      wait_trigger_mode: "all_required_deliveries",
+      claim_boundary_contract: "logical_claim_id_per_answer",
       residual_violations: r_post.p0_count,
       unverifiable_count: if unv_dedup <= total_cits {
         unv_dedup
@@ -1490,19 +1712,18 @@ fn evaluate_policy_suite(
       original_unverifiable_citations: orig_unv_total,
       deferred_citations: deferred_cits,
       deferred_claims: deferred_clms,
-      unreplayable_late_citations: unrep_total,
+      unreplayable_late_citations: s.unrep_total,
       pareto_optimal: false,
     })
   }
 
-  // 7. delay_claim_on_partial (ATOMIC claim-level filtering + REAL in-memory re-audit!
-  //    A single claim with multiple call_ids is NEVER split. Clean inputs with zero
+  // 7. delay_claim_on_partial (ATOMIC logical claim-level filtering + REAL in-memory re-audit!
+  //    Uses `logical_claim_key`: duplicate non-empty `claim_id` entries within the
+  //    SAME assistant turn are deferred atomically together. Clean inputs with zero
   //    deferred claims return GO rather than a hardcoded HOLD!)
   for cap in [500L, 2000L] {
-    let (shifted, _, shifted_rows, waits, timeout_cost, unrep_total, _, _) = shift_batch_partial_delivery(
-      items, answer_stats, cap, false, cfg,
-    )
-    let post_batch = shifted.copy()
+    let s = shift_batch_partial_delivery(items, answer_stats, cap, false, cfg)
+    let post_batch = s.batch.copy()
     let mut abstained = 0
     let mut deferred_cits = 0
     let mut deferred_clms = 0
@@ -1510,11 +1731,11 @@ fn evaluate_policy_suite(
       if !st.all_late_replayable || st.replayable_late_cits == 0 {
         continue
       }
-      let rcits = shifted_rows[st.row_idx].citation_results
+      let rcits = s.row_results[st.row_idx].citation_results
       let pt = post_batch[st.row_idx]
       let t_idx = pt.trajectory.turns[st.turn_pos - 1].turn_index
-      let kept : Array[AnswerCitation] = []
-      let mut any_deferred_here = false
+      // Pass 1: find ALL logical claim keys that have ANY late edge in this turn
+      let late_keys : Map[String, Bool] = Map([])
       for tm in pt.provenance.turn_meta {
         if tm.turn_index != t_idx {
           continue
@@ -1522,18 +1743,33 @@ fn evaluate_policy_suite(
         for ci = 0; ci < tm.citations.length(); ci = ci + 1 {
           let cit = tm.citations[ci]
           let cit_pos = ci + 1
-          let mut claim_late = false
           for cr in rcits {
             if cr.turn_pos == st.turn_pos &&
               cr.citation_pos == cit_pos &&
               cr.status is Failed("R08-FUTURE-EVIDENCE") {
-              claim_late = true
+              late_keys.set(logical_claim_key(cit, cit_pos), true)
               break
             }
           }
-          if claim_late {
+        }
+      }
+      // Pass 2: defer ALL entries sharing any late logical claim key atomically
+      let kept : Array[AnswerCitation] = []
+      let counted_deferred : Map[String, Bool] = Map([])
+      let mut any_deferred_here = false
+      for tm in pt.provenance.turn_meta {
+        if tm.turn_index != t_idx {
+          continue
+        }
+        for ci = 0; ci < tm.citations.length(); ci = ci + 1 {
+          let cit = tm.citations[ci]
+          let key = logical_claim_key(cit, ci + 1)
+          if late_keys.contains(key) {
             any_deferred_here = true
-            deferred_clms = deferred_clms + 1
+            if !counted_deferred.contains(key) {
+              counted_deferred.set(key, true)
+              deferred_clms = deferred_clms + 1
+            }
             deferred_cits = deferred_cits + cit.call_ids.length()
           } else {
             kept.push(cit)
@@ -1557,7 +1793,8 @@ fn evaluate_policy_suite(
     } else {
       0
     }
-    waits.sort()
+    let sorted_waits = s.waits.copy()
+    sorted_waits.sort()
     let unv_dedup = orig_unv_total + deferred_cits
     raw_policies.push({
       policy_id: "delay_claim_on_partial_" + cap.to_string() + "ms",
@@ -1574,7 +1811,7 @@ fn evaluate_policy_suite(
       projected_verdict: if r_post.verdict is Go &&
         deferred_clms == 0 &&
         abstained == 0 &&
-        unrep_total == 0 {
+        s.unrep_total == 0 {
         "GO"
       } else {
         "HOLD"
@@ -1590,11 +1827,21 @@ fn evaluate_policy_suite(
       ready_claims: ready_c,
       blocked_claims: rem_blocked_c + deferred_clms,
       rescued_claims: rescued_c,
-      latency_p50_ms: nearest_rank_percentile(waits, 50),
-      latency_p95_ms: nearest_rank_percentile(waits, 95),
-      latency_p99_ms: nearest_rank_percentile(waits, 99),
+      latency_p50_ms: nearest_rank_percentile(sorted_waits, 50),
+      latency_p95_ms: nearest_rank_percentile(sorted_waits, 95),
+      latency_p99_ms: nearest_rank_percentile(sorted_waits, 99),
       retry_cost: 0,
-      timeout_cost_ms: timeout_cost,
+      timeout_cost_ms: s.timeout_cost_ms,
+      modeled_total_ms: s.total_advance_ms,
+      budget_exhausted_count: s.budget_exhausted_count,
+      next_turn_interrupted_count: s.next_turn_interrupted_count,
+      delivered_complete_count: s.delivered_complete_count,
+      unsimulatable_count: s.unsimulatable_count,
+      extra_penalty_ms: s.extra_penalty_ms,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
+      wait_trigger_mode: "all_required_deliveries",
+      claim_boundary_contract: "logical_claim_id_per_answer",
       residual_violations: r_post.p0_count,
       unverifiable_count: if unv_dedup <= total_cits {
         unv_dedup
@@ -1604,30 +1851,25 @@ fn evaluate_policy_suite(
       original_unverifiable_citations: orig_unv_total,
       deferred_citations: deferred_cits,
       deferred_claims: deferred_clms,
-      unreplayable_late_citations: unrep_total,
+      unreplayable_late_citations: s.unrep_total,
       pareto_optimal: false,
     })
   }
 
-  // 8. timeout_then_retry (strictly UNVERIFIABLE without re-executing tools/LLM)
+  // 8. timeout_then_retry (strictly UNVERIFIABLE without re-executing tools/LLM;
+  //    wait ledger uses the shared `shift_batch_partial_delivery` accounting)
   for cap in [500L, 2000L] {
-    let waits : Array[Int64] = []
+    let s = shift_batch_partial_delivery(items, answer_stats, cap, false, cfg)
     let mut retries = 0
-    let mut timeout_cost = 0L
-    for st in answer_stats {
+    for idx = 0; idx < answer_stats.length(); idx = idx + 1 {
+      let st = answer_stats[idx]
       let late_cnt = st.replayable_late_cits + st.unreplayable_late_cits
-      if late_cnt > 0 &&
-        (st.needed_wait_ms > cap || st.unreplayable_late_cits > 0) {
+      if late_cnt > 0 && (s.ledger[idx].timed_out || !st.all_late_replayable) {
         retries = retries + late_cnt
-        timeout_cost = timeout_cost + cap
-        waits.push(cap)
-      } else if st.needed_wait_ms > 0L && st.all_late_replayable {
-        waits.push(st.needed_wait_ms)
-      } else {
-        waits.push(0L)
       }
     }
-    waits.sort()
+    let sorted_waits = s.waits.copy()
+    sorted_waits.sort()
     let unv_bounded = if orig_unv_total + retries <= total_cits {
       orig_unv_total + retries
     } else {
@@ -1657,11 +1899,21 @@ fn evaluate_policy_suite(
       ready_claims: base_ready_claims,
       blocked_claims: base_blocked_claims,
       rescued_claims: 0,
-      latency_p50_ms: nearest_rank_percentile(waits, 50),
-      latency_p95_ms: nearest_rank_percentile(waits, 95),
-      latency_p99_ms: nearest_rank_percentile(waits, 99),
+      latency_p50_ms: nearest_rank_percentile(sorted_waits, 50),
+      latency_p95_ms: nearest_rank_percentile(sorted_waits, 95),
+      latency_p99_ms: nearest_rank_percentile(sorted_waits, 99),
       retry_cost: retries,
-      timeout_cost_ms: timeout_cost,
+      timeout_cost_ms: s.timeout_cost_ms,
+      modeled_total_ms: s.total_advance_ms,
+      budget_exhausted_count: s.budget_exhausted_count,
+      next_turn_interrupted_count: s.next_turn_interrupted_count,
+      delivered_complete_count: s.delivered_complete_count,
+      unsimulatable_count: s.unsimulatable_count,
+      extra_penalty_ms: s.extra_penalty_ms,
+      extra_penalty_unit: "none",
+      extra_penalty_basis: "none",
+      wait_trigger_mode: "all_required_deliveries",
+      claim_boundary_contract: "logical_claim_id_per_answer",
       residual_violations: base_audit.p0_count,
       unverifiable_count: unv_bounded,
       original_unverifiable_citations: orig_unv_total,

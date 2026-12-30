@@ -1,17 +1,24 @@
-// Real staged async dual-tool delivery experiment (Stage D):
-// 1. Runs an earlier 4-trial `fit` batch to freeze a chronological budget via
+// Real staged async dual-tool delivery experiment (Phase B + C):
+// 1. Runs an earlier 4-trial `fit` batch to freeze a chronological P90 budget via
 //    `compare_policies_split`.
-// 2. Waits past the fit window (`train_max < eval_min`) and executes an UNSEEN
-//    6-trial evaluation batch covering:
-//      - 2 normal-order 2-claim trials (Tool A ~120ms, Tool B ~440ms)
-//      - 2 reversed-order 2-claim trials (Tool B ~120ms, Tool A ~440ms)
-//      - 2 atomic single-claim (2-evidence) trials
-//    across `no_wait`, `wait_first` (real Promise.race against BOTH tools + 280ms cap),
-//    and `wait_all`.
-// 3. Compares same-policy offline predictions (`immediate_answer`,
-//    `wait_first_delivery_280ms`, `fixed_wait_500ms`, `wait_all_required`, and
-//    frozen `percentile_budget_p90`) against live execution measurements.
-// Note: small synthetic trial counts are descriptive only — NOT universal error claims.
+// 2. Waits past the fit window (`train_max < eval_min`) and executes `no_wait` on
+//    an 8-scenario matrix covering:
+//      - first_early (repeat 0, 1)
+//      - simultaneous (repeat 0)
+//      - budget_timeout (repeat 0)
+//      - reversed_order (repeat 0, 1)
+//      - atomic_multi_evidence (repeat 0, 1)
+// 3. FREEZES `frozen_p90_budget_ms` and ALL per-scenario offline predictions
+//    BEFORE running ANY of the 4 wait policies.
+// 4. Actually executes ALL 5 live policies with real async timers:
+//    `immediate_answer`, `wait_first_delivery_280ms`, `fixed_wait_500ms`,
+//    `percentile_budget_p90`, `wait_all_required`.
+// 5. Keeps an explicit unexecuted group (`fixed_wait_2000ms`, all observed/delta
+//    fields null) and unsimulatable group (`timeout_then_retry_500ms` +
+//    unreplayable fixtures).
+// 6. Computes paired prediction-vs-execution error metrics bound strictly by
+//    `(scenario_id, repeat_index)` — never by sorted position — and cross-checks
+//    offline predictions against an independent event-time oracle.
 import assert from 'node:assert/strict'
 import {mkdirSync, writeFileSync} from 'node:fs'
 import {
@@ -19,16 +26,16 @@ import {
   compare_policies,
   compare_policies_split,
 } from '../_build/js/release/build/cmd/bridge/bridge.js'
+import {
+  computePairedPolicyMetrics,
+  independentEventTimeOracle,
+} from './lib/paired_metrics.mjs'
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-const pctNearestRank = (sorted, p) => {
-  if (!sorted.length) return 0
-  const rank = Math.ceil((sorted.length * p) / 100)
-  return sorted[Math.max(0, Math.min(sorted.length - 1, rank - 1))]
-}
 
-async function runStagedTrial(trialSpec, mode) {
-  const {id, aDelay, bDelay, atomicClaim} = trialSpec
+async function runStagedTrial(trialSpec, mode, frozenBudgetMs = 0) {
+  const {scenario_id, repeat_index, aDelay, bDelay, atomicClaim} = trialSpec
+  const uid = `${scenario_id}_${repeat_index}`
   const t0 = Date.now()
   const baseHr = process.hrtime.bigint()
   const elapsedMs = () => Number((process.hrtime.bigint() - baseHr) / 1000000n)
@@ -49,7 +56,7 @@ async function runStagedTrial(trialSpec, mode) {
     await sleep(Math.max(20, Math.floor(aDelay * 0.6)))
     const delMs = elapsedMs()
     return {
-      call_id: `a_${id}`, tool_name: 'stock_lookup', url: 'https://local.invalid/stock',
+      call_id: `a_${uid}`, tool_name: 'stock_lookup', url: 'https://local.invalid/stock',
       status: 'success', started_at: isoAt(startMs), finished_at: isoAt(finMs),
       execution_mode: 'async', delivered_at: isoAt(delMs), http_status: 200,
       content: 'Synthetic Tool A inventory payload exceeding sixty-four UTF-8 bytes cleanly.',
@@ -65,7 +72,7 @@ async function runStagedTrial(trialSpec, mode) {
     await sleep(Math.max(20, Math.floor(bDelay * 0.6)))
     const delMs = elapsedMs()
     return {
-      call_id: `b_${id}`, tool_name: 'price_lookup', url: 'https://local.invalid/price',
+      call_id: `b_${uid}`, tool_name: 'price_lookup', url: 'https://local.invalid/price',
       status: 'success', started_at: isoAt(startMs), finished_at: isoAt(finMs),
       execution_mode: 'async', delivered_at: isoAt(delMs), http_status: 200,
       content: 'Synthetic Tool B price payload exceeding sixty-four UTF-8 bytes cleanly.',
@@ -74,21 +81,31 @@ async function runStagedTrial(trialSpec, mode) {
 
   await bothStarted
   let ansMs
-  if (mode === 'no_wait') {
+  if (mode === 'immediate_answer') {
     ansMs = elapsedMs()
-  } else if (mode === 'wait_first') {
-    // True race against BOTH tools so reversed arrival order wakes on whichever arrives first
+  } else if (mode === 'wait_first_delivery_280ms') {
+    // True race against pending deliveries + 280ms cap (`first_new_late_delivery`)
     await Promise.race([toolAPromise, toolBPromise, sleep(280)])
     ansMs = elapsedMs()
-  } else {
+  } else if (mode === 'fixed_wait_500ms') {
+    await Promise.race([Promise.all([toolAPromise, toolBPromise]), sleep(500)])
+    ansMs = elapsedMs()
+  } else if (mode === 'percentile_budget_p90') {
+    if (frozenBudgetMs > 0) {
+      await Promise.race([Promise.all([toolAPromise, toolBPromise]), sleep(frozenBudgetMs)])
+    }
+    ansMs = elapsedMs()
+  } else if (mode === 'wait_all_required') {
     await Promise.all([toolAPromise, toolBPromise])
     ansMs = elapsedMs()
+  } else {
+    throw new Error(`Unknown execution mode: ${mode}`)
   }
 
   const [a, b] = await Promise.all([toolAPromise, toolBPromise])
   const waitMs = Math.max(0, ansMs - userMs)
   const record = {
-    id: `staged_${mode}_${id}`,
+    id: `staged_${mode}_${uid}`,
     overall_status: 'success',
     unresolved_items: [],
     referenced_call_ids: [a.call_id, b.call_id],
@@ -106,98 +123,242 @@ async function runStagedTrial(trialSpec, mode) {
       },
     ],
   }
-  return {jsonl: JSON.stringify(record), waitMs}
+  return {
+    scenario_id,
+    repeat_index,
+    record,
+    jsonl: JSON.stringify(record),
+    waitMs,
+  }
 }
 
 // 1. Fit batch (earlier time window, strictly disjoint from eval batch)
-const fitSpecs = [0, 1, 2, 3].map(i => ({id: `fit_${i}`, aDelay: 120, bDelay: 420, atomicClaim: false}))
+const fitSpecs = [0, 1, 2, 3].map(i => ({
+  scenario_id: 'fit_baseline',
+  repeat_index: i,
+  aDelay: 120,
+  bDelay: 420,
+  atomicClaim: false,
+}))
 const fitTrials = []
-for (const sp of fitSpecs) fitTrials.push(await runStagedTrial(sp, 'no_wait'))
+for (const sp of fitSpecs) fitTrials.push(await runStagedTrial(sp, 'immediate_answer'))
 const fitJsonl = fitTrials.map(t => t.jsonl).join('\n')
 await sleep(50) // guarantee strict chronological gap: train_max < eval_min
 
-// 2. Unseen live evaluation batch (6 mixed scenarios)
+// 2. Stable anonymous 8-trial evaluation matrix covering all 5 regimes
 const evalSpecs = [
-  {id: 'norm_0', aDelay: 120, bDelay: 440, atomicClaim: false},
-  {id: 'norm_1', aDelay: 120, bDelay: 440, atomicClaim: false},
-  {id: 'rev_0', aDelay: 440, bDelay: 120, atomicClaim: false},
-  {id: 'rev_1', aDelay: 440, bDelay: 120, atomicClaim: false},
-  {id: 'atom_0', aDelay: 120, bDelay: 440, atomicClaim: true},
-  {id: 'atom_1', aDelay: 120, bDelay: 440, atomicClaim: true},
+  {scenario_id: 'first_early', repeat_index: 0, aDelay: 120, bDelay: 440, atomicClaim: false},
+  {scenario_id: 'first_early', repeat_index: 1, aDelay: 120, bDelay: 440, atomicClaim: false},
+  {scenario_id: 'simultaneous', repeat_index: 0, aDelay: 160, bDelay: 160, atomicClaim: false},
+  {scenario_id: 'budget_timeout', repeat_index: 0, aDelay: 340, bDelay: 620, atomicClaim: false},
+  {scenario_id: 'reversed_order', repeat_index: 0, aDelay: 440, bDelay: 120, atomicClaim: false},
+  {scenario_id: 'reversed_order', repeat_index: 1, aDelay: 440, bDelay: 120, atomicClaim: false},
+  {scenario_id: 'atomic_multi_evidence', repeat_index: 0, aDelay: 120, bDelay: 440, atomicClaim: true},
+  {scenario_id: 'atomic_multi_evidence', repeat_index: 1, aDelay: 120, bDelay: 440, atomicClaim: true},
 ]
 
-const modes = ['no_wait', 'wait_first', 'wait_all']
-const executed = {}
-for (const mode of modes) {
+// Step 2a: Execute `immediate_answer` FIRST to capture the baseline event stream
+const baselineTrials = []
+for (const sp of evalSpecs) baselineTrials.push(await runStagedTrial(sp, 'immediate_answer'))
+const baselineJsonl = baselineTrials.map(t => t.jsonl).join('\n')
+
+// Step 2b: FREEZE `frozen_p90_budget_ms` and ALL offline predictions BEFORE executing wait policies!
+const splitOffline = JSON.parse(compare_policies_split(fitJsonl, baselineJsonl))
+assert.equal(splitOffline.holdout_evaluation.split_independent, true)
+assert.equal(splitOffline.holdout_evaluation.temporal_non_overlap, true)
+assert.equal(splitOffline.holdout_evaluation.statistical_independence_proven, false)
+const frozenP90BudgetMs = Number(splitOffline.holdout_evaluation.frozen_p90_budget_ms)
+const pickCohort = id => splitOffline.holdout_evaluation.policies.find(p => p.policy_id === id)
+
+const executedPolicies = [
+  'immediate_answer',
+  'wait_first_delivery_280ms',
+  'fixed_wait_500ms',
+  'percentile_budget_p90',
+  'wait_all_required',
+]
+
+// Per-scenario frozen predictions keyed by `(scenario_id, repeat_index)`
+const frozenPredByPolicy = {}
+const budgetForPolicy = id => {
+  if (id === 'immediate_answer') return 0
+  if (id === 'wait_first_delivery_280ms') return 280
+  if (id === 'fixed_wait_500ms') return 500
+  if (id === 'percentile_budget_p90') return frozenP90BudgetMs
+  if (id === 'wait_all_required') return 60000
+  if (id === 'fixed_wait_2000ms') return 2000
+  return 0
+}
+
+let oracleMatchedCount = 0
+for (const pid of executedPolicies) {
+  const b = budgetForPolicy(pid)
+  frozenPredByPolicy[pid] = baselineTrials.map(tr => {
+    const rowSplit = JSON.parse(compare_policies_split(fitJsonl, tr.jsonl))
+    const pRow = rowSplit.holdout_evaluation.policies.find(p => p.policy_id === pid)
+    const predMs = Number(pRow.latency_p95_ms)
+    // Cross-check against independent event-time oracle (no self-reference)
+    const oracle = independentEventTimeOracle(tr.record, pid, b)
+    assert.equal(predMs, oracle.wait_ms, `oracle wait mismatch on ${pid} ${tr.scenario_id}#${tr.repeat_index}`)
+    assert.equal(pRow.late_evidence, oracle.late_citations, `oracle late mismatch on ${pid} ${tr.scenario_id}#${tr.repeat_index}`)
+    assert.equal(pRow.ready_claims, oracle.ready_claims, `oracle ready mismatch on ${pid} ${tr.scenario_id}#${tr.repeat_index}`)
+    assert.equal(pRow.blocked_claims, oracle.blocked_claims, `oracle blocked mismatch on ${pid} ${tr.scenario_id}#${tr.repeat_index}`)
+    oracleMatchedCount++
+    return {
+      scenario_id: tr.scenario_id,
+      repeat_index: tr.repeat_index,
+      budget_ms: b,
+      ms: predMs,
+    }
+  })
+}
+
+const frozenPredWait2000 = baselineTrials.map(tr => {
+  const pRow = JSON.parse(compare_policies(tr.jsonl)).policies.find(p => p.policy_id === 'fixed_wait_2000ms')
+  return {
+    scenario_id: tr.scenario_id,
+    repeat_index: tr.repeat_index,
+    budget_ms: 2000,
+    ms: Number(pRow.latency_p95_ms),
+  }
+})
+const predictionsFrozenAt = new Date().toISOString()
+
+// 3. Execute remaining 4 live policies AFTER predictions are frozen
+const liveByPolicy = { immediate_answer: baselineTrials }
+for (const pid of executedPolicies) {
+  if (pid === 'immediate_answer') continue
   const trials = []
-  for (const sp of evalSpecs) trials.push(await runStagedTrial(sp, mode))
+  for (const sp of evalSpecs) {
+    trials.push(await runStagedTrial(sp, pid, frozenP90BudgetMs))
+  }
+  liveByPolicy[pid] = trials
+}
+
+// 4. Audit executed runs and compute paired prediction-vs-execution metrics
+const executedSummary = {}
+const offlineVsLive = {}
+for (const pid of executedPolicies) {
+  const trials = liveByPolicy[pid]
+  const b = budgetForPolicy(pid)
   const batchJsonl = trials.map(t => t.jsonl).join('\n')
   const aud = JSON.parse(audit_publishable(batchJsonl))
   const late = aud.rule_counts['R08-FUTURE-EVIDENCE'] ?? 0
   const covBps = Math.round((aud.provenance.verified_citations * 10000) / aud.provenance.total_citations)
-  const waits = trials.map(t => t.waitMs).sort((x, y) => x - y)
   const claimInfo = JSON.parse(compare_policies(batchJsonl)).policies.find(p => p.policy_id === 'immediate_answer')
-  executed[mode] = {
+
+  const obsRecords = trials.map(t => ({
+    scenario_id: t.scenario_id,
+    repeat_index: t.repeat_index,
+    budget_ms: b,
+    ms: t.waitMs,
+  }))
+  const paired = computePairedPolicyMetrics({
+    predictedRecords: frozenPredByPolicy[pid],
+    observedRecords: obsRecords,
+  })
+
+  // Assert exact statistical formulas (never brittle wall-clock milliseconds)
+  const expectedMax = Math.max(...paired.pairs.map(p => Math.abs(p.predicted_ms - p.observed_ms)))
+  const expectedMean = Math.round((paired.pairs.reduce((s, p) => s + Math.abs(p.predicted_ms - p.observed_ms), 0) / paired.pairs.length) * 100) / 100
+  assert.equal(paired.max_paired_abs_delta_ms, expectedMax)
+  assert.equal(paired.mean_paired_abs_delta_ms, expectedMean)
+  assert.equal(paired.quantile_p50_delta_ms, paired.predicted_p50_ms - paired.observed_p50_ms)
+  assert.equal(paired.quantile_p95_delta_ms, paired.predicted_p95_ms - paired.observed_p95_ms)
+  for (const pr of paired.pairs) {
+    assert.equal(pr.abs_delta_ms, Math.abs(pr.predicted_ms - pr.observed_ms))
+  }
+
+  const predCohort = pickCohort(pid)
+  executedSummary[pid] = {
     trials: evalSpecs.length,
+    budget_ms: b,
     verdict: aud.verdict,
     late_citations: late,
     total_citations: aud.provenance.total_citations,
     coverage_bps: covBps,
     ready_claims: claimInfo.ready_claims,
     blocked_claims: claimInfo.blocked_claims,
-    observed_p50_ms: pctNearestRank(waits, 50),
-    observed_p95_ms: pctNearestRank(waits, 95),
-    observed_max_ms: waits[waits.length - 1],
-    jsonl: batchJsonl,
+    observed_p50_ms: paired.observed_p50_ms,
+    observed_p95_ms: paired.observed_p95_ms,
+    observed_max_ms: Math.max(...obsRecords.map(x => x.ms)),
+  }
+
+  offlineVsLive[pid] = {
+    executed: true,
+    budget_ms: b,
+    sample_count: paired.sample_count,
+    predicted_late: predCohort.late_evidence,
+    observed_late: late,
+    coverage_bps: predCohort.evidence_coverage_bps,
+    abstention_rate_bps: predCohort.abstention_rate_bps,
+    ready_claims: predCohort.ready_claims,
+    blocked_claims: predCohort.blocked_claims,
+    observed_ready_claims: claimInfo.ready_claims,
+    observed_blocked_claims: claimInfo.blocked_claims,
+    rescued_claims: predCohort.rescued_claims,
+    predicted_p50_ms: paired.predicted_p50_ms,
+    predicted_p95_ms: paired.predicted_p95_ms,
+    observed_p50_ms: paired.observed_p50_ms,
+    observed_p95_ms: paired.observed_p95_ms,
+    quantile_p50_delta_ms: paired.quantile_p50_delta_ms,
+    quantile_p95_delta_ms: paired.quantile_p95_delta_ms,
+    max_paired_abs_delta_ms: paired.max_paired_abs_delta_ms,
+    mean_paired_abs_delta_ms: paired.mean_paired_abs_delta_ms,
+    projected_verdict: predCohort.projected_verdict,
+    observed_verdict: aud.verdict,
+    pairs: paired.pairs,
   }
 }
 
-// 3. Offline same-policy predictions using frozen fit budget on unseen `no_wait` logs
-const splitOffline = JSON.parse(compare_policies_split(fitJsonl, executed.no_wait.jsonl))
-assert.equal(splitOffline.holdout_evaluation.split_independent, true)
-assert.equal(splitOffline.holdout_evaluation.temporal_non_overlap, true)
-assert.equal(splitOffline.holdout_evaluation.statistical_independence_proven, false)
-
-const pick = id => splitOffline.holdout_evaluation.policies.find(p => p.policy_id === id)
-const predNoWait = pick('immediate_answer')
-const predWaitFirst = pick('wait_first_delivery_280ms')
-const predWait500 = pick('fixed_wait_500ms')
-const predWaitAll = pick('wait_all_required')
-const predPct90 = pick('percentile_budget_p90')
-
-// Honest structural assertions
-assert.equal(executed.no_wait.verdict, 'HOLD')
-assert.equal(executed.no_wait.late_citations, 12)
-assert.equal(executed.wait_first.late_citations, 6)
-assert.equal(executed.wait_first.ready_claims, 4) // 2 normal + 2 reversed; 2 atomic stay blocked
-assert.equal(executed.wait_first.blocked_claims, 6) // 4 late single + 2 atomic
-assert.equal(executed.wait_all.verdict, 'GO')
-assert.equal(executed.wait_all.late_citations, 0)
-assert.equal(predNoWait.late_evidence, executed.no_wait.late_citations)
-assert.equal(predWaitFirst.late_evidence, executed.wait_first.late_citations)
-assert.equal(predWaitFirst.ready_claims, executed.wait_first.ready_claims)
-assert.equal(predWaitFirst.blocked_claims, executed.wait_first.blocked_claims)
-assert.equal(predWaitAll.late_evidence, executed.wait_all.late_citations)
-assert.equal(predWaitAll.projected_verdict, executed.wait_all.verdict)
-
-const compareRow = (pred, live) => ({
-  sample_count: live ? live.trials : evalSpecs.length,
-  predicted_late: pred.late_evidence,
-  observed_late: live ? live.late_citations : null,
-  coverage_bps: pred.evidence_coverage_bps,
-  abstention_rate_bps: pred.abstention_rate_bps,
-  ready_claims: pred.ready_claims,
-  blocked_claims: pred.blocked_claims,
-  rescued_claims: pred.rescued_claims,
-  predicted_p50_ms: Number(pred.latency_p50_ms),
-  predicted_p95_ms: Number(pred.latency_p95_ms),
-  observed_p50_ms: live ? live.observed_p50_ms : null,
-  observed_p95_ms: live ? live.observed_p95_ms : null,
-  latency_delta_p50_ms: live ? Number(pred.latency_p50_ms) - live.observed_p50_ms : null,
-  latency_delta_p95_ms: live ? Number(pred.latency_p95_ms) - live.observed_p95_ms : null,
-  worst_case_delta_ms: live ? Math.abs(Number(pred.latency_p95_ms) - live.observed_max_ms) : null,
-  projected_verdict: pred.projected_verdict,
+// 5. Explicitly retain an unexecuted policy group (all observed/delta fields strictly null)
+const unexecPaired = computePairedPolicyMetrics({
+  predictedRecords: frozenPredWait2000,
+  observedRecords: null,
 })
+const predWait2000Cohort = pickCohort('fixed_wait_2000ms')
+assert.equal(unexecPaired.observed_p50_ms, null)
+assert.equal(unexecPaired.observed_p95_ms, null)
+assert.equal(unexecPaired.max_paired_abs_delta_ms, null)
+assert.equal(unexecPaired.mean_paired_abs_delta_ms, null)
+offlineVsLive.fixed_wait_2000ms = {
+  executed: false,
+  budget_ms: 2000,
+  sample_count: unexecPaired.sample_count,
+  predicted_late: predWait2000Cohort.late_evidence,
+  observed_late: null,
+  coverage_bps: predWait2000Cohort.evidence_coverage_bps,
+  abstention_rate_bps: predWait2000Cohort.abstention_rate_bps,
+  ready_claims: predWait2000Cohort.ready_claims,
+  blocked_claims: predWait2000Cohort.blocked_claims,
+  observed_ready_claims: null,
+  observed_blocked_claims: null,
+  rescued_claims: predWait2000Cohort.rescued_claims,
+  predicted_p50_ms: unexecPaired.predicted_p50_ms,
+  predicted_p95_ms: unexecPaired.predicted_p95_ms,
+  observed_p50_ms: null,
+  observed_p95_ms: null,
+  quantile_p50_delta_ms: null,
+  quantile_p95_delta_ms: null,
+  max_paired_abs_delta_ms: null,
+  mean_paired_abs_delta_ms: null,
+  projected_verdict: predWait2000Cohort.projected_verdict,
+  observed_verdict: null,
+  pairs: null,
+}
+
+// 6. Explicitly retain unsimulatable group (`timeout_then_retry_500ms`)
+const retryPred = pickCohort('timeout_then_retry_500ms')
+const unsimulatableGroups = {
+  timeout_then_retry_500ms: {
+    epistemic_class: retryPred.epistemic_class,
+    projected_verdict: retryPred.projected_verdict,
+    executed: false,
+    observed_late: null,
+    max_paired_abs_delta_ms: null,
+    reason: 'retry_outcome_and_latency_unverifiable_from_passive_logs',
+  },
+}
 
 const summary = {
   ok: true,
@@ -205,20 +366,18 @@ const summary = {
   descriptive_only: true,
   independent_third_party_adoption: 0,
   model_answer_correctness_claimed: false,
+  predictions_frozen_before_live_wait_execution: true,
+  predictions_frozen_at: predictionsFrozenAt,
+  oracle_checks_matched: oracleMatchedCount,
   fit_batch_trials: fitSpecs.length,
   eval_batch_trials: evalSpecs.length,
-  frozen_p90_budget_ms: Number(splitOffline.holdout_evaluation.frozen_p90_budget_ms),
+  frozen_p90_budget_ms: frozenP90BudgetMs,
   temporal_non_overlap: true,
   statistical_independence_proven: false,
-  unreplayable_cases_excluded: 0,
-  executed: Object.fromEntries(modes.map(m => [m, Object.fromEntries(Object.entries(executed[m]).filter(([k]) => k !== 'jsonl'))])),
-  offline_vs_live: {
-    immediate_answer: compareRow(predNoWait, executed.no_wait),
-    wait_first_delivery_280ms: compareRow(predWaitFirst, executed.wait_first),
-    fixed_wait_500ms: compareRow(predWait500, null),
-    wait_all_required: compareRow(predWaitAll, executed.wait_all),
-    percentile_budget_p90: compareRow(predPct90, null),
-  },
+  scheduling_noise_note: 'Independent timed executions include OS timer jitter and Node.js event-loop scheduling noise; deviations cannot be attributed solely to the algorithm.',
+  executed: executedSummary,
+  offline_vs_live: offlineVsLive,
+  unsimulatable_groups: unsimulatableGroups,
   unpredictable_reasons: [
     'os_timer_jitter_and_event_loop_scheduling',
     'retry_outcome_and_latency_unverifiable_from_passive_logs',

@@ -435,4 +435,239 @@ test "wait_first_delivery_280ms covers staged, timeout, simultaneous, reversed, 
   assert_eq(p_grp.ready_claims, 0)
   assert_eq(p_grp.blocked_claims, 1)
   assert_eq(p_grp.rescued_claims, 0)
+  assert_eq(p_grp.wait_trigger_mode, "first_new_late_delivery")
+  assert_eq(p_grp.claim_boundary_contract, "logical_claim_id_per_answer")
+}
+
+///|
+test "partial wait ledger: exact single-counted cost across partial, next_turn, budget +-1ms, cross-day, and zero-wait" {
+  let base =
+    #|{"id":"ledger","overall_status":"success","unresolved_items":[],"referenced_call_ids":["stock","price"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00.000Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06.000Z","content":"a","citations":[{"claim_id":"in_stock","call_ids":["stock"],"role":"supporting"},{"claim_id":"sale_price","call_ids":["price"],"role":"supporting"}],"tool_calls":[{"call_id":"stock","tool_name":"stock_lookup","url":"https://shop.invalid/stock","started_at":"2026-12-01T00:00:00.500Z","finished_at":"2026-12-01T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:06.140Z","status":"success","http_status":200,"content":"Synthetic inventory record for item 13 exceeding sixty-four UTF-8 bytes cleanly."},{"call_id":"price","tool_name":"price_lookup","url":"https://shop.invalid/price","started_at":"2026-12-01T00:00:01.500Z","finished_at":"2026-12-01T00:00:03.500Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:08.000Z","status":"success","http_status":200,"content":"Synthetic price record for item 13 exceeding sixty-four UTF-8 bytes cleanly."}]}]}
+  // partial at 0/100/500/2000ms: modeled_total_ms == wait_upper_ms, timeout_cost_ms <= modeled_total_ms
+  let rp = @trajectlint.replay_wait_partial_jsonl(base).unwrap()
+  let cmp = @trajectlint.compare_policies_jsonl(base).unwrap()
+  for
+    pair in [
+      (0, 0L, 0L, 1, 0, 0),
+      (1, 100L, 100L, 1, 0, 0),
+      (2, 500L, 500L, 1, 0, 0),
+      (3, 2000L, 0L, 0, 0, 1),
+    ] {
+    let (idx, exp_total, exp_to, exp_be, exp_nt, exp_dc) = pair
+    let p = rp.policies[idx]
+    assert_eq(p.wait_upper_ms, exp_total)
+    assert_eq(p.modeled_total_ms, exp_total)
+    assert_eq(p.timeout_cost_ms, exp_to)
+    assert_true(p.timeout_cost_ms <= p.modeled_total_ms)
+    assert_eq(p.budget_exhausted_count, exp_be)
+    assert_eq(p.next_turn_interrupted_count, exp_nt)
+    assert_eq(p.delivered_complete_count, exp_dc)
+    assert_eq(p.unsimulatable_count, 0)
+    assert_eq(p.extra_penalty_ms, 0L)
+    if idx > 0 {
+      let c = cmp.policies
+        .iter()
+        .find_first(fn(x) {
+          x.policy_id == "fixed_wait_" + p.budget_ms.to_string() + "ms"
+        })
+        .unwrap()
+      assert_eq(c.modeled_total_ms, exp_total)
+      assert_eq(c.timeout_cost_ms, exp_to)
+      assert_eq(c.latency_p95_ms, exp_total)
+    }
+  }
+  // next_turn boundaries: +1ms, +101ms, +141ms, +500ms, +501ms at cap=500ms
+  for
+    nt_pair in [
+      ("2026-12-01T00:00:06.001Z", 0L, 0L, 1, 0),
+      ("2026-12-01T00:00:06.101Z", 100L, 100L, 1, 0),
+      ("2026-12-01T00:00:06.141Z", 140L, 140L, 1, 0),
+      ("2026-12-01T00:00:06.500Z", 499L, 499L, 1, 0),
+      ("2026-12-01T00:00:06.501Z", 500L, 500L, 0, 1),
+    ] {
+    let (next_ts, exp_wait, exp_to, exp_nt, exp_be) = nt_pair
+    let inp = base.replace(
+      old="}]}]}",
+      new="}]},{\"turn_index\":3,\"role\":\"user\",\"timestamp\":\"" +
+        next_ts +
+        "\",\"content\":\"next\"}]}",
+    )
+    let r = @trajectlint.replay_wait_partial_jsonl(inp).unwrap()
+    let p500 = r.policies[2]
+    assert_eq(p500.budget_ms, 500)
+    assert_eq(p500.wait_upper_ms, exp_wait)
+    assert_eq(p500.modeled_total_ms, exp_wait)
+    assert_eq(p500.timeout_cost_ms, exp_to)
+    assert_eq(p500.next_turn_interrupted_count, exp_nt)
+    assert_eq(p500.budget_exhausted_count, exp_be)
+  }
+  // budget +-1ms (499ms / 500ms / 501ms / 500.000001ms)
+  for
+    b_pair in [
+      ("2026-12-01T00:00:06.499Z", 499L, 0L, 0, 1),
+      ("2026-12-01T00:00:06.500Z", 500L, 0L, 0, 1),
+      ("2026-12-01T00:00:06.501Z", 500L, 500L, 1, 0),
+      ("2026-12-01T00:00:06.500000001Z", 500L, 500L, 1, 0),
+    ] {
+    let (del_ts, exp_wait, exp_to, exp_be, exp_dc) = b_pair
+    let inp = base
+      .replace(old="06.140Z", new="02.500Z")
+      .replace(
+        old="08.000Z",
+        new=del_ts.replace(old="2026-12-01T00:00:", new=""),
+      )
+    let r = @trajectlint.replay_wait_partial_jsonl(inp).unwrap()
+    let p500 = r.policies[2]
+    assert_eq(p500.modeled_total_ms, exp_wait)
+    assert_eq(p500.timeout_cost_ms, exp_to)
+    assert_eq(p500.budget_exhausted_count, exp_be)
+    assert_eq(p500.delivered_complete_count, exp_dc)
+  }
+  // Cross-day rollover at midnight (stock +140ms, price +1000ms)
+  let xday = base
+    .replace(old="2026-12-01T00:00:00.000Z", new="2026-12-01T23:59:50.000Z")
+    .replace(old="2026-12-01T00:00:06.000Z", new="2026-12-01T23:59:59.800Z")
+    .replace(old="2026-12-01T00:00:00.500Z", new="2026-12-01T23:59:51.000Z")
+    .replace(old="2026-12-01T00:00:02.000Z", new="2026-12-01T23:59:52.000Z")
+    .replace(old="2026-12-01T00:00:01.500Z", new="2026-12-01T23:59:51.500Z")
+    .replace(old="2026-12-01T00:00:03.500Z", new="2026-12-01T23:59:53.000Z")
+    .replace(old="2026-12-01T00:00:06.140Z", new="2026-12-01T23:59:59.940Z")
+    .replace(old="2026-12-01T00:00:08.000Z", new="2026-12-02T00:00:00.800Z")
+  let rx = @trajectlint.replay_wait_partial_jsonl(xday).unwrap()
+  assert_eq(rx.policies[2].modeled_total_ms, 500L)
+  assert_eq(rx.policies[2].timeout_cost_ms, 500L)
+  assert_eq(rx.policies[2].late_edges, 1)
+  assert_eq(rx.policies[3].modeled_total_ms, 1000L)
+  assert_eq(rx.policies[3].timeout_cost_ms, 0L)
+  assert_eq(rx.policies[3].late_edges, 0)
+  assert_eq(rx.policies[3].verdict, "GO")
+  // Multi-answer mixed batch: on-time + delivered_in_cap + budget_exhausted + next_turn_interrupted + unsimulatable
+  let r_on = base
+    .replace_all(old="\"id\":\"ledger\"", new="\"id\":\"r_on\"")
+    .replace_all(old="\"stock\"", new="\"s_on\"")
+    .replace_all(old="\"price\"", new="\"p_on\"")
+    .replace_all(old="06.140Z", new="02.500Z")
+    .replace_all(old="08.000Z", new="05.000Z")
+  let r_dc = base
+    .replace_all(old="\"id\":\"ledger\"", new="\"id\":\"r_dc\"")
+    .replace_all(old="\"stock\"", new="\"s_dc\"")
+    .replace_all(old="\"price\"", new="\"p_dc\"")
+    .replace_all(old="06.140Z", new="06.100Z")
+    .replace_all(old="08.000Z", new="06.300Z")
+  let r_be = base
+    .replace_all(old="\"id\":\"ledger\"", new="\"id\":\"r_be\"")
+    .replace_all(old="\"stock\"", new="\"s_be\"")
+    .replace_all(old="\"price\"", new="\"p_be\"")
+  let r_nt = base
+    .replace_all(old="\"id\":\"ledger\"", new="\"id\":\"r_nt\"")
+    .replace_all(old="\"stock\"", new="\"s_nt\"")
+    .replace_all(old="\"price\"", new="\"p_nt\"")
+    .replace(
+      old="}]}]}",
+      new="}]},{\"turn_index\":3,\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:06.101Z\",\"content\":\"next\"}]}",
+    )
+  let r_un = base
+    .replace_all(old="\"id\":\"ledger\"", new="\"id\":\"r_un\"")
+    .replace_all(old="\"stock\"", new="\"s_un\"")
+    .replace_all(old="\"price\"", new="\"p_un\"")
+    .replace(old="\"delivered_at\":\"2026-12-01T00:00:08.000Z\",", new="")
+  let mix = r_on + "\n" + r_dc + "\n" + r_be + "\n" + r_nt + "\n" + r_un
+  let rm = @trajectlint.replay_wait_partial_jsonl(mix).unwrap()
+  let pm = rm.policies[2] // cap=500ms
+  // advance = 0 (on-time) + 300 (dc) + 500 (be) + 100 (nt) + 0 (un) = 900
+  // timeout = 0 + 0 + 500 + 100 + 0 = 600
+  assert_eq(pm.modeled_total_ms, 900L)
+  assert_eq(pm.wait_upper_ms, 900L)
+  assert_eq(pm.timeout_cost_ms, 600L)
+  assert_eq(pm.delivered_complete_count, 2)
+  assert_eq(pm.budget_exhausted_count, 1)
+  assert_eq(pm.next_turn_interrupted_count, 1)
+  assert_eq(pm.unsimulatable_count, 1)
+}
+
+///|
+test "claim atomicity: split duplicate claim_id matches atomic; cross-answer reuse and already semantics" {
+  let atomic_case =
+    #|{"id":"cl_a","overall_status":"success","unresolved_items":[],"referenced_call_ids":["stock","price"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00.000Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06.000Z","content":"a","citations":[{"claim_id":"in_stock","call_ids":["stock","price"],"role":"supporting"}],"tool_calls":[{"call_id":"stock","tool_name":"stock_lookup","url":"https://shop.invalid/stock","started_at":"2026-12-01T00:00:00.500Z","finished_at":"2026-12-01T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:06.140Z","status":"success","http_status":200,"content":"Synthetic inventory record for item 13 exceeding sixty-four UTF-8 bytes cleanly."},{"call_id":"price","tool_name":"price_lookup","url":"https://shop.invalid/price","started_at":"2026-12-01T00:00:01.500Z","finished_at":"2026-12-01T00:00:03.500Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:08.000Z","status":"success","http_status":200,"content":"Synthetic price record for item 13 exceeding sixty-four UTF-8 bytes cleanly."}]}]}
+  let split = atomic_case.replace(
+    old="[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\",\"price\"],\"role\":\"supporting\"}]",
+    new="[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\"],\"role\":\"supporting\"},{\"claim_id\":\"in_stock\",\"call_ids\":[\"price\"],\"role\":\"supporting\"}]",
+  )
+  let ra = @trajectlint.compare_policies_jsonl(atomic_case).unwrap()
+  let rs = @trajectlint.compare_policies_jsonl(split).unwrap()
+  for
+    pid in [
+      "wait_first_delivery_280ms", "fixed_wait_500ms", "delay_claim_on_partial_500ms",
+      "abstain_on_timeout_500ms",
+    ] {
+    let pa = ra.policies
+      .iter()
+      .find_first(fn(x) { x.policy_id == pid })
+      .unwrap()
+    let ps = rs.policies
+      .iter()
+      .find_first(fn(x) { x.policy_id == pid })
+      .unwrap()
+    assert_eq(ps.ready_claims, pa.ready_claims)
+    assert_eq(ps.blocked_claims, pa.blocked_claims)
+    assert_eq(ps.rescued_claims, pa.rescued_claims)
+    assert_eq(ps.deferred_claims, pa.deferred_claims)
+    assert_eq(ps.deferred_citations, pa.deferred_citations)
+    assert_eq(ps.abstained_answers, pa.abstained_answers)
+    assert_eq(ps.pareto_optimal, pa.pareto_optimal)
+  }
+  let s_wf = rs.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "wait_first_delivery_280ms" })
+    .unwrap()
+  assert_eq(s_wf.ready_claims, 0)
+  assert_eq(s_wf.blocked_claims, 1)
+  let s_dcp = rs.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "delay_claim_on_partial_500ms" })
+    .unwrap()
+  assert_eq(s_dcp.deferred_claims, 1)
+  assert_eq(s_dcp.deferred_citations, 2)
+  assert_eq(s_dcp.abstained_answers, 1)
+  // Empty claim_id entries stay independent
+  let anon = atomic_case.replace(
+    old="[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\",\"price\"],\"role\":\"supporting\"}]",
+    new="[{\"claim_id\":\"\",\"call_ids\":[\"stock\"],\"role\":\"supporting\"},{\"claim_id\":\"\",\"call_ids\":[\"price\"],\"role\":\"supporting\"}]",
+  )
+  let rn = @trajectlint.compare_policies_jsonl(anon).unwrap()
+  let n_wf = rn.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "wait_first_delivery_280ms" })
+    .unwrap()
+  assert_eq(n_wf.ready_claims, 1)
+  assert_eq(n_wf.blocked_claims, 1)
+  // Cross-answer reuse of same claim_id is independent
+  let cross_ans =
+    #|{"id":"cl_x","overall_status":"success","unresolved_items":[],"referenced_call_ids":["stock","price"],"turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-01T00:00:00.000Z","content":"q1"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-01T00:00:06.000Z","content":"a1","citations":[{"claim_id":"shared","call_ids":["stock"],"role":"supporting"}],"tool_calls":[{"call_id":"stock","tool_name":"stock_lookup","url":"https://shop.invalid/stock","started_at":"2026-12-01T00:00:00.500Z","finished_at":"2026-12-01T00:00:02.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:02.500Z","status":"success","http_status":200,"content":"Synthetic inventory record for item 13 exceeding sixty-four UTF-8 bytes cleanly."}]},{"turn_index":3,"role":"assistant","timestamp":"2026-12-01T00:00:07.000Z","content":"a2","citations":[{"claim_id":"shared","call_ids":["price"],"role":"supporting"}],"tool_calls":[{"call_id":"price","tool_name":"price_lookup","url":"https://shop.invalid/price","started_at":"2026-12-01T00:00:02.000Z","finished_at":"2026-12-01T00:00:04.000Z","execution_mode":"async","delivered_at":"2026-12-01T00:00:09.000Z","status":"success","http_status":200,"content":"Synthetic price record for item 13 exceeding sixty-four UTF-8 bytes cleanly."}]}]}
+  let rx = @trajectlint.compare_policies_jsonl(cross_ans).unwrap()
+  let x_imm = rx.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "immediate_answer" })
+    .unwrap()
+  assert_eq(x_imm.ready_claims, 1)
+  assert_eq(x_imm.blocked_claims, 1)
+  // `already` case: first already delivered before t_ans, second is +2000ms late
+  // Under `first_new_late_delivery`, wait_first_delivery_280ms waits 280ms (budget_exhausted)
+  let already = atomic_case
+    .replace(
+      old="[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\",\"price\"],\"role\":\"supporting\"}]",
+      new="[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\"],\"role\":\"supporting\"},{\"claim_id\":\"sale_price\",\"call_ids\":[\"price\"],\"role\":\"supporting\"}]",
+    )
+    .replace(old="06.140Z", new="02.500Z")
+  let ral = @trajectlint.compare_policies_jsonl(already).unwrap()
+  let al_wf = ral.policies
+    .iter()
+    .find_first(fn(x) { x.policy_id == "wait_first_delivery_280ms" })
+    .unwrap()
+  assert_eq(al_wf.wait_trigger_mode, "first_new_late_delivery")
+  assert_eq(al_wf.modeled_total_ms, 280L)
+  assert_eq(al_wf.timeout_cost_ms, 280L)
+  assert_eq(al_wf.budget_exhausted_count, 1)
+  assert_eq(al_wf.ready_claims, 1)
+  assert_eq(al_wf.blocked_claims, 1)
 }

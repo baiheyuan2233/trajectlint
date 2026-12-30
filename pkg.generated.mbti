@@ -164,6 +164,20 @@ pub(all) struct AnswerProvenanceSummary {
   not_applicable : Bool
 }
 
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct AnswerWaitLedgerEntry {
+  row : Int32
+  turn : Int32
+  budget_ms : Int64
+  actual_advance_ms : Int64
+  cutoff_reason : String
+  timed_out : Bool
+  timeout_spent_ms : Int64
+  extra_penalty_ms : Int64
+  extra_penalty_unit : String
+  extra_penalty_basis : String
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) struct AuditConfig {
   min_go_score : Int32
@@ -509,6 +523,16 @@ pub struct PolicyMetricRow {
   latency_p99_ms : Int64
   retry_cost : Int32
   timeout_cost_ms : Int64
+  modeled_total_ms : Int64
+  budget_exhausted_count : Int32
+  next_turn_interrupted_count : Int32
+  delivered_complete_count : Int32
+  unsimulatable_count : Int32
+  extra_penalty_ms : Int64
+  extra_penalty_unit : String
+  extra_penalty_basis : String
+  wait_trigger_mode : String
+  claim_boundary_contract : String
   residual_violations : Int32
   unverifiable_count : Int32
   original_unverifiable_citations : Int32
@@ -769,6 +793,13 @@ pub struct WaitPolicyResult {
   timed_out_candidates : Int32
   timeout_cost_ms : Int64
   modeled_total_ms : Int64
+  budget_exhausted_count : Int32
+  next_turn_interrupted_count : Int32
+  delivered_complete_count : Int32
+  unsimulatable_count : Int32
+  extra_penalty_ms : Int64
+  extra_penalty_unit : String
+  extra_penalty_basis : String
   late_edges : Int32
   verified : Int32
   unverifiable : Int32

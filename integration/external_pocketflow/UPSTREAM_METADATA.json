@@ -1,0 +1,21 @@
+{
+  "upstream_url": "https://github.com/The-Pocket/PocketFlow",
+  "pinned_sha": "f74d023f93607b8c3268133339a5e532a949898c",
+  "license": "MIT",
+  "integration_kind": "maintainer_instrumented_external_oss_example",
+  "independent_third_party_adoption": 0,
+  "fabricated_timestamps": false,
+  "outbound_messages_or_prs": false,
+  "pinned_files": [
+    {
+      "path": "upstream/pocketflow/__init__.py",
+      "bytes": 5211,
+      "sha256": "644d4b1547b4f1eab6339689e4f1d7331e52fc941694022ffa181362d24bb300"
+    },
+    {
+      "path": "upstream/LICENSE",
+      "bytes": 1070,
+      "sha256": "fb5c485e8148d1bac15c218836e457398a3ffc0187db2d4b5510ff9eac04efc3"
+    }
+  ]
+}

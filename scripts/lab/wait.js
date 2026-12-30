@@ -38,7 +38,7 @@ function drawReplay(data, source) {
     el('changes').textContent = p.shifted_answers+' / '+data.answers
     el('cost').textContent = '≤ '+Number(p.wait_upper_ms).toLocaleString('en-US')+' ms'
     const fmt = v => Number(v).toLocaleString('en-US')
-    el('timeoutCost').textContent = i ? '若等满再超时：'+p.timed_out_candidates+' 条 × '+fmt(p.budget_ms)+' ms，计入后合计约 '+fmt(p.modeled_total_ms)+' ms' : '基线：不增加等待时间'
+    el('timeoutCost').textContent = i ? '总推进时长 '+fmt(p.modeled_total_ms)+' ms（其中超时已耗 '+fmt(p.timeout_cost_ms)+' ms，子集不重复叠加；预算耗尽 '+(p.budget_exhausted_count ?? 0)+' / 下一轮中断 '+(p.next_turn_interrupted_count ?? 0)+' / 交付齐备 '+(p.delivered_complete_count ?? 0)+' / 不可模拟 '+(p.unsimulatable_count ?? 0)+'）' : '基线：不增加等待时间'
     el('remaining').textContent = p.p0+' 项'
     el('policyNote').textContent = !i ? '原始数据保持不变。选择其他预算进行对照（语义：partial_delivery）。' :
       p.late_edges ? '仍有迟交引用。部分先到结果可被挽回，超预算或不可回放回答保持原样（partial_delivery）。' :
