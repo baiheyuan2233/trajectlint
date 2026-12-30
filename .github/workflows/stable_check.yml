@@ -73,6 +73,10 @@ jobs:
           node scripts/verify_workbench.mjs
           node scripts/eval_fault_diagnosis.mjs --ci
 
+      - name: Real Chrome CDP workbench regression (Ubuntu & Windows)
+        if: matrix.os == 'ubuntu-latest'
+        run: node scripts/verify_workbench_browser.mjs
+
       - name: Upload offline audit lab
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4

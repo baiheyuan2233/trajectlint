@@ -24,6 +24,7 @@ pub struct TraceRecorder {
   turn_meta : Array[TurnProvenanceMeta]
   unresolved_items : Array[String]
   recorded_call_ids : Array[String]
+  parent_links : Array[(String, String)]
   pending_calls_by_turn : Map[Int32, Array[ToolCall]]
 }
 
@@ -41,6 +42,7 @@ pub fn TraceRecorder::new(
     turn_meta: [],
     unresolved_items: [],
     recorded_call_ids: [],
+    parent_links: [],
     pending_calls_by_turn: Map([]),
   }
 }
@@ -73,14 +75,16 @@ pub fn TraceRecorder::record_user_turn(
 
 ///|
 /// Record a tool invocation belonging to `turn_index`.
-/// `parent_call_id` is mapped deterministically to `parallel_group = "parent:<id>"`
-/// so the exported JSONL stays 100% compliant with strict publishable schema.
+/// `parent_call_id` and `parallel_group` are kept strictly SEPARATE: sharing a
+/// parent call NEVER grants parallel overlap permission! Explicit `parallel_group`
+/// is required for legitimate overlapping execution.
 /// NEVER fabricates `delivered_at`, `started_at`, or `finished_at`.
 pub fn TraceRecorder::record_tool_call(
   self : TraceRecorder,
   turn_index : Int32,
   call_id : String,
   parent_call_id~ : String = "",
+  parallel_group~ : String = "",
   tool_name : String,
   url~ : String = "",
   status : CallStatus,
@@ -113,13 +117,15 @@ pub fn TraceRecorder::record_tool_call(
     Some(arr) => arr.push(tc)
     None => self.pending_calls_by_turn.set(turn_index, [tc])
   }
-  let pg = if parent_call_id != "" { "parent:" + parent_call_id } else { "" }
+  if parent_call_id != "" {
+    self.parent_links.push((call_id, parent_call_id))
+  }
   self.call_meta.push({
     call_id,
     execution_mode,
     delivered_at,
     retry_of,
-    parallel_group: pg,
+    parallel_group,
   })
   if call_id != "" {
     self.recorded_call_ids.push(call_id)
@@ -206,9 +212,36 @@ pub fn TraceRecorder::audit_strict(
 }
 
 ///|
-/// Run causal dependency graph & root-cause diagnosis directly on the recorded trace.
+/// Export versioned paired metadata JSON (`trajectlint-recorder/v1`) retaining
+/// explicit `parent_call_id` links separately from `parallel_group`.
+pub fn TraceRecorder::to_paired_metadata_json(self : TraceRecorder) -> String {
+  let buf = StringBuilder()
+  buf.write_string("{\"schema\":\"trajectlint-recorder/v1\",\"trace_id\":\"")
+  buf.write_string(escape_json_str(self.trace_id))
+  buf.write_string("\",\"parent_links\":[")
+  for i = 0; i < self.parent_links.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_char(',')
+    }
+    let (child, parent) = self.parent_links[i]
+    buf.write_string("{\"call_id\":\"")
+    buf.write_string(escape_json_str(child))
+    buf.write_string("\",\"parent_call_id\":\"")
+    buf.write_string(escape_json_str(parent))
+    buf.write_string("\"}")
+  }
+  buf.write_string("]}")
+  buf.to_string()
+}
+
+///|
+/// Run causal dependency graph & root-cause diagnosis directly on the recorded
+/// trace, passing explicit `parent_call_id` edges separately from `parallel_group`.
 pub fn TraceRecorder::diagnose_causal(
   self : TraceRecorder,
 ) -> Result[CausalDiagnosisReport, String] {
-  diagnose_causal_jsonl(self.to_publishable_jsonl())
+  diagnose_causal_with_parents_jsonl(
+    self.to_publishable_jsonl(),
+    self.parent_links,
+  )
 }

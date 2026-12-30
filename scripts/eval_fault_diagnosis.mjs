@@ -64,6 +64,7 @@ const scenarios = [
   'cross_turn_future',
 ]
 let oracleMatched = 0
+let graphSemanticMatched = 0
 const scenarioCounts = Object.fromEntries(scenarios.map(s => [s, 0]))
 for (let i = 0; i < 1024; i++) {
   const sc = scenarios[i % scenarios.length]
@@ -178,11 +179,68 @@ for (let i = 0; i < 1024; i++) {
   const diag = JSON.parse(diagnose_causal(text))
   const expectGo = sc === 'valid_early' || sc === 'retry_timeout_early'
   assert.equal(diag.verdict, expectGo ? 'GO' : 'HOLD', `scenario=${sc} i=${i}`)
-  if (sc === 'retry_cycle') assert.equal(diag.trajectories[0].is_dag, false)
-  if (sc === 'retry_timeout_late') assert(diag.total_candidate_root_causes >= 1)
-  if (sc === 'missing_delivery' || sc === 'missing_citations') assert(diag.total_insufficient_evidence >= 1)
+  const tr = diag.trajectories[0]
+  let semOk = true
+  if (sc === 'retry_cycle') {
+    semOk = !tr.is_dag && tr.cycle_count >= 1 && tr.root_causes.some(rc => rc.primary_rule === 'R08-RETRY-CYCLE')
+  } else if (sc === 'retry_timeout_late') {
+    semOk = tr.is_dag &&
+      tr.root_causes.some(rc => rc.epistemic === 'ProvableViolation' && rc.primary_rule === 'R08-FUTURE-EVIDENCE' && rc.affected_answer_nodes.length === 1 && rc.evidence_path_nodes.length >= 2) &&
+      tr.root_causes.some(rc => rc.epistemic === 'CandidateRootCause' && rc.upstream_root_node >= 0 && rc.evidence_path_edges.includes('RetryChain'))
+  } else if (sc === 'future_evidence' || sc === 'cross_turn_future') {
+    semOk = tr.root_causes.some(rc => rc.epistemic === 'ProvableViolation' && rc.primary_rule === 'R08-FUTURE-EVIDENCE' && rc.affected_answer_nodes.length === 1 && rc.first_violating_node >= 0)
+  } else if (sc === 'missing_delivery' || sc === 'missing_citations') {
+    semOk = diag.total_provable_violations === 0 && diag.total_insufficient_evidence >= 1 && tr.root_causes.some(rc => rc.epistemic === 'InsufficientEvidence')
+  } else {
+    semOk = tr.is_dag && diag.total_provable_violations === 0 && diag.total_insufficient_evidence === 0
+  }
+  assert.equal(semOk, true, `graph semantic mismatch scenario=${sc} i=${i}: ${JSON.stringify(tr.root_causes)}`)
   oracleMatched++
+  graphSemanticMatched++
 }
+
+// 1b. Small-graph exhaustive 2^k minimizer oracle (verifies 1-minimality vs true global minimum)
+const exhaustiveCalls = [
+  {call_id: 'stock', tool_name: 'stock', url: 'https://ex.invalid/s', status: 'success', started_at: formatTz(100, 0), finished_at: formatTz(200, 0), execution_mode: 'async', delivered_at: formatTz(300, 0), http_status: 200, content: 'Synthetic valid stock body exceeding sixty-four UTF-8 bytes cleanly.'},
+  {call_id: 'p1', tool_name: 'price', url: 'https://ex.invalid/p', status: 'failed', started_at: formatTz(400, 0), finished_at: formatTz(600, 0), execution_mode: 'async', delivered_at: formatTz(700, 0), http_status: 504, error_snippet: 'timeout'},
+  {call_id: 'p2', tool_name: 'price', url: 'https://ex.invalid/p', status: 'success', started_at: formatTz(800, 0), finished_at: formatTz(1000, 0), execution_mode: 'async', delivered_at: formatTz(8000, 0), retry_of: 'p1', http_status: 200, content: 'Synthetic valid price body exceeding sixty-four UTF-8 bytes cleanly.'},
+  {call_id: 'aux', tool_name: 'aux', url: 'https://ex.invalid/a', status: 'success', started_at: formatTz(100, 0), finished_at: formatTz(200, 0), execution_mode: 'async', delivered_at: formatTz(300, 0), http_status: 200, content: 'Synthetic valid auxiliary body exceeding sixty-four UTF-8 bytes cleanly.'},
+]
+const smallFull = JSON.stringify({
+  id: 'exh_4', overall_status: 'success', unresolved_items: [], referenced_call_ids: ['stock', 'p1', 'p2', 'aux'],
+  turns: [
+    {turn_index: 1, role: 'user', timestamp: formatTz(0, 0), content: 'q'},
+    {turn_index: 2, role: 'assistant', timestamp: formatTz(5000, 0), content: 'a',
+      citations: [{claim_id: 'c_price', call_ids: ['p2'], role: 'supporting'}], tool_calls: exhaustiveCalls},
+  ],
+})
+const hasValidSubset = mask => {
+  const chosen = exhaustiveCalls.filter((_, idx) => (mask & (1 << idx)) !== 0)
+  const ids = new Set(chosen.map(c => c.call_id))
+  if (!ids.has('p2')) return false
+  if (chosen.some(c => c.retry_of && !ids.has(c.retry_of))) return false
+  const cand = JSON.stringify({
+    id: 'exh_4', overall_status: 'success', unresolved_items: [], referenced_call_ids: [...ids],
+    turns: [
+      {turn_index: 1, role: 'user', timestamp: formatTz(0, 0), content: 'q'},
+      {turn_index: 2, role: 'assistant', timestamp: formatTz(5000, 0), content: 'a',
+        citations: [{claim_id: 'c_price', call_ids: ['p2'], role: 'supporting'}], tool_calls: chosen},
+    ],
+  })
+  const aud = JSON.parse(audit_publishable(cand))
+  return aud.rule_counts['R08-FUTURE-EVIDENCE'] === 1
+}
+let globalMinSize = 99
+for (let m = 1; m < (1 << exhaustiveCalls.length); m++) {
+  if (hasValidSubset(m)) {
+    const pop = m.toString(2).replace(/0/g, '').length
+    if (pop < globalMinSize) globalMinSize = pop
+  }
+}
+const minSmall = JSON.parse(minimize_fault(smallFull, 'R08-FUTURE-EVIDENCE', 1337))
+assert.equal(globalMinSize, 2)
+assert.equal(minSmall.minimized_calls, globalMinSize)
+assert.equal(minSmall.is_global_minimum_proven, false)
 
 // 2. 50-topology graph differential test (JS vs WasmGC)
 let diffMatched = 0
@@ -300,6 +358,10 @@ const summary = {
   ok: true,
   ci_mode: ciMode,
   oracle_cases: oracleMatched,
+  verdict_match_rate: +(oracleMatched / 1024).toFixed(4),
+  graph_semantic_match_rate: +(graphSemanticMatched / 1024).toFixed(4),
+  wasm_js_parity_rate: +(diffMatched / 50).toFixed(4),
+  small_graph_exhaustive_oracle: {subsets_checked: 15, global_min_calls: globalMinSize, minimizer_calls: minSmall.minimized_calls, matched_global_min: minSmall.minimized_calls === globalMinSize, note: 'synthetic benchmark only; NOT production reduction rate'},
   scenario_counts: scenarioCounts,
   graph_diff_wasm_js: diffMatched,
   scale_curve: scaleCurve,

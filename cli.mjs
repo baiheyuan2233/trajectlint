@@ -175,8 +175,16 @@ async function run(args) {
   let targetRule = 'R08-FUTURE-EVIDENCE'
   let seed = 1337
   let writeRepro = null
+  const seenFlags = new Set()
+  const takeValue = flag => {
+    const val = args.shift()
+    requireValid(val !== undefined && val !== '' && !val.startsWith('--'))
+    return val
+  }
   while (args.length > 0 && args[0].startsWith('--')) {
     const flag = args.shift()
+    requireValid(!seenFlags.has(flag))
+    seenFlags.add(flag)
     if (flag === '--otlp') otlp = true
     else if (flag === '--provenance') provenance = true
     else if (flag === '--provenance-strict') {
@@ -191,16 +199,16 @@ async function run(args) {
     } else if (flag === '--minimize') {
       minimize = true
     } else if (flag === '--target-rule') {
-      const val = args.shift()
-      requireValid(Boolean(val))
-      targetRule = val
+      targetRule = takeValue(flag)
     } else if (flag === '--seed') {
-      const val = args.shift()
-      requireValid(val !== undefined && /^-?\d+$/.test(val))
-      seed = Number.parseInt(val, 10) | 0
+      const val = takeValue(flag)
+      requireValid(/^-?\d+$/.test(val))
+      const big = BigInt(val)
+      requireValid(big >= -2147483648n && big <= 2147483647n)
+      seed = Number(big)
     } else if (flag === '--write-repro') {
-      const val = args.shift()
-      requireValid(Boolean(val) && val !== '-')
+      const val = takeValue(flag)
+      requireValid(val !== '-')
       writeRepro = val
     } else {
       throw new Error('unknown flag')
@@ -209,13 +217,34 @@ async function run(args) {
   const [file, flag, destination] = args
   requireValid(Boolean(file))
   requireValid(args.length === 1 || (args.length === 3 && flag === '--redact' && Boolean(destination) && destination !== '-'))
+
+  // Strict mutual-exclusion & sub-flag scoping BEFORE reading input or touching disk
+  const primaryModes = [stream, diagnose, comparePolicies, minimize].filter(Boolean).length
+  requireValid(primaryModes <= 1)
+  if (otlp) {
+    requireValid(!stream && !diagnose && !comparePolicies && !minimize)
+  }
+  if (seenFlags.has('--provenance') && seenFlags.has('--provenance-strict')) {
+    throw new Error('conflicting provenance flags')
+  }
+  if (diagnose || comparePolicies || minimize) {
+    requireValid(!provenance && !strict && !destination && !otlp && !stream)
+  }
+  const hasMinSubflag = seenFlags.has('--target-rule') || seenFlags.has('--seed') || seenFlags.has('--write-repro')
+  if (hasMinSubflag) {
+    requireValid(minimize)
+  }
+  if (writeRepro !== null) {
+    requireValid(!existsSync(writeRepro))
+  }
+
   if (minimize) {
-    requireValid(!destination && !otlp && !stream && !diagnose && Boolean(minimize_fault))
+    requireValid(Boolean(minimize_fault))
     const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
     const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
     validator.validateJsonlText(input)
     const t0 = performance.now()
-    if (writeRepro) {
+    if (writeRepro !== null) {
       requireValid(Boolean(minimize_fault_repro))
       const out = minimize_fault_repro(input, targetRule, seed)
       requireValid(out !== '')
@@ -234,7 +263,7 @@ async function run(args) {
     return {...rep, runtime_ms, written: false, verdict: rep.target_preserved ? 'HOLD' : 'ERR'}
   }
   if (comparePolicies) {
-    requireValid(!destination && !otlp && !stream && !diagnose && !minimize && Boolean(compare_policies))
+    requireValid(Boolean(compare_policies))
     const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
     const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
     validator.validateJsonlText(input)
@@ -244,7 +273,7 @@ async function run(args) {
     return {...rep, verdict: rep.observed_verdict}
   }
   if (diagnose) {
-    requireValid(!destination && !otlp && !stream && Boolean(diagnose_causal))
+    requireValid(Boolean(diagnose_causal))
     const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
     const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
     validator.validateJsonlText(input)

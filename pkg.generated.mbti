@@ -617,15 +617,17 @@ pub struct TraceRecorder {
   turn_meta : Array[TurnProvenanceMeta]
   unresolved_items : Array[String]
   recorded_call_ids : Array[String]
+  parent_links : Array[(String, String)]
   pending_calls_by_turn : Map[Int32, Array[ToolCall]]
 }
 pub fn TraceRecorder::audit_strict(Self) -> Result[ProvenanceAuditReport, String]
 pub fn TraceRecorder::diagnose_causal(Self) -> Result[CausalDiagnosisReport, String]
 pub fn TraceRecorder::new(String, overall_status? : String) -> Self
 pub fn TraceRecorder::record_assistant_answer(Self, Int32, String, String, citations? : Array[RecordedCitation]) -> Unit
-pub fn TraceRecorder::record_tool_call(Self, Int32, String, parent_call_id? : String, String, url? : String, CallStatus, started_at? : String, finished_at? : String, execution_mode? : CallExecutionMode, delivered_at? : String, retry_of? : String, http_status? : Int32, content? : String, error_snippet? : String) -> Unit
+pub fn TraceRecorder::record_tool_call(Self, Int32, String, parent_call_id? : String, parallel_group? : String, String, url? : String, CallStatus, started_at? : String, finished_at? : String, execution_mode? : CallExecutionMode, delivered_at? : String, retry_of? : String, http_status? : Int32, content? : String, error_snippet? : String) -> Unit
 pub fn TraceRecorder::record_user_turn(Self, Int32, String, String) -> Unit
 pub fn TraceRecorder::set_overall_status(Self, String) -> Unit
+pub fn TraceRecorder::to_paired_metadata_json(Self) -> String
 pub fn TraceRecorder::to_provenance_trajectory(Self) -> ProvenanceTrajectory
 pub fn TraceRecorder::to_publishable_jsonl(Self) -> String
 
