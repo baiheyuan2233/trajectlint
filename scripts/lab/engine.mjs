@@ -25,6 +25,10 @@ export function createAudit(wasm) {
     replay: text => report(api.replay_wait(encode(text))),
     strict: text => report(api.audit_publishable(encode(text))),
     base: text => report(api.audit(encode(text))),
+    diagnose: text => report(api.diagnose_causal(encode(text))),
+    minimize: (text, rule = 'R08-FUTURE-EVIDENCE', seed = 1337) =>
+      report(api.minimize_fault(encode(text), encode(rule), seed | 0)),
+    comparePolicies: text => report(api.compare_policies(encode(text))),
     // Each reader owns one handle. Keep the BOM for the MoonBit parser.
     async read(blob, progress = () => {}, chunkSize = 65536) {
       if (!blob.size || blob.size > 16 * 1024 * 1024) throw Error('size')
@@ -76,4 +80,59 @@ export function example(at, variant = 'timing', nano = false) {
     ]}
   if (variant === 'email') row.turns[0].content += ' 请邮件回复 sample@trace.invalid'
   return JSON.stringify(row)
+}
+
+// Complex multi-branch synthetic trajectory with timeout -> retry -> late delivery
+// plus `noiseCalls` unrelated background parallel calls for Causal Graph & Minimizer demos.
+export function complexExample(noiseCalls = 40) {
+  const iso = ms => new Date(Date.UTC(2026, 11, 1) + ms).toISOString()
+  const calls = [
+    {
+      call_id: 'stock_1', tool_name: 'stock_lookup', url: 'https://shop.invalid/stock',
+      started_at: iso(500), finished_at: iso(2000), execution_mode: 'async', delivered_at: iso(2500),
+      parallel_group: 'order_g1', status: 'success', http_status: 200,
+      content: 'Synthetic inventory record for item 13 confirming twelve units available in warehouse A.'
+    },
+    {
+      call_id: 'price_try1', tool_name: 'price_lookup', url: 'https://shop.invalid/price',
+      started_at: iso(1000), finished_at: iso(3000), execution_mode: 'async', delivered_at: iso(3200),
+      parallel_group: 'order_g1', status: 'failed', http_status: 504,
+      error_snippet: 'gateway timeout waiting for pricing upstream'
+    },
+    {
+      call_id: 'price_try2', tool_name: 'price_lookup', url: 'https://shop.invalid/price',
+      started_at: iso(3500), finished_at: iso(5000), execution_mode: 'async', delivered_at: iso(8000),
+      retry_of: 'price_try1', status: 'success', http_status: 200,
+      content: 'Synthetic price record for item 13 confirming retail price CNY 89 effective today.'
+    },
+  ]
+  const refs = ['stock_1', 'price_try1', 'price_try2']
+  for (let i = 0; i < noiseCalls; i++) {
+    const id = 'aux_' + i
+    calls.push({
+      call_id: id, tool_name: 'aux_lookup', url: 'https://aux.invalid/item/' + i,
+      started_at: iso(150 + (i % 1200)), finished_at: iso(250 + (i % 1200)),
+      execution_mode: 'async', delivered_at: iso(320 + (i % 1200)),
+      status: 'success', http_status: 200,
+      content: 'Synthetic unrelated background lookup payload number ' + i + ' exceeding minimum byte threshold.'
+    })
+    refs.push(id)
+  }
+  return JSON.stringify({
+    id: 'complex_order_demo',
+    overall_status: 'success',
+    unresolved_items: [],
+    referenced_call_ids: refs,
+    turns: [
+      {turn_index: 1, role: 'user', timestamp: iso(0), content: '13 号商品有货吗？多少钱？（含超时重试与并行噪声）'},
+      {
+        turn_index: 2, role: 'assistant', timestamp: iso(6000), content: '有货，售价 89 元。',
+        citations: [
+          {claim_id: 'in_stock', call_ids: ['stock_1'], role: 'supporting'},
+          {claim_id: 'sale_price', call_ids: ['price_try2'], role: 'supporting'},
+        ],
+        tool_calls: calls,
+      }
+    ]
+  })
 }

@@ -1,0 +1,101 @@
+<section class="panel" id="workbench" aria-label="TrajectLint 五页故障诊断工作台">
+ <div class="row wrap">
+  <div>
+   <div class="eyebrow">AGENT FAULT DIAGNOSIS WORKBENCH · OFFLINE WASMGC</div>
+   <h2>故障诊断、最小复现与反事实策略工作台</h2>
+  </div>
+  <div class="tools" id="wbSamples">
+   <button data-sample="order">当前订单样本</button>
+   <button data-sample="complex">重试超时复杂样本 (43 调用)</button>
+   <button data-sample="stress">千级压力样本 (1,003 调用)</button>
+   <button class="primary" id="wbExport">导出脱敏诊断报告</button>
+  </div>
+ </div>
+ <div class="wb-flow" aria-label="六步评委演示流程">
+  <span class="wb-step">1. 导入轨迹</span><b>→</b>
+  <span class="wb-step">2. 发现异常</span><b>→</b>
+  <span class="wb-step">3. 定位根因</span><b>→</b>
+  <span class="wb-step">4. 最小复现</span><b>→</b>
+  <span class="wb-step">5. 策略对比</span><b>→</b>
+  <span class="wb-step">6. 复验确认</span>
+ </div>
+ <div class="wb-tabs" role="tablist" aria-label="诊断视图">
+  <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
+  <button role="tab" data-tab="timeline" aria-selected="false">Timeline</button>
+  <button role="tab" data-tab="graph" aria-selected="false">Causal Graph</button>
+  <button role="tab" data-tab="minimizer" aria-selected="false">Minimal Reproducer</button>
+  <button role="tab" data-tab="policylab" aria-selected="false">Policy Lab</button>
+ </div>
+
+ <div class="wb-pane" data-pane="overview">
+  <div class="wb-kpis" id="wbKpis"></div>
+  <div class="wb-two">
+   <div class="wb-card"><h3>规则风险分布</h3><div id="wbRules"></div></div>
+   <div class="wb-card"><h3>根因归并列表（点击跳转时间线 / 因果图）</h3><div id="wbRoots"></div></div>
+  </div>
+ </div>
+
+ <div class="wb-pane" data-pane="timeline" hidden>
+  <div class="row wrap wb-toolbar">
+   <strong>并行工具调用与异步交付时间线</strong>
+   <div class="tools">
+    <button id="wbTlZoomOut">缩小 -</button>
+    <span id="wbTlScale" class="num">1.0x</span>
+    <button id="wbTlZoomIn">放大 +</button>
+    <button id="wbTlReset">重置</button>
+   </div>
+  </div>
+  <div class="wb-scroll" id="wbTimelineCanvas"></div>
+  <p class="sub">仅展示匿名坐标与相对毫秒，不回显原始文本、URL 或邮箱。点击 Overview 中的告警可自动高亮对应泳道。</p>
+ </div>
+
+ <div class="wb-pane" data-pane="graph" hidden>
+  <div class="row wrap wb-toolbar">
+   <div class="tools">
+    <label class="wb-check"><input type="checkbox" id="wbAnomalyOnly"> 仅显示异常子图</label>
+    <button id="wbGraphPrev">上一页</button>
+    <span id="wbGraphPage" class="num">1 / 1</span>
+    <button id="wbGraphNext">下一页</button>
+   </div>
+   <div class="tools">
+    <button id="wbGraphZoomOut">缩小 -</button>
+    <button id="wbGraphZoomIn">放大 +</button>
+    <button id="wbGraphReset">重置视图</button>
+   </div>
+  </div>
+  <div class="wb-legend">
+   <span><i class="lg-prov"></i> 可证明违规</span>
+   <span><i class="lg-cand"></i> 候选根因</span>
+   <span><i class="lg-ins"></i> 证据不足</span>
+   <span>— 显式依赖 (Explicit)</span>
+   <span>⋯ 仅时间顺序 (Inferred)</span>
+  </div>
+  <div class="wb-graph-wrap">
+   <svg id="wbGraphSvg" viewBox="0 0 960 400" role="img" aria-label="因果依赖有向图"></svg>
+   <aside id="wbNodeInfo" class="wb-inspector">点击图中节点查看匿名坐标、类型与依赖关系。</aside>
+  </div>
+ </div>
+
+ <div class="wb-pane" data-pane="minimizer" hidden>
+  <div class="row wrap wb-toolbar">
+   <div class="tools">
+    <label>目标规则 <select id="wbTargetRule"><option value="R08-FUTURE-EVIDENCE">R08-FUTURE-EVIDENCE</option><option value="R08-RETRY-CYCLE">R08-RETRY-CYCLE</option><option value="R08-ORPHAN-ANSWER-REF">R08-ORPHAN-ANSWER-REF</option><option value="R08-UNVERIFIABLE-EVIDENCE">R08-UNVERIFIABLE-EVIDENCE</option></select></label>
+    <label>随机种子 <input id="wbSeed" type="number" value="1337" class="wb-num-input"></label>
+   </div>
+   <button class="primary" id="wbRunMin">运行最小复现 (WasmGC)</button>
+  </div>
+  <div id="wbMinResult" class="wb-min-box">点击“运行最小复现”后，纯 MoonBit 引擎将执行反向依赖切片与确定性 ddmin。</div>
+ </div>
+
+ <div class="wb-pane" data-pane="policylab" hidden>
+  <div class="row wrap wb-toolbar">
+   <strong>7 类反事实策略对照与 Pareto 前沿（绝不用模拟 GO 覆盖真实 HOLD）</strong>
+   <button class="primary" id="wbRunPolicy">刷新策略分析</button>
+  </div>
+  <div class="wb-two">
+   <div class="wb-card"><h3>Pareto 前沿（P95 等待延迟 vs 剩余违规）</h3><svg id="wbParetoSvg" viewBox="0 0 460 250" role="img" aria-label="Pareto 前沿散点图"></svg></div>
+   <div class="wb-card"><h3>观测延迟分布</h3><div id="wbPctSummary"></div><p class="sub">绿色边框为可验证 Pareto 最优策略；虚线/灰色策略需要重新执行工具或模型，标记为不可验证。</p></div>
+  </div>
+  <div class="wb-table-wrap"><table id="wbPolicyTable"><thead><tr><th>策略</th><th>认识论状态</th><th>P50</th><th>P95</th><th>P99</th><th>证据覆盖</th><th>暂缓率</th><th>超时成本</th><th>剩余违规</th><th>Pareto</th></tr></thead><tbody></tbody></table></div>
+ </div>
+</section>
