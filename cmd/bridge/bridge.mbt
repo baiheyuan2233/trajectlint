@@ -310,3 +310,12 @@ pub fn minimize_fault_repro(
     Err(_) => ""
   }
 }
+
+///|
+#export_name("compare_policies")
+pub fn compare_policies(input : String) -> String {
+  match @lib.compare_policies_jsonl(input) {
+    Ok(r) => @json.to_json(r).stringify()
+    Err(_) => ""
+  }
+}

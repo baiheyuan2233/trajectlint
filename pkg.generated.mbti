@@ -31,6 +31,8 @@ pub fn check_no_duplicate_json_keys(String) -> Result[Unit, String]
 
 pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
 
+pub fn compare_policies_jsonl(String) -> Result[PolicyComparisonReport, String]
+
 pub fn compute_backward_slice(ProvenanceTrajectory, LogicalTargetBinding) -> ProvenanceTrajectory
 
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
@@ -397,6 +399,43 @@ pub struct MinimizeReproEnvelope {
   safe_to_write : Bool
   reason : String
   redacted_jsonl : String
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct PolicyComparisonReport {
+  rows : Int32
+  answers : Int32
+  total_citations : Int32
+  observed_verdict : String
+  observed_p0 : Int32
+  simulation_only : Bool
+  policies : Array[PolicyMetricRow]
+  pareto_frontier_ids : Array[String]
+  observed_latency_p50_ms : Int64
+  observed_latency_p95_ms : Int64
+  observed_latency_p99_ms : Int64
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct PolicyMetricRow {
+  policy_id : String
+  family : String
+  budget_ms : Int64
+  epistemic_class : String
+  observed_verdict : String
+  projected_verdict : String
+  cannot_override_observed_hold : Bool
+  evidence_coverage_bps : Int32
+  late_evidence : Int32
+  abstention_rate_bps : Int32
+  latency_p50_ms : Int64
+  latency_p95_ms : Int64
+  latency_p99_ms : Int64
+  retry_cost : Int32
+  timeout_cost_ms : Int64
+  residual_violations : Int32
+  unverifiable_count : Int32
+  pareto_optimal : Bool
 }
 
 #derive(Eq, @debug.Debug)

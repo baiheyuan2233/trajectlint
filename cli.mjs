@@ -23,7 +23,7 @@ function resolveBridgeUrl() {
   throw new Error('trajectlint JS bridge not found')
 }
 
-let bridge, audit, audit_provenance, audit_publishable, diagnose_causal, minimize_fault, minimize_fault_repro, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
+let bridge, audit, audit_provenance, audit_publishable, diagnose_causal, minimize_fault, minimize_fault_repro, compare_policies, redact, stream_abort, stream_begin, stream_begin_publishable, stream_feed, stream_finish, stream_begin_base
 let validator
 
 function time(ns) {
@@ -170,6 +170,7 @@ async function run(args) {
   let strict = false
   let stream = false
   let diagnose = false
+  let comparePolicies = false
   let minimize = false
   let targetRule = 'R08-FUTURE-EVIDENCE'
   let seed = 1337
@@ -185,6 +186,8 @@ async function run(args) {
       stream = true
     } else if (flag === '--diagnose') {
       diagnose = true
+    } else if (flag === '--compare-policies') {
+      comparePolicies = true
     } else if (flag === '--minimize') {
       minimize = true
     } else if (flag === '--target-rule') {
@@ -229,6 +232,16 @@ async function run(args) {
     const rep = JSON.parse(out)
     const runtime_ms = Math.round(performance.now() - t0)
     return {...rep, runtime_ms, written: false, verdict: rep.target_preserved ? 'HOLD' : 'ERR'}
+  }
+  if (comparePolicies) {
+    requireValid(!destination && !otlp && !stream && !diagnose && !minimize && Boolean(compare_policies))
+    const raw = new TextDecoder('utf-8', {fatal: true}).decode(readFileSync(file === '-' ? 0 : file))
+    const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
+    validator.validateJsonlText(input)
+    const out = compare_policies(input)
+    requireValid(out !== '')
+    const rep = JSON.parse(out)
+    return {...rep, verdict: rep.observed_verdict}
   }
   if (diagnose) {
     requireValid(!destination && !otlp && !stream && Boolean(diagnose_causal))
@@ -277,6 +290,7 @@ try {
   diagnose_causal = typeof bridge.diagnose_causal === 'function' ? bridge.diagnose_causal : null
   minimize_fault = typeof bridge.minimize_fault === 'function' ? bridge.minimize_fault : null
   minimize_fault_repro = typeof bridge.minimize_fault_repro === 'function' ? bridge.minimize_fault_repro : null
+  compare_policies = typeof bridge.compare_policies === 'function' ? bridge.compare_policies : null
   stream_begin_publishable = typeof bridge.stream_begin_publishable === 'function' ? bridge.stream_begin_publishable : null
   stream_begin_base = typeof bridge.stream_begin_base === 'function' ? bridge.stream_begin_base : null
   validator = createTrajectlintValidator(redact)

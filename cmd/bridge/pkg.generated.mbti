@@ -26,6 +26,8 @@ pub fn b2_scan_dup_ids(String) -> String
 
 pub fn b2_stream_begin(String, Bool) -> Int32
 
+pub fn compare_policies(String) -> String
+
 pub fn diagnose_causal(String) -> String
 
 pub fn minimize_fault(String, String, Int32) -> String

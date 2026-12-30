@@ -56,3 +56,54 @@ test "replay: invalid input produces fixed errors" {
     @trajectlint.replay_wait_jsonl("{\"private_marker\":42}") is Err("invalid"),
   )
 }
+
+///|
+test "compare_policies: evaluates all 7 families, pareto frontier, and unverifiable retry" {
+  let r = match @trajectlint.compare_policies_jsonl(replay_example()) {
+    Ok(v) => v
+    Err(e) => fail(e)
+  }
+  assert_eq(r.observed_verdict, "HOLD")
+  assert_true(r.simulation_only)
+  assert_true(!r.pareto_frontier_ids.is_empty())
+  let mut saw_obs = false
+  let mut saw_wait_all = false
+  let mut saw_pct = false
+  let mut saw_abstain = false
+  let mut saw_partial = false
+  let mut saw_retry_unverif = false
+  for p in r.policies {
+    assert_true(p.cannot_override_observed_hold)
+    if p.family == "immediate_answer" && p.epistemic_class == "observed" {
+      saw_obs = true
+    }
+    if p.family == "wait_all_required" {
+      saw_wait_all = true
+    }
+    if p.family == "percentile_budget" {
+      saw_pct = true
+    }
+    if p.family == "abstain_on_timeout" {
+      saw_abstain = true
+    }
+    if p.family == "delay_claim_on_partial" {
+      saw_partial = true
+    }
+    if p.family == "timeout_then_retry" {
+      assert_eq(p.epistemic_class, "unverifiable_requires_rerun")
+      assert_eq(p.projected_verdict, "HOLD")
+      assert_false(p.pareto_optimal)
+      saw_retry_unverif = true
+    }
+  }
+  assert_true(
+    saw_obs &&
+    saw_wait_all &&
+    saw_pct &&
+    saw_abstain &&
+    saw_partial &&
+    saw_retry_unverif,
+  )
+  // Zero raw marker echo
+  assert_false(@json.to_json(r).stringify().contains("private_marker"))
+}
