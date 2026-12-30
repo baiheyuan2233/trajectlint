@@ -134,6 +134,8 @@ jobs:
           node scripts/verify_scale_curve_gate.mjs
           node examples/consumer_ci/run_ci_check.mjs
           node scripts/verify_standalone_mbt_consumer.mjs
+          node scripts/verify_native_producer_consumer.mjs
+          node scripts/verify_readme_examples.mjs
           node scripts/demo_60s_real_world.mjs
           node scripts/demo_controlled_comparison.mjs
 

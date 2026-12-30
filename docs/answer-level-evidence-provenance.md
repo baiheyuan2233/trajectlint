@@ -266,9 +266,30 @@ pub(all) struct ProvenanceConfig {
 ### 5.6 剩余已知限制
 
 - 仅验证**调用存在性、可用时间、执行模式与重试恢复链**，不验证语义支持关系或事实真伪。
-- `parse_provenance_trajectory_json` 目前会二次调用 `@json.parse`（一次经 `parse_trajectory_json`，一次提取增量字段），解析仍为 $O(N)$ 但存在约 2× 常数开销，后续可合并为单次 AST 解析。
+- `publish.mbt` 已通过 `is_clean_identifier`（单次扫描等价于 `redact_sensitive == s && !has_uncertain_redaction`）与 `parse_provenance_from_json_obj` 消除严格发布入口的二次 `@json.parse` 与二次重复键扫描；低层 `parse_provenance_trajectory_json` 仍保留原有兼容路径。
 - 未实现跨轨迹（跨会话）异步回调引用校验。
-- Native Windows MinGW 运行时报错仍未验证。
+- Native Windows 运行时因本机未安装 MSVC 仍未本地验证（Linux Native 已由 CI `native-ubuntu` 覆盖）。
+
+### 5.7 响应 `review-264c919`：截断前 `rule_counts`、精确 Oracle、`publishable` vs `compat` 基准与严格契约收口
+
+- **截断前 `rule_counts`（Full / B1 / B2 完全一致）**：`ProvenanceStreamSession` 在 `max_findings` 截断**前**按规则 ID 累计 `rule_counts`（并在回溯撤销时按精确规则 ID 递减），`render_provenance_json` 输出排序后的 `"rule_counts":{...}`。`scripts/bench_scale_curve.mjs` 的 `dup_call_p0` 现分别输出 `{observed_total, returned, truncated, expected}`。
+- **精确唯一 ID 与 `dup_call_p0` Oracle 核验（默认写入 `_build/bench/`）**：
+  - `light 50k 5%`：`unique_ids_expected = 47,505`（旧公式多 15），`dup_call_p0 = {observed_total: 2495, returned: 998, truncated: 1497, expected: 2495}`。
+  - `multi6 10k 5%`：`unique_ids_expected = 59,505`，`dup_call_p0 = {observed_total: 495, returned: 495, truncated: 0, expected: 495}`。
+  - `multi6 10k 20%`：`dup_call_p0 = {observed_total: 1980, returned: 654, truncated: 1326, expected: 1980}`（修复截断后误报 `654`）。
+- **四对平衡基准：`--api publishable` vs `--api compat`（10,000 行 / 60,000 调用 / 28,370,029 B，空闲实测）**：
+
+| API 口径 | A: `full` (ms / KiB) | B: `B1 byte:65536` | C: `B2 b2-stream` | 逐对达标 (`B1` / `B2`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`publishable`（默认推荐）** | `2,035.74` / `507,296` | `1,967.25` (**`-3.36%`**) / `338,140` (**`-33.34%`**) | `2,155.84` (**`+5.90%`**) / `271,250` (**`-46.53%`**) | **`4/4` / `4/4`** |
+| `compat`（低层兼容） | `1,486.43` / `505,586` | `1,386.40` (`-6.73%`) / `299,302` (`-40.80%`) | `1,579.40` (`+6.25%`) / `274,688` (`-45.67%`) | `3/4` / `4/4` |
+
+  *(注：`publishable` 因白名单、全部解码重复键与标识符隐私检查，Full 耗时高于 `compat` 约 +37%，但峰值内存几乎持平；`compat` 中 1 对出现 Full RSS 波动至 `377,504 KiB`。)*
+- **Stage C 严格输入契约（`publish.mbt` + `trajectlint_validate.mjs`）**：
+  - 在浮点解析前按词法精确校验 `turn_index`/`http_status`/`reported_bytes`/`extracted_text_bytes` 为 `[0, 2147483647]` 精确整数（接受 `0`、`1`、`1.0`、`1e0`、`1.50e1`、`2147483647`；拒绝 `1.00000000000000001`、`1.5`、`-1`、`-0`、`2147483648`）；
+  - 拒绝冲突的 `id`/`trajectory_id` 与 `reported_bytes`/`extracted_text_bytes`（相等允许）；
+  - 拒绝非 `assistant` 轮次携带非空 `citations` 或 `cited_call_ids`（空 `[]` 允许）；
+  - 保留 `verified_citations` 按原始引用边计数（如 `["call_1","call_1"]` 计 4 边，不等同去重唯一证据 ID），并在 README 显式说明。
 
 ---
 

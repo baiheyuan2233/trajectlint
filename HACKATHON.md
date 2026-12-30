@@ -78,6 +78,12 @@ node review/new-13.mjs
 node review/followup-13.mjs
 ```
 
+## 6. 当前发布候选状态快照（`review-264c919` 轮次收口）
+
+- **已实测**：`moon test` 75/75（6 组 WASM/JS 目标，Linux Native 由 CI 覆盖）、`verify_publishable_api` 27/27、`verify_native_producer_consumer` 6/6（自建示例，`independent_third_party_adoption: 0`，`js` & `wasm-gc`）、`verify_readme_examples` 5/5、`verify_openhands_review` 35/35（精确 `BigInt` 超几何 95% CI，12,300 个区间 `0` 边界差异）、`verify_acceptance_generator` 18/18（`docs/acceptance-plan.json` v3.0，**21** 项必需套件）、`verify_scale_curve_gate` 7/7 + 4 Oracle、`node scripts/run_release_candidate.mjs` 与 `node scripts/release_rehearsal.mjs` 离线演练。
+- **未运行 / 未完成**：`moon publish` 与注册表无 `moon.work` 干净安装冒烟（`registry_install: "not_run"`）、Windows Native（无 MSVC）、OpenHands 人工双审（`128` 命中 + `120` v1 + `120` v2 全部空白，`confirmed_n=0`、`formal_precision=null`、`formal_fn_rate=null`、`recall=null`）。
+- **外部采用边界**：独立第三方维护者采用数仍为 **`0`**；赛事申报书由参赛者本人独立撰写。
+
 ## 6. 复核记录格式
 
 每次记录候选 SHA、包版本、核对日期、当期规则链接。按「阶段 / 条款 / 状态 / 证据位置 / 缺口与处理人」逐项填写。报名与验收日期以当期公告为准，不套用章程 §8 的旧月份。新通知明确变更时记录日期、链接和受影响条款，未确认的冲突保持待核验。

@@ -290,53 +290,88 @@ export function evaluateReviewCsv(csvText, expectedDigest = null, meta = {}) {
   }
 }
 
-// Log-factorial cache for exact hypergeometric finite-population bounds (zero normal approx).
-const logFactCache = [0]
-function logFact(n) {
-  while (logFactCache.length <= n) {
-    const k = logFactCache.length
-    logFactCache.push(logFactCache[k - 1] + Math.log(k))
+// Exact BigInt hypergeometric finite-population bounds (zero floating-point rounding drift,
+// zero normal approximation). Uses exact binomial recurrence and strict rational comparison
+// `tailNum * tailDen > denom * alphaNum` so tie boundaries match mathematical definition.
+function bigComb(n, k) {
+  if (k < 0 || k > n) return 0n
+  let kk = k
+  if (kk > n - kk) kk = n - kk
+  let res = 1n
+  for (let i = 1; i <= kk; i++) {
+    res = (res * BigInt(n - kk + i)) / BigInt(i)
   }
-  return logFactCache[n]
+  return res
 }
-function logChoose(n, k) {
-  if (k < 0 || k > n) return -Infinity
-  return logFact(n) - logFact(k) - logFact(n - k)
-}
-function hypergeomTailUpper(N, K, n, xObs) {
-  // P(X >= xObs | N, K, n)
-  const denom = logChoose(N, n)
+
+function hypergeomTailUpperNum(N, K, n, xObs) {
+  // Exact numerator sum_{j=lo}^{hi} C(K, j) * C(N-K, n-j) for P(X >= xObs | N, K, n)
+  const lo = Math.max(xObs, 0, n - (N - K))
   const hi = Math.min(n, K)
-  let sum = 0
-  for (let x = Math.max(xObs, 0, n - (N - K)); x <= hi; x++) {
-    sum += Math.exp(logChoose(K, x) + logChoose(N - K, n - x) - denom)
-  }
-  return sum
-}
-function hypergeomTailLower(N, K, n, xObs) {
-  // P(X <= xObs | N, K, n)
-  const denom = logChoose(N, n)
-  const lo = Math.max(0, n - (N - K))
-  let sum = 0
-  for (let x = lo; x <= Math.min(xObs, n, K); x++) {
-    sum += Math.exp(logChoose(K, x) + logChoose(N - K, n - x) - denom)
+  if (lo > hi) return 0n
+  let term = bigComb(K, lo) * bigComb(N - K, n - lo)
+  let sum = term
+  for (let j = lo; j < hi; j++) {
+    term = (term * BigInt(K - j) * BigInt(n - j)) / (BigInt(j + 1) * BigInt(N - K - n + j + 1))
+    sum += term
   }
   return sum
 }
 
-export function exactHypergeomBounds(N, n, xObs, alphaTwoSided) {
-  // Exact two-sided Clopper-Pearson-style inversion of hypergeometric distribution for K in [xObs, xObs + N - n].
+function hypergeomTailLowerNum(N, K, n, xObs) {
+  // Exact numerator sum_{j=lo}^{hi} C(K, j) * C(N-K, n-j) for P(X <= xObs | N, K, n)
+  const lo = Math.max(0, n - (N - K))
+  const hi = Math.min(xObs, n, K)
+  if (lo > hi) return 0n
+  let term = bigComb(K, lo) * bigComb(N - K, n - lo)
+  let sum = term
+  for (let j = lo; j < hi; j++) {
+    term = (term * BigInt(K - j) * BigInt(n - j)) / (BigInt(j + 1) * BigInt(N - K - n + j + 1))
+    sum += term
+  }
+  return sum
+}
+
+function parseAlphaRational(alphaTwoSided) {
+  // Prefer exact 1/(20*H) when caller passed 0.05 or 0.05/H; otherwise exact decimal string -> BigInt ratio.
+  const hCand = Math.round(0.05 / alphaTwoSided)
+  if (Number.isInteger(hCand) && hCand >= 1 && hCand <= 1000000 && Math.abs(alphaTwoSided - 0.05 / hCand) <= 1e-15) {
+    return [1n, 20n * BigInt(hCand)]
+  }
+  const s = alphaTwoSided.toString()
+  if (s.includes('e') || s.includes('E')) {
+    const [m, eStr] = s.split(/[eE]/)
+    const e = Number(eStr)
+    const dot = m.indexOf('.')
+    const fracLen = dot === -1 ? 0 : m.length - dot - 1
+    const digits = m.replace('.', '')
+    const netExp = e - fracLen
+    if (netExp >= 0) return [BigInt(digits) * (10n ** BigInt(netExp)), 1n]
+    return [BigInt(digits), 10n ** BigInt(-netExp)]
+  }
+  const dot = s.indexOf('.')
+  if (dot === -1) return [BigInt(s), 1n]
+  const fracLen = s.length - dot - 1
+  return [BigInt(s.replace('.', '')), 10n ** BigInt(fracLen)]
+}
+
+export function exactHypergeomBoundsRational(N, n, xObs, alphaNum, alphaDen) {
+  // Exact two-sided Clopper-Pearson-style inversion using strict rational comparison:
+  //   P(X >= xObs | N, K, n) > alphaNum / (2 * alphaDen)
+  //   P(X <= xObs | N, K, n) > alphaNum / (2 * alphaDen)
   if (n >= N) return [xObs, xObs]
   const kMin = xObs
   const kMax = xObs + (N - n)
-  const tail = alphaTwoSided / 2
+  const denom = bigComb(N, n)
+  const tailDen = 2n * alphaDen
+  const rhs = denom * alphaNum
 
   let L = kMin
   if (xObs > 0) {
     let lo = kMin, hi = kMax
     while (lo < hi) {
       const mid = (lo + hi) >> 1
-      if (hypergeomTailUpper(N, mid, n, xObs) > tail) hi = mid
+      if (hypergeomTailUpperNum(N, mid, n, xObs) * tailDen > rhs) hi = mid
       else lo = mid + 1
     }
     L = lo
@@ -346,12 +381,17 @@ export function exactHypergeomBounds(N, n, xObs, alphaTwoSided) {
     let lo = kMin, hi = kMax
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1
-      if (hypergeomTailLower(N, mid, n, xObs) > tail) lo = mid
+      if (hypergeomTailLowerNum(N, mid, n, xObs) * tailDen > rhs) lo = mid
       else hi = mid - 1
     }
     U = lo
   }
   return [L, U]
+}
+
+export function exactHypergeomBounds(N, n, xObs, alphaTwoSided) {
+  const [alphaNum, alphaDen] = parseAlphaRational(alphaTwoSided)
+  return exactHypergeomBoundsRational(N, n, xObs, alphaNum, alphaDen)
 }
 
 const NEG_ALLOWED = new Set(['', 'CLEAN', 'FN_LEAK', 'MIXED', 'UNCLEAR', 'OUT_OF_SCOPE'])
@@ -543,9 +583,9 @@ export function evaluateNegativeSampleCsv(csvText, meta = {}) {
       ci95 = [unchangedLeakRate, unchangedLeakRate]
       ciMethod = 'exact_census'
     } else {
-      const alphaH = 0.05 / H
+      const alphaDen = 20n * BigInt(H)
       for (const st of byStratum.values()) {
-        const [lh, uh] = exactHypergeomBounds(st.stratum_n, st.clean + st.fn_leak, st.fn_leak, alphaH)
+        const [lh, uh] = exactHypergeomBoundsRational(st.stratum_n, st.clean + st.fn_leak, st.fn_leak, 1n, alphaDen)
         ciLowSum += lh
         ciHighSum += uh
       }

@@ -202,6 +202,19 @@ for (let K1 = 0; K1 <= N1; K1++) {
 }
 assert(minCov >= 0.95 - 1e-12, `Bonferroni hypergeometric coverage below 95%: ${minCov}`)
 
+// Exact rational tie-boundary cases identified by independent review (strict tail > alpha/2):
+// (40,1,0) -> [0,38], (40,1,1) -> [2,40], (40,39,0) -> [0,0], (40,39,39) -> [40,40]
+const tieCases = [
+  [40, 1, 0, [0, 38]],
+  [40, 1, 1, [2, 40]],
+  [40, 39, 0, [0, 0]],
+  [40, 39, 39, [40, 40]],
+]
+for (const [N, n, x, exp] of tieCases) {
+  const got = exactHypergeomBounds(N, n, x, 0.05)
+  assert(got[0] === exp[0] && got[1] === exp[1], `tie case (${N},${n},${x}) expected ${JSON.stringify(exp)}, got ${JSON.stringify(got)}`)
+}
+
 // v2 aggregate viewer check (0..31 = 60 items, zero raw text)
 const negV2Prev = spawnSync('python', ['scripts/openhands_local_review.py', '--window', '0..31', '--sheet', 'docs/openhands-negative-sample-v2-120.csv'], {encoding: 'utf8'})
 assert(negV2Prev.status === 0 && JSON.parse(negV2Prev.stdout).total_items === 60, `v2 aggregate viewer failed: ${negV2Prev.stdout}`)
@@ -209,7 +222,7 @@ assert(negV2Prev.status === 0 && JSON.parse(negV2Prev.stdout).total_items === 60
 console.log(JSON.stringify({
   ok: true,
   synthetic: true,
-  checks_passed: 31,
+  checks_passed: 35,
   blank_0_31: 61,
   blank_32_63: 67,
   total_review_items: 128,

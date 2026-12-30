@@ -38,7 +38,7 @@
       "cmd": ["node", "scripts/verify_publishable_api.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"cases_passed": 13}}
+      "required_counts": {"min_fields": {"cases_passed": 27}}
     },
     {
       "id": "verify_parity_mjs",
@@ -94,7 +94,7 @@
       "cmd": ["node", "scripts/verify_openhands_review.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"checks_passed": 31, "total_review_items": 128, "negative_v2_items": 120}}
+      "required_counts": {"min_fields": {"checks_passed": 35, "total_review_items": 128, "negative_v2_items": 120}}
     },
     {
       "id": "verify_cli_bundle_mjs",
@@ -111,18 +111,32 @@
       "required_counts": {"min_fields": {"cases_verified": 9}}
     },
     {
+      "id": "verify_native_producer_consumer_mjs",
+      "cmd": ["node", "scripts/verify_native_producer_consumer.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"scenarios_verified": 6}, "exact_fields": {"independent_third_party_adoption": 0}}
+    },
+    {
+      "id": "verify_readme_examples_mjs",
+      "cmd": ["node", "scripts/verify_readme_examples.mjs"],
+      "cwd": ".",
+      "parser": "json_ok_last_line",
+      "required_counts": {"min_fields": {"checks_passed": 5}}
+    },
+    {
       "id": "verify_scale_curve_gate_mjs",
       "cmd": ["node", "scripts/verify_scale_curve_gate.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"checks_passed": 7}}
+      "required_counts": {"min_fields": {"checks_passed": 7, "oracle_checks": 4}}
     },
     {
       "id": "verify_acceptance_generator_mjs",
       "cmd": ["node", "scripts/verify_acceptance_generator.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"checks_passed": 16}}
+      "required_counts": {"min_fields": {"checks_passed": 18}}
     },
     {
       "id": "integration_moon_trace_js",
