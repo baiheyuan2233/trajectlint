@@ -9,21 +9,21 @@
       "cmd": ["moon", "test", "--target", "js"],
       "cwd": ".",
       "parser": "moon_test",
-      "required_counts": {"min_total": 1}
+      "required_counts": {"min_total": 75}
     },
     {
       "id": "moon_test_wasm_gc",
       "cmd": ["moon", "test", "--target", "wasm-gc"],
       "cwd": ".",
       "parser": "moon_test",
-      "required_counts": {"min_total": 1}
+      "required_counts": {"min_total": 75}
     },
     {
       "id": "cli_test_mjs",
       "cmd": ["node", "--test", "cli.test.mjs"],
       "cwd": ".",
       "parser": "node_test",
-      "required_counts": {"min_passed": 1, "max_skipped": 0, "max_cancelled": 0}
+      "required_counts": {"min_passed": 11, "max_skipped": 0, "max_cancelled": 0}
     },
     {
       "id": "verify_external_mjs",
@@ -150,35 +150,49 @@
       "cmd": ["node", "scripts/verify_worker_isolation.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"checks": 1280}, "exact_fields": {"errorCount": 0, "echoes": 0}}
+      "required_counts": {
+        "min_fields": {"workers": 4, "rounds_per_worker": 20, "checks": 1280},
+        "exact_fields": {"errorCount": 0, "echoes": 0, "shared_handle_safety_claimed": false},
+        "worker_product_check": {"cases_per_round": 8, "modes": 2}
+      }
     },
     {
       "id": "verify_evidence_index_mjs",
       "cmd": ["node", "scripts/verify_evidence_index.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"min_fields": {"negative_self_tests_passed": 5}, "exact_fields": {"confirmed_n": 0, "independent_third_party_adoption": 0}}
+      "required_counts": {"min_fields": {"negative_self_tests_passed": 8}, "exact_fields": {"confirmed_n": 0, "independent_third_party_adoption": 0}}
     },
     {
       "id": "demo_live_async_producer_mjs",
       "cmd": ["node", "scripts/demo_live_async_producer.mjs"],
       "cwd": ".",
       "parser": "json_ok_last_line",
-      "required_counts": {"exact_fields": {"independent_third_party_adoption": 0}}
+      "required_counts": {
+        "exact_fields": {"independent_third_party_adoption": 0, "overlap_verified": true},
+        "exact_nested": {
+          "late_delivery.base_cli": "0/GO",
+          "late_delivery.strict_cli": "1/HOLD",
+          "late_delivery.rule": "R08-FUTURE-EVIDENCE",
+          "adjusted_schedule.strict_cli": "0/GO",
+          "duplicate_call_ids.exit": 2,
+          "duplicate_call_ids.echo": false
+        }
+      }
     },
     {
       "id": "integration_moon_trace_js",
       "cmd": ["moon", "test", "--target", "js"],
       "cwd": "integration/moon_trace",
       "parser": "moon_test",
-      "required_counts": {"min_total": 1}
+      "required_counts": {"min_total": 84}
     },
     {
       "id": "integration_openhands_js",
       "cmd": ["moon", "test", "--target", "js"],
       "cwd": "integration/openhands",
       "parser": "moon_test",
-      "required_counts": {"min_total": 1}
+      "required_counts": {"min_total": 84}
     }
   ],
   "ci_coverage_mapping": {

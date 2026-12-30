@@ -16,12 +16,24 @@ const runId = 'test-run-1'
 const tmp = mkdtempSync(join(tmpdir(), 'tl-acc-gen-'))
 
 function goodCountsFor(s) {
-  if (s.parser === 'moon_test') return {total: 10, passed: 10, failed: 0}
+  if (s.parser === 'moon_test') {
+    const n = s.required_counts?.min_total ?? 75
+    return {total: n, passed: n, failed: 0}
+  }
   if (s.parser === 'node_test') return {passed: 11, failed: 0, skipped: 0, cancelled: 0}
   if (s.parser === 'verify_external') return {ok: true, total_checks: 13, failed_checks: 0, review_rows: 108, residual_count: 0, echo_count: 0, unexpected_fails: 0}
   const obj = {ok: true}
   for (const [k, v] of Object.entries(s.required_counts?.min_fields ?? {})) obj[k] = v
   for (const [k, v] of Object.entries(s.required_counts?.exact_fields ?? {})) obj[k] = v
+  for (const [dotPath, v] of Object.entries(s.required_counts?.exact_nested ?? {})) {
+    const parts = dotPath.split('.')
+    let cur = obj
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {}
+      cur = cur[parts[i]]
+    }
+    cur[parts[parts.length - 1]] = v
+  }
   return obj
 }
 
@@ -197,6 +209,26 @@ try {
   const rWin = invoke(d16, outWin, ['--allow-dirty'])
   await new Promise(r => pCancel.on('close', r))
   check(rWin.status === 0 && rWin.manifest.summary.checks_ok === true && !existsSync(outCancel + '.tmp'), 'concurrent_cancel_isolated')
+
+  // 21. Stage C (review-1987b75/counts.py): strict non-negative safe ints, min_total, archive size,
+  //     worker product math, and nested demo assertions
+  const d21f = join(tmp, 'cfrac'); seedAll(d21f, s => s.id === 'moon_test_js' ? {counts: {total: 75.5, passed: 75.5, failed: 0}} : null)
+  check(invoke(d21f, join(tmp, 'o21f.json'), ['--allow-dirty']).status === 1, 'counts_fraction')
+  const d21o = join(tmp, 'cone'); seedAll(d21o, s => s.id === 'moon_test_js' ? {counts: {total: 1, passed: 1, failed: 0}} : null)
+  check(invoke(d21o, join(tmp, 'o21o.json'), ['--allow-dirty']).status === 1, 'counts_one')
+  const d21n = join(tmp, 'cneg'); seedAll(d21n, s => s.id === 'cli_test_mjs' ? {counts: {passed: 11, failed: 0, skipped: -1, cancelled: 0}} : null)
+  check(invoke(d21n, join(tmp, 'o21n.json'), ['--allow-dirty']).status === 1, 'counts_negative')
+  const d21cd = join(tmp, 'ccdemo'); seedAll(d21cd, s => s.id === 'demo_live_async_producer_mjs' ? {counts: {...goodCountsFor(s), late_delivery: {strict_cli: '0/GO'}, duplicate_call_ids: {exit: 0, echo: true}}} : null)
+  check(invoke(d21cd, join(tmp, 'o21cd.json'), ['--allow-dirty']).status === 1, 'counts_contradictory_demo')
+  const d21nd = join(tmp, 'cndemo'); seedAll(d21nd, s => s.id === 'demo_live_async_producer_mjs' ? {counts: {ok: true, independent_third_party_adoption: 0}} : null)
+  check(invoke(d21nd, join(tmp, 'o21nd.json'), ['--allow-dirty']).status === 1, 'counts_no_demo')
+  const d21w = join(tmp, 'cw'); seedAll(d21w, s => s.id === 'verify_worker_isolation_mjs' ? {counts: {...goodCountsFor(s), workers: 0, rounds_per_worker: 0}} : null)
+  check(invoke(d21w, join(tmp, 'o21w.json'), ['--allow-dirty']).status === 1, 'counts_worker_zero')
+  const d21wp = join(tmp, 'cwp'); seedAll(d21wp, s => s.id === 'verify_worker_isolation_mjs' ? {counts: {...goodCountsFor(s), checks: 1281}} : null)
+  check(invoke(d21wp, join(tmp, 'o21wp.json'), ['--allow-dirty']).status === 1, 'counts_worker_product')
+  const d21ws = join(tmp, 'cws'); seedAll(d21ws, s => s.id === 'moon_test_js' ? {archives: {mooncakes_library_zip: {size_bytes: 100, sha256: '0'.repeat(64)}, standalone_cli_zip: {size_bytes: 1, sha256: '0'.repeat(64)}}} : null)
+  const r21ws = invoke(d21ws, join(tmp, 'o21ws.json'), ['--allow-dirty', '--require-archives'])
+  check(r21ws.status === 1 && r21ws.manifest.summary.archives_ok === false, 'counts_wrong_size')
 
   console.log(JSON.stringify({ok: true, checks_passed: passed, required_suites: plan.required_suites.length}))
 } finally {

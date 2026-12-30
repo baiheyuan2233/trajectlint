@@ -177,12 +177,27 @@ function parseSuiteOutput(parser, stdout) {
   return {ok: false, reason: `unknown_parser:${parser}`, counts: null, observedExceptions: []}
 }
 
+function isNonnegSafeInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+}
+function isPosSafeInt(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+}
+function getNested(obj, dotPath) {
+  let cur = obj
+  for (const part of dotPath.split('.')) {
+    if (cur === null || cur === undefined || typeof cur !== 'object' || !(part in cur)) return undefined
+    cur = cur[part]
+  }
+  return cur
+}
+
 function validateCountsAgainstPlan(suite, rec) {
   const c = rec.counts
   if (!c || typeof c !== 'object') return {ok: false, reason: 'missing_counts'}
   const rules = suite.required_counts ?? {}
   if (suite.parser === 'moon_test') {
-    if (typeof c.total !== 'number' || typeof c.passed !== 'number' || typeof c.failed !== 'number') {
+    if (!isNonnegSafeInt(c.total) || !isNonnegSafeInt(c.passed) || !isNonnegSafeInt(c.failed)) {
       return {ok: false, reason: 'invalid_moon_test_counts'}
     }
     if (c.total <= 0 || c.total < (rules.min_total ?? 1)) return {ok: false, reason: 'moon_test_total_below_min'}
@@ -192,7 +207,7 @@ function validateCountsAgainstPlan(suite, rec) {
   }
   if (suite.parser === 'node_test') {
     for (const k of ['passed', 'failed', 'skipped', 'cancelled']) {
-      if (typeof c[k] !== 'number') return {ok: false, reason: `missing_node_counter:${k}`}
+      if (!isNonnegSafeInt(c[k])) return {ok: false, reason: `missing_or_invalid_node_counter:${k}`}
     }
     if (c.passed < (rules.min_passed ?? 1)) return {ok: false, reason: 'node_test_passed_below_min'}
     if (c.failed !== 0) return {ok: false, reason: 'node_test_has_failures'}
@@ -202,7 +217,7 @@ function validateCountsAgainstPlan(suite, rec) {
   }
   if (suite.parser === 'verify_external') {
     for (const k of ['total_checks', 'failed_checks', 'review_rows', 'residual_count', 'echo_count', 'unexpected_fails']) {
-      if (typeof c[k] !== 'number') return {ok: false, reason: `missing_verify_external_field:${k}`}
+      if (!isNonnegSafeInt(c[k])) return {ok: false, reason: `missing_or_invalid_verify_external_field:${k}`}
     }
     if (c.ok !== true) return {ok: false, reason: 'verify_external_ok_false'}
     if (c.total_checks < (rules.min_total_checks ?? 1)) return {ok: false, reason: 'verify_external_checks_below_min'}
@@ -222,16 +237,39 @@ function validateCountsAgainstPlan(suite, rec) {
     if (c.ok !== true) return {ok: false, reason: 'json_ok_false'}
     if (rules.min_fields) {
       for (const [k, minV] of Object.entries(rules.min_fields)) {
-        if (typeof c[k] !== 'number' || c[k] < minV) {
+        if (!isNonnegSafeInt(c[k]) || c[k] < minV) {
           return {ok: false, reason: `missing_or_low_count:${k}`}
         }
       }
     }
     if (rules.exact_fields) {
       for (const [k, expV] of Object.entries(rules.exact_fields)) {
+        if (typeof expV === 'number' && !isNonnegSafeInt(c[k])) {
+          return {ok: false, reason: `invalid_int_field:${k}`}
+        }
         if (c[k] !== expV) {
           return {ok: false, reason: `count_mismatch:${k}`}
         }
+      }
+    }
+    if (rules.exact_nested) {
+      for (const [dotPath, expV] of Object.entries(rules.exact_nested)) {
+        const got = getNested(c, dotPath)
+        if (typeof expV === 'number' && !isNonnegSafeInt(got)) {
+          return {ok: false, reason: `invalid_nested_int:${dotPath}`}
+        }
+        if (got !== expV) {
+          return {ok: false, reason: `nested_mismatch:${dotPath}`}
+        }
+      }
+    }
+    if (rules.worker_product_check) {
+      const {cases_per_round, modes} = rules.worker_product_check
+      if (!isPosSafeInt(c.workers) || !isPosSafeInt(c.rounds_per_worker) || !isPosSafeInt(c.checks)) {
+        return {ok: false, reason: 'invalid_worker_dimensions'}
+      }
+      if (c.checks !== c.workers * c.rounds_per_worker * cases_per_round * modes) {
+        return {ok: false, reason: 'worker_product_mismatch'}
       }
     }
     return {ok: true, isException: false}
@@ -398,17 +436,24 @@ for (const suite of plan.required_suites) {
   else if (rec.run_id !== runIdSeen) { fail('mismatched_run_id'); continue }
   if (rec.git_dirty === true) anyDirty = true
 
-  // Always check archive consistency so missing/mismatched archives ALWAYS block release_eligible,
-  // even when --require-archives is omitted in dev mode.
+  // Always check archive SHA-256 AND size_bytes consistency so missing/mismatched archives
+  // ALWAYS block release_eligible, even when --require-archives is omitted in dev mode.
   const recLib = rec.archives?.mooncakes_library_zip?.sha256 ?? null
   const recCli = rec.archives?.standalone_cli_zip?.sha256 ?? null
+  const recLibSize = rec.archives?.mooncakes_library_zip?.size_bytes
+  const recCliSize = rec.archives?.standalone_cli_zip?.size_bytes
   const curLib = archives.mooncakes_library_zip?.sha256 ?? null
   const curCli = archives.standalone_cli_zip?.sha256 ?? null
+  const curLibSize = archives.mooncakes_library_zip?.size_bytes
+  const curCliSize = archives.standalone_cli_zip?.size_bytes
   const archiveConsistent = Boolean(
     rec.archives && typeof rec.archives === 'object' &&
     typeof recLib === 'string' && recLib.length === 64 &&
     typeof recCli === 'string' && recCli.length === 64 &&
-    curLib && curCli && recLib === curLib && recCli === curCli,
+    isPosSafeInt(recLibSize) && isPosSafeInt(recCliSize) &&
+    curLib && curCli &&
+    recLib === curLib && recCli === curCli &&
+    recLibSize === curLibSize && recCliSize === curCliSize,
   )
   if (!archiveConsistent) {
     archivesMismatch = true
