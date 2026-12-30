@@ -37,6 +37,8 @@ pub fn check_no_duplicate_structural_keys(String) -> Result[Unit, String]
 
 pub fn compare_policies_jsonl(String) -> Result[PolicyComparisonReport, String]
 
+pub fn compare_policies_split_jsonl(String, String) -> Result[PolicyComparisonReport, String]
+
 pub fn compute_backward_slice(ProvenanceTrajectory, LogicalTargetBinding) -> ProvenanceTrajectory
 
 pub fn compute_stats(Array[Trajectory]) -> DatasetStats
@@ -174,8 +176,10 @@ pub struct AuditInstant {
   ms : Int64
   tail : String
 }
+pub fn AuditInstant::add_millis(Self, Int64) -> Self
 pub fn AuditInstant::delay_label(Self, Self) -> String
 pub fn AuditInstant::from_millis(Int64) -> Self
+pub fn AuditInstant::to_iso8601_utc(Self) -> String
 pub impl Compare for AuditInstant
 
 #derive(Eq, @debug.Debug)
@@ -374,6 +378,21 @@ pub(all) struct Finding {
   message : String
 }
 
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct HoldoutEvaluation {
+  split_independent : Bool
+  split_status : String
+  train_row_count : Int32
+  eval_row_count : Int32
+  train_answers : Int32
+  eval_answers : Int32
+  eval_total_citations : Int32
+  frozen_p90_budget_ms : Int64
+  frozen_p95_budget_ms : Int64
+  policies : Array[PolicyMetricRow]
+  pareto_frontier_ids : Array[String]
+}
+
 #derive(Eq, @debug.Debug)
 pub struct LogicalTargetBinding {
   row_idx : Int32
@@ -435,6 +454,7 @@ pub struct PolicyComparisonReport {
   observed_latency_p95_ms : Int64
   observed_latency_p99_ms : Int64
   percentile_budget_window_mode : String
+  holdout_evaluation : HoldoutEvaluation
 }
 
 #derive(Eq, @debug.Debug, @json.ToJson)
@@ -460,6 +480,7 @@ pub struct PolicyMetricRow {
   unverifiable_count : Int32
   original_unverifiable_citations : Int32
   deferred_citations : Int32
+  deferred_claims : Int32
   unreplayable_late_citations : Int32
   pareto_optimal : Bool
 }

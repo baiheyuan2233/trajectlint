@@ -53,6 +53,81 @@ fn days_from_civil(year : Int32, month : Int32, day : Int32) -> Int64 {
 }
 
 ///|
+/// Convert days since Unix epoch (1970-01-01) back to Gregorian `(year, month, day)`.
+/// Howard Hinnant's exact civil_from_days algorithm (handles leap years & negative epochs).
+fn civil_from_days(z : Int64) -> (Int32, Int32, Int32) {
+  let zz = z + 719468L
+  let era = if zz >= 0L { zz / 146097L } else { (zz - 146096L) / 146097L }
+  let doe = zz - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = mp + (if mp < 10L { 3L } else { -9L })
+  let year = y + (if m <= 2L { 1L } else { 0L })
+  (year.to_int(), m.to_int(), d.to_int())
+}
+
+///|
+fn pad_uint(v : Int32, width : Int32) -> String {
+  let s = v.to_string()
+  if s.length() >= width {
+    return s
+  }
+  let buf = StringBuilder()
+  for i = s.length(); i < width; i = i + 1 {
+    buf.write_char('0')
+  }
+  buf.write_string(s)
+  buf.to_string()
+}
+
+///|
+/// Exact millisecond addition retaining arbitrary sub-millisecond fractional digits.
+pub fn AuditInstant::add_millis(
+  self : AuditInstant,
+  delta_ms : Int64,
+) -> AuditInstant {
+  { ms: self.ms + delta_ms, tail: self.tail, }
+}
+
+///|
+/// Format an `AuditInstant` as exact RFC 3339 UTC string without floating point.
+/// Preserves exact millisecond and any canonical sub-millisecond digits in `tail`.
+pub fn AuditInstant::to_iso8601_utc(self : AuditInstant) -> String {
+  let day_ms = 86400000L
+  let days = if self.ms >= 0L {
+    self.ms / day_ms
+  } else {
+    (self.ms - (day_ms - 1L)) / day_ms
+  }
+  let rem_ms = (self.ms - days * day_ms).to_int()
+  let (y, m, d) = civil_from_days(days)
+  let hh = rem_ms / 3600000
+  let mm = rem_ms % 3600000 / 60000
+  let ss = rem_ms % 60000 / 1000
+  let ms = rem_ms % 1000
+  let buf = StringBuilder()
+  buf.write_string(pad_uint(y, 4))
+  buf.write_char('-')
+  buf.write_string(pad_uint(m, 2))
+  buf.write_char('-')
+  buf.write_string(pad_uint(d, 2))
+  buf.write_char('T')
+  buf.write_string(pad_uint(hh, 2))
+  buf.write_char(':')
+  buf.write_string(pad_uint(mm, 2))
+  buf.write_char(':')
+  buf.write_string(pad_uint(ss, 2))
+  buf.write_char('.')
+  buf.write_string(pad_uint(ms, 3))
+  buf.write_string(self.tail)
+  buf.write_char('Z')
+  buf.to_string()
+}
+
+///|
 /// Parse an RFC 3339 / ISO-8601 UTC or offset timestamp into Unix epoch milliseconds.
 /// Examples:
 /// - "2026-12-28T15:44:20Z"
@@ -255,4 +330,21 @@ test "integer tolerance allows equality but not one nanosecond more" {
   assert_eq(b.delay_label(a), "1")
   assert_eq(c.delay_label(a), "<2")
   assert_eq(parse_iso8601_ms("1969-12-31T23:59:59.999999998Z").unwrap(), -1L)
+}
+
+///|
+test "AuditInstant add_millis and to_iso8601_utc round-trip across day and leap boundaries" {
+  let samples = [
+    ("2026-12-01T00:00:59.900Z", 500L, "2026-12-01T00:01:00.400Z"),
+    ("2026-12-01T23:59:59.800Z", 500L, "2026-12-02T00:00:00.300Z"),
+    ("2024-02-28T23:59:59.999Z", 1L, "2024-02-29T00:00:00.000Z"),
+    ("2026-02-28T23:59:59.999Z", 1L, "2026-03-01T00:00:00.000Z"),
+    ("2026-12-01T00:00:06.000000001Z", 100L, "2026-12-01T00:00:06.100000001Z"),
+  ]
+  for item in samples {
+    let (start, delta, expect) = item
+    let inst = parse_audit_instant(start).unwrap().add_millis(delta)
+    assert_eq(inst.to_iso8601_utc(), expect)
+    assert_true(parse_audit_instant(expect).unwrap() == inst)
+  }
 }
