@@ -262,7 +262,12 @@ fn find_semantic_target_in_batch(
   sel_cit : Int32,
   sel_call : Int32,
 ) -> SemanticTarget? {
-  if target_rule == "" {
+  if target_rule == "" ||
+    sel_row < 0 ||
+    sel_row > items.length() ||
+    sel_turn < 0 ||
+    sel_cit < 0 ||
+    sel_call < 0 {
     return None
   }
   let base_counts = count_rule_map(batch_report)
@@ -347,27 +352,44 @@ fn find_semantic_target_in_batch(
     return None
   }
   if target_rule == "R02-DUP-CALL-ID" {
+    let dup_candidates : Array[(Int32, String, Array[Int32])] = []
     for kv in dup_call_global.iter() {
       let dup_id = kv.0
       let owners = find_witness_rows_for_call(items, dup_id)
-      if !owners.is_empty() {
-        let primary = owners[0]
-        return Some({
-          witness_rows: owners,
-          primary_row_idx: primary,
-          witness_row_id: items[primary].trajectory.id,
-          rule_id: target_rule,
-          turn_pos: 0,
-          turn_index: -1,
-          citation_pos: 0,
-          claim_id: "",
-          call_pos: 0,
-          call_id: dup_id,
-          is_cross_row_dup: owners.length() > 1,
-          baseline_batch_counts: base_counts,
-        })
+      if owners.is_empty() {
+        continue
       }
+      if sel_row > 0 && !owners.contains(sel_row - 1) {
+        continue
+      }
+      dup_candidates.push((owners[0], dup_id, owners))
     }
+    dup_candidates.sort_by(fn(a, b) {
+      if a.0 == b.0 {
+        a.1.lexical_compare(b.1)
+      } else {
+        a.0.compare(b.0)
+      }
+    })
+    if dup_candidates.is_empty() {
+      return None
+    }
+    let (_, dup_id, owners) = dup_candidates[0]
+    let primary = if sel_row > 0 { sel_row - 1 } else { owners[0] }
+    return Some({
+      witness_rows: owners,
+      primary_row_idx: primary,
+      witness_row_id: items[primary].trajectory.id,
+      rule_id: target_rule,
+      turn_pos: 0,
+      turn_index: -1,
+      citation_pos: 0,
+      claim_id: "",
+      call_pos: 0,
+      call_id: dup_id,
+      is_cross_row_dup: owners.length() > 1,
+      baseline_batch_counts: base_counts,
+    })
   }
 
   for rr in per_row {
@@ -738,7 +760,10 @@ fn minimize_internal(
   sel_turn : Int32,
   sel_cit : Int32,
   sel_call : Int32,
-) -> Result[(MinimizeReport, Array[ProvenanceTrajectory]), String] {
+) -> Result[
+  (MinimizeReport, Array[ProvenanceTrajectory], SemanticTarget?),
+  String,
+] {
   let items : Array[ProvenanceTrajectory] = []
   let clean_cache : Map[String, Bool] = Map([])
   for line in strip_bom(input).split("\n") {
@@ -772,7 +797,7 @@ fn minimize_internal(
     Some(t) => t
     None =>
       return Ok(
-        (make_absent_report(target_rule, seed, items, orig_bytes), items),
+        (make_absent_report(target_rule, seed, items, orig_bytes), items, None),
       )
   }
 
@@ -850,6 +875,7 @@ fn minimize_internal(
           trajectory_ref: "traj#" + content_fingerprint(target.witness_row_id),
         },
         final_batch,
+        Some(target),
       ),
     )
   }
@@ -895,6 +921,7 @@ fn minimize_internal(
             trajectory_ref: "traj#" + content_fingerprint(base_pt.trajectory.id),
           },
           items,
+          Some(target),
         ),
       )
     }
@@ -1068,6 +1095,7 @@ fn minimize_internal(
         trajectory_ref: "traj#" + content_fingerprint(best_pt.trajectory.id),
       },
       [best_pt],
+      Some(target),
     ),
   )
 }
@@ -1097,7 +1125,7 @@ pub fn minimize_fault_selected_jsonl(
     minimize_internal(
       input, target_rule, seed, target_row, target_turn, target_citation, target_call,
     ) {
-    Ok((report, _)) => Ok(report)
+    Ok((report, _, _)) => Ok(report)
     Err(e) => Err(e)
   }
 }
@@ -1106,15 +1134,42 @@ pub fn minimize_fault_selected_jsonl(
 /// Produce a redacted & independently re-audited minimal reproducer envelope.
 /// NEVER exports when `status == "target_absent"`, `!target_preserved`,
 /// privacy rules (`R06-*`/`R07-*`), or privacy residual exists after redaction.
+/// Verifies the EXACT SAME logical target binding (not just matching rule_id).
 pub fn minimize_fault_repro_jsonl(
   input : String,
   target_rule : String,
   seed : Int32,
 ) -> Result[MinimizeReproEnvelope, String] {
-  let (report, best_batch) = match
-    minimize_internal(input, target_rule, seed, 0, 0, 0, 0) {
-    Ok(pair) => pair
+  minimize_fault_repro_selected_jsonl(input, target_rule, seed, 0, 0, 0, 0)
+}
+
+///|
+/// Variant accepting explicit 1-based anonymous target coordinates (`0` = wildcard).
+pub fn minimize_fault_repro_selected_jsonl(
+  input : String,
+  target_rule : String,
+  seed : Int32,
+  target_row : Int32,
+  target_turn : Int32,
+  target_citation : Int32,
+  target_call : Int32,
+) -> Result[MinimizeReproEnvelope, String] {
+  let (report, best_batch, target_opt) = match
+    minimize_internal(
+      input, target_rule, seed, target_row, target_turn, target_citation, target_call,
+    ) {
+    Ok(triple) => triple
     Err(e) => return Err(e)
+  }
+  let target = match target_opt {
+    Some(t) => t
+    None =>
+      return Ok({
+        report,
+        safe_to_write: false,
+        reason: "target_absent",
+        redacted_jsonl: "",
+      })
   }
   if report.status == "target_absent" || !report.target_preserved {
     return Ok({
@@ -1145,24 +1200,32 @@ pub fn minimize_fault_repro_jsonl(
     redacted_batch.push(redact_provenance_trajectory(pt))
   }
   let wire = serialize_batch_jsonl(redacted_batch)
-  let recheck = match audit_publishable_jsonl(wire) {
-    Ok(r) => r
-    Err(_) =>
-      return Ok({
-        report,
-        safe_to_write: false,
-        reason: "redacted_repro_failed_strict_schema",
-        redacted_jsonl: "",
-      })
+  let reparsed : Array[ProvenanceTrajectory] = []
+  let cache : Map[String, Bool] = Map([])
+  for line in strip_bom(wire).split("\n") {
+    let raw = line.trim().to_owned()
+    if raw == "" {
+      continue
+    }
+    match parse_publishable_trajectory_json(raw, clean_id_cache=cache) {
+      Ok(p) => reparsed.push(p)
+      Err(_) =>
+        return Ok({
+          report,
+          safe_to_write: false,
+          reason: "redacted_repro_failed_strict_schema",
+          redacted_jsonl: "",
+        })
+    }
   }
+  let (recheck, recheck_rows, _) = audit_provenance_batch_detailed(
+    reparsed,
+    config=ProvenanceConfig::strict(),
+  )
   let mut has_privacy = false
-  let mut has_target = false
   for f in recheck.findings {
     if f.rule_id.has_prefix("R06-") || f.rule_id.has_prefix("R07-") {
       has_privacy = true
-    }
-    if f.rule_id == target_rule {
-      has_target = true
     }
   }
   if has_privacy {
@@ -1173,7 +1236,11 @@ pub fn minimize_fault_repro_jsonl(
       redacted_jsonl: "",
     })
   }
-  if !has_target {
+  // Re-verify the EXACT SAME logical target binding (not just matching rule_id!)
+  let has_exact_target = check_logical_binding_batch(
+    reparsed, recheck_rows, recheck, target,
+  )
+  if !has_exact_target {
     return Ok({
       report,
       safe_to_write: false,

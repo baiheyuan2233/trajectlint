@@ -85,6 +85,8 @@ pub fn minimize_fault_jsonl(String, String, Int32) -> Result[MinimizeReport, Str
 
 pub fn minimize_fault_repro_jsonl(String, String, Int32) -> Result[MinimizeReproEnvelope, String]
 
+pub fn minimize_fault_repro_selected_jsonl(String, String, Int32, Int32, Int32, Int32, Int32) -> Result[MinimizeReproEnvelope, String]
+
 pub fn minimize_fault_selected_jsonl(String, String, Int32, Int32, Int32, Int32, Int32) -> Result[MinimizeReport, String]
 
 pub fn parse_audit_instant(String) -> Result[AuditInstant, String]

@@ -142,3 +142,53 @@ test "minimizer supports explicit coordinate selection with duplicate claim_ids"
   assert_eq(wrong.status, "target_absent")
   assert_false(wrong.target_preserved)
 }
+
+///|
+test "minimizer R02-DUP-CALL-ID respects sel_row, bounds, and retains both witnesses" {
+  let r1 = "{\"id\":\"dup_r1\",\"overall_status\":\"success\",\"unresolved_items\":[],\"referenced_call_ids\":[\"stock\",\"price\"],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"content\":\"q\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-01T00:00:06Z\",\"content\":\"a\",\"citations\":[{\"claim_id\":\"in_stock\",\"call_ids\":[\"stock\"],\"role\":\"supporting\"},{\"claim_id\":\"sale_price\",\"call_ids\":[\"price\"],\"role\":\"supporting\"}],\"tool_calls\":[{\"call_id\":\"stock\",\"tool_name\":\"stock_lookup\",\"url\":\"https://shop.invalid/stock\",\"started_at\":\"2026-12-01T00:00:00.500Z\",\"finished_at\":\"2026-12-01T00:00:02.000Z\",\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-01T00:00:02.500Z\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic inventory record exceeding sixty-four UTF-8 bytes cleanly.\"},{\"call_id\":\"price\",\"tool_name\":\"price_lookup\",\"url\":\"https://shop.invalid/price\",\"started_at\":\"2026-12-01T00:00:01.500Z\",\"finished_at\":\"2026-12-01T00:00:03.500Z\",\"execution_mode\":\"async\",\"delivered_at\":\"2026-12-01T00:00:08.000Z\",\"status\":\"success\",\"http_status\":200,\"content\":\"Synthetic price record exceeding sixty-four UTF-8 bytes cleanly.\"}]}]}"
+  let r2 = r1.replace(old="dup_r1", new="dup_r2")
+  let r3 = r1
+    .replace(old="dup_r1", new="clean_r3")
+    .replace_all(old="stock", new="inv")
+    .replace_all(old="price", new="cost")
+  let batch = r1 + "\n" + r2 + "\n" + r3
+  // Row 3 does NOT participate in the duplicate conflict -> target_absent!
+  let pick3 = @trajectlint.minimize_fault_selected_jsonl(
+    batch, "R02-DUP-CALL-ID", 1337, 3, 0, 0, 0,
+  ).unwrap()
+  assert_eq(pick3.status, "target_absent")
+  assert_false(pick3.target_preserved)
+  // Row 1 and Row 2 both participate -> both retain 2 witness rows
+  let pick1 = @trajectlint.minimize_fault_selected_jsonl(
+    batch, "R02-DUP-CALL-ID", 1337, 1, 0, 0, 0,
+  ).unwrap()
+  assert_true(pick1.target_preserved)
+  assert_eq(pick1.minimized_rows, 2)
+  assert_eq(pick1.target_coordinate, "row[1]")
+  let pick2 = @trajectlint.minimize_fault_selected_jsonl(
+    batch, "R02-DUP-CALL-ID", 1337, 2, 0, 0, 0,
+  ).unwrap()
+  assert_true(pick2.target_preserved)
+  assert_eq(pick2.minimized_rows, 2)
+  assert_eq(pick2.target_coordinate, "row[2]")
+  // Out-of-bounds coordinates -> target_absent
+  let oob = @trajectlint.minimize_fault_selected_jsonl(
+    batch, "R02-DUP-CALL-ID", 1337, 99, 0, 0, 0,
+  ).unwrap()
+  assert_eq(oob.status, "target_absent")
+  assert_false(oob.target_preserved)
+  let neg = @trajectlint.minimize_fault_selected_jsonl(
+    batch, "R02-DUP-CALL-ID", 1337, -1, 0, 0, 0,
+  ).unwrap()
+  assert_eq(neg.status, "target_absent")
+  assert_false(neg.target_preserved)
+  // Two separate conflict groups: rows (1,2) share stock/price, rows (3,4) share inv/cost
+  let r4 = r3.replace(old="clean_r3", new="dup_r4")
+  let two_groups = r1 + "\n" + r2 + "\n" + r3 + "\n" + r4
+  let g2 = @trajectlint.minimize_fault_selected_jsonl(
+    two_groups, "R02-DUP-CALL-ID", 1337, 4, 0, 0, 0,
+  ).unwrap()
+  assert_true(g2.target_preserved)
+  assert_eq(g2.minimized_rows, 2)
+  assert_eq(g2.target_coordinate, "row[4]")
+}
