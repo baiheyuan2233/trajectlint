@@ -86,6 +86,224 @@ fn is_raw_text_key(k : String) -> Bool {
 }
 
 ///|
+fn is_exact_nonneg_int32_token(
+  s : String,
+  start : Int32,
+  end_pos : Int32,
+) -> Bool {
+  if start >= end_pos {
+    return false
+  }
+  let mut p = start
+  // Reject leading '-' (including '-1' and '-0')
+  if s.code_unit_at(p).to_int() == 45 {
+    return false
+  }
+  // Integer part (RFC 8259: '0' or [1-9][0-9]*)
+  let int_start = p
+  let first = s.code_unit_at(p).to_int()
+  if first == 48 {
+    p = p + 1
+  } else if first >= 49 && first <= 57 {
+    p = p + 1
+    while p < end_pos {
+      let c = s.code_unit_at(p).to_int()
+      if c >= 48 && c <= 57 {
+        p = p + 1
+      } else {
+        break
+      }
+    }
+  } else {
+    return false
+  }
+  let int_end = p
+  // Optional fractional part
+  let mut frac_start = p
+  let mut frac_end = p
+  if p < end_pos && s.code_unit_at(p).to_int() == 46 {
+    p = p + 1
+    frac_start = p
+    while p < end_pos {
+      let c = s.code_unit_at(p).to_int()
+      if c >= 48 && c <= 57 {
+        p = p + 1
+      } else {
+        break
+      }
+    }
+    frac_end = p
+    if frac_end == frac_start {
+      return false
+    }
+  }
+  // Optional exponent part
+  let mut exp_val : Int64 = 0L
+  if p < end_pos {
+    let ec = s.code_unit_at(p).to_int()
+    if ec == 101 || ec == 69 {
+      p = p + 1
+      let mut exp_neg = false
+      if p < end_pos {
+        let sc = s.code_unit_at(p).to_int()
+        if sc == 45 {
+          exp_neg = true
+          p = p + 1
+        } else if sc == 43 {
+          p = p + 1
+        }
+      }
+      let exp_start = p
+      while p < end_pos {
+        let c = s.code_unit_at(p).to_int()
+        if c >= 48 && c <= 57 {
+          let d = (c - 48).to_int64()
+          if exp_val < 2_000_000_000L {
+            exp_val = exp_val * 10L + d
+          }
+          p = p + 1
+        } else {
+          break
+        }
+      }
+      if p == exp_start {
+        return false
+      }
+      if exp_neg {
+        exp_val = -exp_val
+      }
+    }
+  }
+  if p != end_pos {
+    return false
+  }
+  // Scan significant digits across int_digits ++ frac_digits with zero float loss
+  let int_len = int_end - int_start
+  let frac_len = frac_end - frac_start
+  let total_digits = int_len + frac_len
+  let mut first_nz = -1
+  let mut last_nz = -1
+  for idx = 0; idx < total_digits; idx = idx + 1 {
+    let cu = if idx < int_len {
+      s.code_unit_at(int_start + idx).to_int()
+    } else {
+      s.code_unit_at(frac_start + (idx - int_len)).to_int()
+    }
+    if cu != 48 {
+      if first_nz < 0 {
+        first_nz = idx
+      }
+      last_nz = idx
+    }
+  }
+  // Mathematically zero (0, 0.0, 0e100, etc.) -> valid non-negative Int32
+  if first_nz < 0 {
+    return true
+  }
+  let trailing_zeros = total_digits - 1 - last_nz
+  let net_exp = exp_val - frac_len.to_int64() + trailing_zeros.to_int64()
+  // Any negative net exponent means nonzero fractional digit (rejects 1.00000000000000001, 1.5, etc.)
+  if net_exp < 0L {
+    return false
+  }
+  let sig_len = (last_nz - first_nz + 1).to_int64()
+  if sig_len + net_exp > 10L {
+    return false
+  }
+  let mut val : Int64 = 0L
+  for idx = first_nz; idx <= last_nz; idx = idx + 1 {
+    let cu = if idx < int_len {
+      s.code_unit_at(int_start + idx).to_int()
+    } else {
+      s.code_unit_at(frac_start + (idx - int_len)).to_int()
+    }
+    val = val * 10L + (cu - 48).to_int64()
+  }
+  let mut k : Int64 = 0L
+  while k < net_exp {
+    val = val * 10L
+    k = k + 1L
+  }
+  val >= 0L && val <= 2147483647L
+}
+
+///|
+fn is_json_delim(cu : Int32) -> Bool {
+  cu == 32 ||
+  cu == 9 ||
+  cu == 10 ||
+  cu == 13 ||
+  cu == 44 ||
+  cu == 125 ||
+  cu == 93
+}
+
+///|
+/// Single-pass raw JSON structural scan enforcing:
+/// 1. NO duplicate decoded JSON keys within any object (incl. `\uXXXX` escapes)
+/// 2. Exact lexical non-negative Int32 tokens for `turn_index`, `http_status`,
+///    `reported_bytes`, `extracted_text_bytes` BEFORE float parsing.
+/// Guarantees zero raw key/value echo in `Err(...)` messages.
+fn check_raw_publishable_json_contract(raw : String) -> Result[Unit, String] {
+  let n = raw.length()
+  let stack : Array[ObjKeySet?] = []
+  let mut i = 0
+  while i < n {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu == 34 {
+      let (end_q, has_esc) = scan_json_str_bounds(raw, i)
+      if end_q < 0 {
+        return Err("publishable validation error: unterminated JSON string")
+      }
+      let after_ws = skip_ws_cu(raw, end_q + 1)
+      if after_ws < n && raw.code_unit_at(after_ws).to_int() == 58 {
+        let key = decode_json_str_span(raw, i, end_q, has_esc)
+        if stack.length() > 0 {
+          match stack[stack.length() - 1] {
+            Some(seen) =>
+              if seen.insert(key) {
+                return Err(
+                  "publishable validation error: duplicate JSON key in object",
+                )
+              }
+            None => ()
+          }
+        }
+        let val_start = skip_ws_cu(raw, after_ws + 1)
+        if is_int_key(key) {
+          let mut val_end = val_start
+          while val_end < n &&
+                !is_json_delim(raw.code_unit_at(val_end).to_int()) {
+            val_end = val_end + 1
+          }
+          if !is_exact_nonneg_int32_token(raw, val_start, val_end) {
+            return Err(
+              "publishable validation error: invalid integer in " + key,
+            )
+          }
+          i = val_end
+          continue
+        }
+        i = after_ws + 1
+        continue
+      }
+      i = end_q + 1
+      continue
+    } else if cu == 123 {
+      stack.push(Some(ObjKeySet::new()))
+    } else if cu == 91 {
+      stack.push(None)
+    } else if cu == 125 || cu == 93 {
+      if stack.length() > 0 {
+        let _ = stack.pop()
+      }
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+///|
 fn is_nonneg_int32_json(v : Json) -> Bool {
   match v {
     Number(num, ..) => {
@@ -259,6 +477,15 @@ pub fn validate_publishable_json_obj(
     Ok(_) => ()
     Err(e) => return Err(e)
   }
+  match (m.get("id"), m.get("trajectory_id")) {
+    (Some(String(a)), Some(String(b))) =>
+      if a != b {
+        return Err(
+          "publishable validation error: conflicting id and trajectory_id in root",
+        )
+      }
+    _ => ()
+  }
   match m.get("referenced_call_ids") {
     Some(Array(arr)) =>
       match
@@ -298,8 +525,19 @@ pub fn validate_publishable_json_obj(
       Ok(_) => ()
       Err(e) => return Err(e)
     }
+    let role_lower = match tm.get("role") {
+      Some(String(r)) => to_ascii_lower(r)
+      _ => ""
+    }
+    let is_assistant = role_lower == "assistant"
     match tm.get("citations") {
-      Some(Array(carr)) =>
+      Some(Array(carr)) => {
+        if !is_assistant && carr.length() > 0 {
+          return Err(
+            "publishable validation error: non-assistant turn contains citations in " +
+            tpath,
+          )
+        }
         for ci = 0; ci < carr.length(); ci = ci + 1 {
           let cpath = tpath + ".citations[" + (ci + 1).to_string() + "]"
           match carr[ci] {
@@ -314,10 +552,17 @@ pub fn validate_publishable_json_obj(
               )
           }
         }
+      }
       _ => ()
     }
     match tm.get("cited_call_ids") {
-      Some(Array(ids)) =>
+      Some(Array(ids)) => {
+        if !is_assistant && ids.length() > 0 {
+          return Err(
+            "publishable validation error: non-assistant turn contains cited_call_ids in " +
+            tpath,
+          )
+        }
         match
           validate_string_id_array(
             ids,
@@ -327,6 +572,7 @@ pub fn validate_publishable_json_obj(
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+      }
       _ => ()
     }
     match tm.get("tool_calls") {
@@ -345,6 +591,16 @@ pub fn validate_publishable_json_obj(
                   "publishable validation error: conflicting content fields in " +
                   kpath,
                 )
+              }
+              match (km.get("reported_bytes"), km.get("extracted_text_bytes")) {
+                (Some(Number(rb, ..)), Some(Number(eb, ..))) =>
+                  if rb != eb {
+                    return Err(
+                      "publishable validation error: conflicting reported_bytes and extracted_text_bytes in " +
+                      kpath,
+                    )
+                  }
+                _ => ()
               }
             }
             _ =>
@@ -368,10 +624,9 @@ pub fn parse_publishable_trajectory_json(
   clean_id_cache~ : Map[String, Bool] = Map([]),
 ) -> Result[ProvenanceTrajectory, String] {
   let clean_input = strip_bom(input)
-  match check_no_duplicate_json_keys(clean_input) {
+  match check_raw_publishable_json_contract(clean_input) {
     Ok(_) => ()
-    Err(_) =>
-      return Err("publishable validation error: duplicate JSON key in object")
+    Err(e) => return Err(e)
   }
   let parsed = @json.parse(clean_input) catch {
     _ => return Err("publishable validation error: invalid JSON syntax")
@@ -478,4 +733,107 @@ test "audit_publishable_jsonl enforces CLI-parity allowlists, clean IDs, and zer
       Err(e) => assert_false(e.contains(m))
     }
   }
+}
+
+///|
+test "audit_publishable_jsonl enforces exact lexical integers, alias consistency, and assistant-only citations" {
+  let clean = "{\"id\":\"t_clean\",\"overall_status\":\"success\",\"unresolved_items\":[],\"referenced_call_ids\":[\"call_1\"],\"turns\":[{\"turn_index\":1,\"role\":\"user\",\"timestamp\":\"2026-12-29T10:00:00Z\",\"content\":\"q\"},{\"turn_index\":2,\"role\":\"assistant\",\"timestamp\":\"2026-12-29T10:00:04Z\",\"content\":\"a1\",\"citations\":[{\"claim_id\":\"c1\",\"call_ids\":[\"call_1\"],\"role\":\"supporting\"}],\"tool_calls\":[{\"call_id\":\"call_1\",\"tool_name\":\"http_fetch\",\"url\":\"https://docs.invalid/a\",\"status\":\"success\",\"started_at\":\"2026-12-29T10:00:01Z\",\"finished_at\":\"2026-12-29T10:00:03Z\",\"http_status\":200,\"content\":\"Clean synthetic body text exceeding sixty-four UTF-8 bytes without secrets.\"}]}]}"
+  // Accepted mathematically exact integers: 1, 1.0, 1e0 -> GO;
+  // 0, 1.50e1, 2147483647 -> accepted by lexical int32 contract (Ok, not Err; R00 handles turn_index domain rules)
+  for tok in ["1", "1.0", "1e0"] {
+    let s = clean.replace(old="\"turn_index\":1", new="\"turn_index\":" + tok)
+    match audit_publishable_jsonl(s) {
+      Ok(r) =>
+        if !(r.verdict is Go) {
+          fail("tok=" + tok + " verdict!=Go: " + render_provenance_json(r))
+        }
+      Err(e) => fail("tok=" + tok + " Err: " + e)
+    }
+  }
+  for tok in ["0", "1.50e1", "2147483647"] {
+    let s = clean.replace(old="\"turn_index\":1", new="\"turn_index\":" + tok)
+    assert_true(audit_publishable_jsonl(s) is Ok(_))
+  }
+  // Equal aliases allowed
+  let eq_id = clean.replace(
+    old="\"id\":\"t_clean\"",
+    new="\"id\":\"t_clean\",\"trajectory_id\":\"t_clean\"",
+  )
+  assert_true(
+    match audit_publishable_jsonl(eq_id) {
+      Ok(r) => r.verdict is Go
+      Err(_) => false
+    },
+  )
+  let eq_bytes = clean.replace(
+    old="\"http_status\":200",
+    new="\"http_status\":200,\"reported_bytes\":71,\"extracted_text_bytes\":71",
+  )
+  assert_true(
+    match audit_publishable_jsonl(eq_bytes) {
+      Ok(r) => r.verdict is Go
+      Err(_) => false
+    },
+  )
+  // Empty citations array on user turn allowed
+  let empty_user_cit = clean.replace(
+    old="\"content\":\"q\"",
+    new="\"content\":\"q\",\"citations\":[]",
+  )
+  assert_true(
+    match audit_publishable_jsonl(empty_user_cit) {
+      Ok(r) => r.verdict is Go
+      Err(_) => false
+    },
+  )
+  // Rejected exact-lexical non-integers & out-of-range tokens
+  for
+    bad_tok in [
+      "1.00000000000000001", "1.5", "-1", "-0", "2147483648", "1e20", "1e-1",
+    ] {
+    let s = clean.replace(
+      old="\"turn_index\":1",
+      new="\"turn_index\":" + bad_tok,
+    )
+    assert_true(audit_publishable_jsonl(s) is Err(_))
+  }
+  // Conflicting id vs trajectory_id -> Err
+  assert_true(
+    audit_publishable_jsonl(
+      clean.replace(
+        old="\"id\":\"t_clean\"",
+        new="\"id\":\"t_clean\",\"trajectory_id\":\"other\"",
+      ),
+    )
+    is Err(_),
+  )
+  // Conflicting reported_bytes vs extracted_text_bytes -> Err
+  assert_true(
+    audit_publishable_jsonl(
+      clean.replace(
+        old="\"http_status\":200",
+        new="\"http_status\":200,\"reported_bytes\":71,\"extracted_text_bytes\":1",
+      ),
+    )
+    is Err(_),
+  )
+  // Non-assistant turn with non-empty citations or cited_call_ids -> Err
+  assert_true(
+    audit_publishable_jsonl(
+      clean.replace(
+        old="\"content\":\"q\"",
+        new="\"content\":\"q\",\"citations\":[{\"claim_id\":\"u\",\"call_ids\":[\"call_1\"],\"role\":\"supporting\"}]",
+      ),
+    )
+    is Err(_),
+  )
+  assert_true(
+    audit_publishable_jsonl(
+      clean.replace(
+        old="\"content\":\"q\"",
+        new="\"content\":\"q\",\"cited_call_ids\":[\"call_1\"]",
+      ),
+    )
+    is Err(_),
+  )
 }

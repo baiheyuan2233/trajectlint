@@ -29,6 +29,21 @@ const CASES = [
   ['nestedArray', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 0 ? {...t, content: ['nested']} : t)}), 'ERR', 2],
   ['unknownNested', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 1 ? {...t, tool_calls: t.tool_calls.map(c => ({...c, unknown_ext: mail}))} : t)}), 'ERR', 2],
   ['cleanCustomIds', f.replace('demo_future_evidence_fixed', 'proj_alpha_01').replaceAll('call_1', 'step_a_1').replaceAll('call_2', 'step_b_2'), 'GO', 0],
+  // Stage C: exact lexical integer validation, alias consistency, assistant-only citations
+  ['int_1_0', f.replace('"turn_index":1', '"turn_index":1.0'), 'GO', 0],
+  ['int_1e0', f.replace('"turn_index":1', '"turn_index":1e0'), 'GO', 0],
+  ['int_1_00000000000000001', f.replace('"turn_index":1', '"turn_index":1.00000000000000001'), 'ERR', 2],
+  ['int_1_5', f.replace('"turn_index":1', '"turn_index":1.5'), 'ERR', 2],
+  ['int_neg1', f.replace('"turn_index":1', '"turn_index":-1'), 'ERR', 2],
+  ['int_neg0', f.replace('"turn_index":1', '"turn_index":-0'), 'ERR', 2],
+  ['int_overflow', f.replace('"turn_index":1', '"turn_index":2147483648'), 'ERR', 2],
+  ['equalIdAlias', JSON.stringify({...row, trajectory_id: row.id}), 'GO', 0],
+  ['conflictingIdAlias', JSON.stringify({...row, trajectory_id: 'other-id'}), 'ERR', 2],
+  ['equalByteAlias', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 1 ? {...t, tool_calls: [{...t.tool_calls[0], reported_bytes: Buffer.byteLength(t.tool_calls[0].content), extracted_text_bytes: Buffer.byteLength(t.tool_calls[0].content)}]} : t)}), 'GO', 0],
+  ['conflictingByteAlias', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 1 ? {...t, tool_calls: [{...t.tool_calls[0], reported_bytes: Buffer.byteLength(t.tool_calls[0].content), extracted_text_bytes: 1}]} : t)}), 'ERR', 2],
+  ['userEmptyCitations', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 0 ? {...t, citations: []} : t)}), 'GO', 0],
+  ['futureUserCitation', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 0 ? {...t, citations: [{claim_id: 'user_c', call_ids: ['call_2'], role: 'supporting'}]} : t)}), 'ERR', 2],
+  ['userCitedCallIds', JSON.stringify({...row, turns: row.turns.map((t, i) => i === 0 ? {...t, cited_call_ids: ['call_1']} : t)}), 'ERR', 2],
 ]
 
 const tmp = mkdtempSync(join(tmpdir(), 'tl-pub-api-'))

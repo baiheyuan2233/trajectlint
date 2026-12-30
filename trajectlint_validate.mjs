@@ -58,6 +58,140 @@ function scanJsonStringEnd(s, quoteIdx) {
  * - JSON embedded inside string values is NOT treated as structural keys.
  * - Unterminated strings throw to reject malformed input consistently.
  */
+function isExactNonnegInt32Token(raw, start, end) {
+  if (start >= end) return false
+  let p = start
+  if (raw.charCodeAt(p) === 45) return false // reject leading '-' (-1, -0)
+  const intStart = p
+  const first = raw.charCodeAt(p)
+  if (first === 48) {
+    p++
+  } else if (first >= 49 && first <= 57) {
+    p++
+    while (p < end) {
+      const c = raw.charCodeAt(p)
+      if (c >= 48 && c <= 57) p++
+      else break
+    }
+  } else {
+    return false
+  }
+  const intEnd = p
+  let fracStart = p, fracEnd = p
+  if (p < end && raw.charCodeAt(p) === 46) {
+    p++
+    fracStart = p
+    while (p < end) {
+      const c = raw.charCodeAt(p)
+      if (c >= 48 && c <= 57) p++
+      else break
+    }
+    fracEnd = p
+    if (fracEnd === fracStart) return false
+  }
+  let expVal = 0n
+  if (p < end) {
+    const ec = raw.charCodeAt(p)
+    if (ec === 101 || ec === 69) {
+      p++
+      let expNeg = false
+      if (p < end) {
+        const sc = raw.charCodeAt(p)
+        if (sc === 45) { expNeg = true; p++ }
+        else if (sc === 43) p++
+      }
+      const expStart = p
+      while (p < end) {
+        const c = raw.charCodeAt(p)
+        if (c >= 48 && c <= 57) {
+          if (expVal < 2000000000n) expVal = expVal * 10n + BigInt(c - 48)
+          p++
+        } else break
+      }
+      if (p === expStart) return false
+      if (expNeg) expVal = -expVal
+    }
+  }
+  if (p !== end) return false
+  const intLen = intEnd - intStart
+  const fracLen = fracEnd - fracStart
+  const totalDigits = intLen + fracLen
+  let firstNz = -1, lastNz = -1
+  for (let idx = 0; idx < totalDigits; idx++) {
+    const cu = idx < intLen ? raw.charCodeAt(intStart + idx) : raw.charCodeAt(fracStart + (idx - intLen))
+    if (cu !== 48) {
+      if (firstNz < 0) firstNz = idx
+      lastNz = idx
+    }
+  }
+  if (firstNz < 0) return true
+  const trailingZeros = BigInt(totalDigits - 1 - lastNz)
+  const netExp = expVal - BigInt(fracLen) + trailingZeros
+  if (netExp < 0n) return false
+  const sigLen = BigInt(lastNz - firstNz + 1)
+  if (sigLen + netExp > 10n) return false
+  let val = 0n
+  for (let idx = firstNz; idx <= lastNz; idx++) {
+    const cu = idx < intLen ? raw.charCodeAt(intStart + idx) : raw.charCodeAt(fracStart + (idx - intLen))
+    val = val * 10n + BigInt(cu - 48)
+  }
+  for (let k = 0n; k < netExp; k++) val *= 10n
+  return val >= 0n && val <= 2147483647n
+}
+
+function isJsonDelim(cu) {
+  return cu === 32 || cu === 9 || cu === 10 || cu === 13 || cu === 44 || cu === 125 || cu === 93
+}
+
+/**
+ * Single-pass raw JSON check enforcing:
+ * 1. NO duplicate decoded keys within any JSON object (incl. `\uXXXX` escapes).
+ * 2. Exact lexical non-negative Int32 tokens for `INT_KEYS` BEFORE float parsing.
+ */
+export function scanRawJsonContract(raw) {
+  const n = raw.length
+  const stack = [] // Array<Set<string> | null> (Set for object, null for array)
+  let i = 0
+  while (i < n) {
+    const c = raw.charCodeAt(i)
+    if (c === 34) {
+      const {end, hasEscape} = scanJsonStringEnd(raw, i)
+      if (end < 0) throw new Error('unterminated JSON string')
+      const afterWs = skipWs(raw, end + 1)
+      if (afterWs < n && raw.charCodeAt(afterWs) === 58) {
+        const key = hasEscape ? JSON.parse(raw.slice(i, end + 1)) : raw.slice(i + 1, end)
+        if (stack.length > 0) {
+          const top = stack[stack.length - 1]
+          if (top !== null) {
+            if (top.has(key)) throw new Error('duplicate JSON key')
+            top.add(key)
+          }
+        }
+        if (INT_KEYS.has(key)) {
+          const valStart = skipWs(raw, afterWs + 1)
+          let valEnd = valStart
+          while (valEnd < n && !isJsonDelim(raw.charCodeAt(valEnd))) valEnd++
+          if (!isExactNonnegInt32Token(raw, valStart, valEnd)) {
+            throw new Error(`invalid exact integer for ${key}`)
+          }
+          i = valEnd
+          continue
+        }
+        i = afterWs + 1
+        continue
+      }
+      i = end + 1
+      continue
+    }
+    if (c === 123) stack.push(new Set())
+    else if (c === 91) stack.push(null)
+    else if (c === 125 || c === 93) {
+      if (stack.length > 0) stack.pop()
+    }
+    i++
+  }
+}
+
 export function hasDuplicateJsonKeys(raw) {
   const n = raw.length
   const stack = [] // Array<Set<string> | null> (Set for object, null for array)
@@ -141,6 +275,9 @@ export function createTrajectlintValidator(redactFn) {
 
   function validateRow(row) {
     validateFields(row, ALLOWED_ROW_KEYS)
+    if ('id' in row && 'trajectory_id' in row) {
+      requireValid(row.id === row.trajectory_id)
+    }
     requireValid(Array.isArray(row.turns))
     if ('referenced_call_ids' in row) {
       for (const v of row.referenced_call_ids) requireCleanId(v)
@@ -150,21 +287,29 @@ export function createTrajectlintValidator(redactFn) {
     }
     for (const turn of row.turns) {
       validateFields(turn, ALLOWED_TURN_KEYS)
-      if ('citations' in turn) validateCitations(turn.citations)
+      const isAssistant = typeof turn.role === 'string' && turn.role.toLowerCase() === 'assistant'
+      if ('citations' in turn) {
+        if (!isAssistant) requireValid(turn.citations.length === 0)
+        validateCitations(turn.citations)
+      }
       if ('cited_call_ids' in turn) {
+        if (!isAssistant) requireValid(turn.cited_call_ids.length === 0)
         for (const v of turn.cited_call_ids) requireCleanId(v)
       }
       if ('tool_calls' in turn) {
         for (const call of turn.tool_calls) {
           validateFields(call, ALLOWED_CALL_KEYS)
           requireValid(!('content' in call && 'extracted_full_text' in call))
+          if ('reported_bytes' in call && 'extracted_text_bytes' in call) {
+            requireValid(call.reported_bytes === call.extracted_text_bytes)
+          }
         }
       }
     }
   }
 
   function parseAndValidateLine(trimmed) {
-    if (hasDuplicateJsonKeys(trimmed)) throw new Error('duplicate JSON key')
+    scanRawJsonContract(trimmed)
     const obj = JSON.parse(trimmed)
     validateRow(obj)
     return obj

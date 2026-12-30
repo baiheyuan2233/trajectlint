@@ -9,20 +9,42 @@
 
 TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 轨迹发布前审计引擎**。面向把工具调用日志整理为评测集、回放集或故障样本的开发者，通过一次 `audit_jsonl` 或 `audit_trajectories` 调用，发现单看每条记录似乎正常、合在一起却矛盾的 **时间因果冲突、调用引用断链、失败未恢复与隐私残留**。
 
-## 60 秒离线快速上手（独立 CLI 发行包，零仓库 / 零 `npm install` / 零 `moon.work`）
+## 首屏三命令对照（先严格发布门禁，显式区分基础入口）
 
-从独立 CLI 发行包 `_build/publish/trajectlint-cli-0.2.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过）解压后直接进入该目录运行：
+> **重要口径提示**：基础 `node cli.mjs`（不带 `--provenance-strict`）**仅运行 `R00`–`R07` 隐私与轨迹级检查，不启用回答级因果证据追溯**，因此对跨轮未来证据会返回 `0 / GO`。**发布门禁请务必使用 `--provenance-strict` 或 `scripts/audit_unified.mjs`**。
+
+从独立 CLI 发行包 `_build/publish/trajectlint-cli-0.2.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过）解压后直接进入该目录运行（仓库根目录同样可直接运行）：
 
 ```sh
-# 1. 跨轮未来证据 -> 退出码 1 (HOLD, R08-FUTURE-EVIDENCE)
-node cli.mjs --provenance-strict --stream examples/future_evidence.jsonl
+# 1. [推荐发布门禁] 严格回答级证据追溯 -> 退出码 1 (HOLD, R08-FUTURE-EVIDENCE)
+node cli.mjs --provenance-strict examples/future_evidence.jsonl
 
-# 2. 修复后早到证据对照 -> 退出码 0 (GO)
+# 2. [推荐统一入口] 自动格式路由严格审计 -> 退出码 1 (HOLD, R08-FUTURE-EVIDENCE)
+node scripts/audit_unified.mjs --format trajectlint examples/future_evidence.jsonl
+
+# 3. [基础入口对照] 未启用严格证据追溯 -> 退出码 0 (GO，不拦跨轮未来证据)
+node cli.mjs examples/future_evidence.jsonl
+
+# 4. [修复后对照] 早到证据 -> 退出码 0 (GO)
 node cli.mjs --provenance-strict --stream examples/future_evidence_fixed.jsonl
 
-# 3. 同一对象重复 call_ids (stdin) -> 退出码 2 (stderr 结构化 JSON，无回显)
+# 5. [结构拒收对照] 同一对象重复 call_ids (stdin) -> 退出码 2 (stderr 结构化 JSON，无回显)
 echo '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user","timestamp":"2026-12-29T10:00:00Z","content":"q"},{"turn_index":2,"role":"assistant","timestamp":"2026-12-29T10:00:05Z","content":"a","citations":[{"claim_id":"c","call_ids":["a"],"call_ids":["b"],"role":"supporting"}]}]}' | node audit_unified.mjs --format trajectlint -
 ```
+
+### API 错误处理与发布契约速查
+
+| 场景 | 返回 / 退出码 | 处理建议与契约说明 |
+| :--- | :--- | :--- |
+| 通过严格审计 | `Ok(Go)` / `0` | 仅针对被扫描数据；`written: true` 仅在 `--redact` 且最终 `GO` 时发生 |
+| 隐私命中 / 不确定边界 / 因果违规 / 严格模式不可核验 | `Ok(Hold)` / `1` | 绝不写出脱敏输出文件；查看 `findings` 与 `provenance` 字段定位（零原值回显） |
+| 未知字段 / 脏标识符 / 同对象重复键 / 快照篡改 / 非法精确整数 | `Err` / `2` | 拒绝处理且 stderr 零原值回显；`--redact` 绝不落盘 |
+| 大批告警截断 | `truncated_findings > 0` | `findings` 默认上限 `2000` 条，**但 `rule_counts` 在截断前累计**（如 `R02-DUP-CALL-ID` 的 `observed_total` 仍精确） |
+| 流式异常中止 / 16 MiB 单行上限 | `abort()` / `Err` | 单行超过 `16 MiB` 立即拒收；中止或 B2 快照不一致时禁止返回统计 |
+| 回答级追溯不适用 | `not_applicable: true` | 如 `OpenHands/openhands-feedback` 缺时区/引用/投递字段时显式标为 `unavailable` / `not_applicable` |
+| 精确词法整数与别名一致性 | `Err` / `2` | `turn_index` / `http_status` / `reported_bytes` / `extracted_text_bytes` 在浮点解析前按词法校验非负 `Int32`（`0..2147483647`）：允许 `0`、`1`、`1.0`、`1e0`，拒绝 `1.00000000000000001`、`1.5`、`-1`、`-0`、`2147483648`；同时存在且不相等的 `id`/`trajectory_id` 或 `reported_bytes`/`extracted_text_bytes` 一律拒收（相等允许）；非 `assistant` 轮次禁止出现非空 `citations` 或 `cited_call_ids`（空 `[]` 允许） |
+| 原始引用边 vs 唯一证据 ID | `verified_citations` | `verified_citations` 按**原始引用边**计数（如 `["call_1","call_1"]` 或同时填写 `citations` 与 `cited_call_ids` 会各自计边），**不等同于去重后的唯一证据 ID 数** |
+| 失败重试 | `retry_of` | 显式 `retry_of` 须同目标 URL、同工具且按时间有序交付；未交付或晚于回答均不构成有效恢复 |
 
 - **重复键覆盖边界**（不笼统宣称全格式统一）：
   - `trajectlint`（Full / B1 / B2 / `cli.mjs` / `audit_unified.mjs`）：在折叠前拒绝同一 JSON 对象内**全部**解码后重复键（含 `\uXXXX` 转义等价键，字符串值内嵌 JSON 不受影响）。
