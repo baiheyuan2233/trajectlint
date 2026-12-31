@@ -37,10 +37,18 @@
 - [x] `scripts/verify_field_binding_contract.mjs` 56/56 三方共享输入差分 + 5 项阴性对照自检
 - [x] `.github/workflows/stable_check.yml` 消除硬编码 `0.2.0`，统一从 `moon.mod` 解析版本并通过 `verify_canonical_cli_artifact.mjs` 精确校验（含 6 项负向故障注入自检）
 - [x] `REVIEW_02975f0/boundary.py` 8/8 与 `REVIEW_02975f0/release_check.py` exit `0`
-- [x] `scripts/verify_external_pocketflow.mjs` 39/39 原始轨迹端到端用例（含 16 项原始格式边界）+ 4 项定向门禁阴性自检
-- [x] `docs/release-0.3.0-migration.md` 与 `docs/release-0.3.0-draft.md` 已就绪
-- [ ] 远端 CI 12 项作业在真实 `0.3.0` 元数据候选分支全绿（待 `release/0.3.0-rc` 推送后确认）
-- [ ] 待显式授权后执行 `moon publish`、创建正式 GitHub Release，并验证全新独立工程 `moon add baiheyuan2233/trajectlint@0.3.0`
+- [x] `REVIEW_046f03d/price_precision.py` 6/6（`precision.diff` + 非有限数/超长/超指数有界拒收）
+- [x] `scripts/verify_external_pocketflow.mjs` 39/39 原始轨迹端到端用例 + 11/11 精度与有界拒收回归 + 4 项定向门禁阴性自检
+- [x] `docs/release-0.3.0-migration.md` 与 `docs/release-0.3.0-draft.md` 已就绪（8 族 / 17 项策略、精确金额字符串建议、RC 与正式版边界明确）
+- [x] 前序基线 `046f03dbbdf4381e3ff9eb43168d51787a449e57`（`release/0.3.0-rc`）Run [`52912032146`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52912032146) 12/12 `success`
+- [ ] 最终候选提交在 `release/0.3.0-rc` 上完成 12/12 远端 CI 并下载 canonical CLI 归档与 SHA-256 记录
+
+## 4. 获维护者正式授权后的发布操作清单（当前未执行）
+
+1. 将已核验通过的 `release/0.3.0-rc` 合并至 `main`；确认 `main` 最终 SHA 与核验提交一致且远端 CI 12/12 全绿（若产生新 merge commit，须按新 SHA 重新构建并核验双包）。
+2. 在干净检出根目录执行 `moon publish` 发布 `baiheyuan2233/trajectlint@0.3.0`（切勿覆盖历史 `0.2.0` 文档或黑客松报名材料）。
+3. 创建 GitHub Release `v0.3.0`，附带**通过 6 项矩阵核验的 Linux CI canonical CLI 归档**及其 `.files.json`（不混用 Windows 本地产物哈希）。
+4. 在全新无 `moon.work` 的独立目录执行 `moon add baiheyuan2233/trajectlint@0.3.0`，验证新 API `verify_field_bindings*` 在 **JS 与 WasmGC** 双后端编译运行通过，并归档实测结果后再对外宣布正式可安装。
 
 ## 4. 诚实边界与剩余限制
 

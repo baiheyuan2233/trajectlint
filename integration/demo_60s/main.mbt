@@ -2,7 +2,7 @@
 /// Genuine Three-Library 60-Second Comparison Demo:
 ///   1. 123123213weqw/moon_scrub@0.5.2  -> @scrub.redact + @scrub.verify_clean
 ///   2. moonbitstack/mooneval@0.2.2     -> @traj.failed_step
-///   3. baiheyuan2233/trajectlint@0.2.0 -> @tl.audit_jsonl (legacy GO) vs
+///   3. baiheyuan2233/trajectlint@0.3.0-rc -> @tl.audit_jsonl (legacy GO) vs
 ///      @tl.audit_provenance_jsonl(..., ProvenanceConfig::strict()) (HOLD R08-FUTURE-EVIDENCE)
 fn check_scrub_clean(text : String) -> Bool {
   let res = @scrub.redact(text)
@@ -116,13 +116,13 @@ fn main {
     "[10-20s] mooneval@0.2.2    (traj.failed_step)       : PASS (steps=[\{steps_csv}])",
   )
   println(
-    "[20-32s] trajectlint@0.2.0 (audit_jsonl legacy)     : GO (score=\{legacy_rep.score}/100) <-- missed cross-turn future evidence",
+    "[20-32s] trajectlint@0.3.0-rc (audit_jsonl legacy)  : GO (score=\{legacy_rep.score}/100) <-- missed cross-turn future evidence",
   )
   println(
-    "[32-48s] trajectlint@0.2.0 (strict provenance)      : HOLD (score=\{strict_bad.score}/100) @ \{future_loc} (R08-FUTURE-EVIDENCE)",
+    "[32-48s] trajectlint@0.3.0-rc (strict provenance)   : HOLD (score=\{strict_bad.score}/100) @ \{future_loc} (R08-FUTURE-EVIDENCE)",
   )
   println("         message=\"\{future_msg}\" (zero_echo=\{zero_echo})")
   println(
-    "[48-60s] trajectlint@0.2.0 (fixed control, strict)  : GO (score=\{strict_fixed.score}/100, verified=\{strict_fixed.summary.verified_citations}, failed=\{strict_fixed.summary.failed_citations})",
+    "[48-60s] trajectlint@0.3.0-rc (fixed, strict)       : GO (score=\{strict_fixed.score}/100, verified=\{strict_fixed.summary.verified_citations}, failed=\{strict_fixed.summary.failed_citations})",
   )
 }

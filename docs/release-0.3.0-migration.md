@@ -35,7 +35,8 @@
 
 ## 4. PocketFlow 演示适配层（`snapshot_to_moonbit.py`，仓内示例）
 
-- 解码外层请求与嵌套 JSONL 均采用严格重复键检查（含 `\uXXXX` 转义等价键，任一顺序均拒收；合法单次转义键仍通过）。
+- 解码外层请求与嵌套 JSONL 均采用严格重复键检查（含 `\uXXXX` 转义等价键，任一顺序均拒收；合法单次转义键仍通过），并使用 `parse_float=Decimal` 与 `parse_constant` 拒收非有限数（`NaN` / `Infinity`），有界限制十进制字面量长度 `<= 64`、绝对指数 `<= 30`。
+- **精确金额传参建议**：精确金额请使用**十进制字符串**（如 `"89.00"`）；若调用侧已将金额转为 IEEE-754 `float`，丢失的精度无法在适配层恢复。
 - 严格校验 `turns`、`citations`、`tool_calls`、`asserted_claims` 元素类型及 `call_ids` 非空字符串（拒绝 `null` / 字符串元素、数字/布尔 ID，零 `str()` / `int()` 强转，零 `AttributeError` 崩溃）。
 - 强制受控回答正文与 `asserted_claims` 逐字段对齐及单回答范围，禁止 `has_unparsed_override=false` 清除解析错误。
 

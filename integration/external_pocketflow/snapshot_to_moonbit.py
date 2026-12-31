@@ -53,6 +53,36 @@ class _DuplicateJsonKeyError(ValueError):
     pass
 
 
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+class _DecimalBoundError(ValueError):
+    pass
+
+
+_MAX_DECIMAL_LITERAL_LEN = 64
+_MAX_DECIMAL_ABS_EXPONENT = 30
+
+
+def _reject_json_constant(_token: str) -> Any:
+    raise _NonFiniteJsonError("non_finite_json_number")
+
+
+def _parse_bounded_decimal(raw_str: str) -> Decimal:
+    if len(raw_str) > _MAX_DECIMAL_LITERAL_LEN:
+        raise _DecimalBoundError("decimal_literal_too_long")
+    try:
+        d = Decimal(raw_str)
+    except (InvalidOperation, ValueError):
+        raise _DecimalBoundError("invalid_decimal_literal")
+    if not d.is_finite():
+        raise _NonFiniteJsonError("non_finite_json_number")
+    if d != 0 and abs(d.adjusted()) > _MAX_DECIMAL_ABS_EXPONENT:
+        raise _DecimalBoundError("decimal_exponent_out_of_range")
+    return d
+
+
 def _no_dup_object_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in pairs:
@@ -65,7 +95,12 @@ def _no_dup_object_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
 def _strict_json_loads(raw_text: str) -> Any:
     if not isinstance(raw_text, str):
         raise ValueError("invalid_json")
-    return json.loads(raw_text.strip(), object_pairs_hook=_no_dup_object_pairs_hook)
+    return json.loads(
+        raw_text.strip(),
+        object_pairs_hook=_no_dup_object_pairs_hook,
+        parse_float=_parse_bounded_decimal,
+        parse_constant=_reject_json_constant,
+    )
 
 
 def _is_nonempty_str(val: Any) -> bool:
@@ -96,27 +131,36 @@ def _require_strict_int(val: Any, min_val: int) -> Optional[int]:
     return val
 
 
-def _require_strict_decimal(val: Any) -> Optional[Decimal]:
-    """Strict finite non-negative Decimal check: rejects bool, None, NaN/Inf, negative."""
+def _validate_strict_decimal(val: Any) -> Tuple[Optional[Decimal], Optional[str]]:
+    """Bounded finite non-negative Decimal check returning fixed reason codes."""
     if val is None or isinstance(val, bool):
-        return None
+        return None, "invalid_assertion_price_amount"
     if isinstance(val, float):
-        # Convert float via str to preserve decimal representation (e.g. 13.75),
-        # never truncating.
         s = repr(val)
     elif isinstance(val, (int, str, Decimal)):
         s = str(val).strip()
     else:
-        return None
+        return None, "invalid_assertion_price_amount"
     if not s:
-        return None
+        return None, "invalid_assertion_price_amount"
+    if len(s) > _MAX_DECIMAL_LITERAL_LEN:
+        return None, "decimal_literal_too_long"
     try:
         d = Decimal(s)
     except (InvalidOperation, ValueError):
-        return None
-    if not d.is_finite() or d < 0:
-        return None
-    return d
+        return None, "invalid_assertion_price_amount"
+    if not d.is_finite():
+        return None, "non_finite_json_number"
+    if d < 0:
+        return None, "invalid_assertion_price_amount"
+    if d != 0 and abs(d.adjusted()) > _MAX_DECIMAL_ABS_EXPONENT:
+        return None, "decimal_exponent_out_of_range"
+    return d, None
+
+
+def _require_strict_decimal(val: Any) -> Optional[Decimal]:
+    d, err = _validate_strict_decimal(val)
+    return d if err is None else None
 
 
 def _format_canonical_decimal(d: Decimal) -> str:
@@ -277,9 +321,9 @@ def _validate_assertion_record(cl: Any) -> Tuple[Optional[str], Optional[Dict[st
             norm["currency"] = cur
 
     if "price_amount" in req and "price_amount" in cl:
-        dec = _require_strict_decimal(cl["price_amount"])
+        dec, dec_err = _validate_strict_decimal(cl["price_amount"])
         if dec is None:
-            _push_unique(errs, "invalid_assertion_price_amount")
+            _push_unique(errs, dec_err or "invalid_assertion_price_amount")
         else:
             norm["price_dec"] = dec
             norm["price_amount"] = _format_canonical_decimal(dec)
@@ -468,6 +512,10 @@ def adapt_pocketflow_snapshot(
         doc = _strict_json_loads(jsonl_line)
     except _DuplicateJsonKeyError:
         return _fail_result("duplicate_json_key", parse_status="error")
+    except _NonFiniteJsonError:
+        return _fail_result("non_finite_json_number", parse_status="error")
+    except _DecimalBoundError as exc:
+        return _fail_result(str(exc), parse_status="error")
     except Exception:
         return _fail_result("invalid_jsonl", parse_status="error")
 
@@ -788,6 +836,12 @@ def _main() -> None:
         req = _strict_json_loads(sys.stdin.read())
     except _DuplicateJsonKeyError:
         sys.stderr.write(json.dumps({"ok": False, "error": "duplicate_json_key"}) + "\n")
+        sys.exit(2)
+    except _NonFiniteJsonError:
+        sys.stderr.write(json.dumps({"ok": False, "error": "non_finite_json_number"}) + "\n")
+        sys.exit(2)
+    except _DecimalBoundError as exc:
+        sys.stderr.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
         sys.exit(2)
     except Exception:
         sys.stderr.write(json.dumps({"ok": False, "error": "invalid_request_json"}) + "\n")

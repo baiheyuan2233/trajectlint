@@ -5,7 +5,7 @@ import {join, resolve} from 'node:path'
 
 // Real overlapping dual-tool async producer demonstration (Stage D).
 // Honest layer separation:
-//   - Audit engine: Pure MoonBit (`trajectlint@0.2.0` compiled JS release bridge inside CLI bundle)
+//   - Audit engine: Pure MoonBit (version read from root `moon.mod`, compiled JS release bridge inside CLI bundle)
 //   - Orchestration runtime: Node.js JavaScript Promise barrier scheduler (offline synthetic tools)
 //   - Integration kind: Self-built demo (`independent_third_party_adoption: 0`)
 // True execution overlap guarantee:

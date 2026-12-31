@@ -21,19 +21,19 @@ fn main {
     required_claims_total: 2,
     has_unparsed_factual_text: false,
     citations: [
-      { claim_id: "in_stock", role: "supporting", call_ids: ["c_st"] },
-      { claim_id: "sale_price", role: "supporting", call_ids: ["c_pr"] },
+      { claim_id: "in_stock", role: "supporting", call_ids: ["c_st"], },
+      { claim_id: "sale_price", role: "supporting", call_ids: ["c_pr"], },
     ],
     assertions: [
       {
         claim_id: "in_stock",
         call_ids: ["c_st"],
-        expected_fields: [{ key: "stock_status", value: EnumVal("in_stock") }],
+        expected_fields: [{ key: "stock_status", value: EnumVal("in_stock"), }],
       },
       {
         claim_id: "sale_price",
         call_ids: ["c_pr"],
-        expected_fields: [{ key: "price_amount", value: DecimalVal(89L, 0) }],
+        expected_fields: [{ key: "price_amount", value: DecimalVal(89L, 0), }],
       },
     ],
     evidence: [
@@ -41,13 +41,13 @@ fn main {
         call_id: "c_st",
         status: "success",
         delivered_at: "2026-12-01T00:00:02Z",
-        fields: [{ key: "stock_status", value: Unknown }],
+        fields: [{ key: "stock_status", value: Unknown, }],
       },
       {
         call_id: "c_pr",
         status: "success",
         delivered_at: "2026-12-01T00:00:05Z",
-        fields: [{ key: "price_amount", value: DecimalVal(8900L, 2) }],
+        fields: [{ key: "price_amount", value: DecimalVal(8900L, 2), }],
       },
     ],
   }
@@ -88,19 +88,19 @@ fn main {
     required_claim_ids: ["z_first", "a_second"],
     has_unparsed_factual_text: false,
     citations: [
-      { claim_id: "z_first", role: "supporting", call_ids: ["c1"] },
-      { claim_id: "a_second", role: "supporting", call_ids: ["c2"] },
+      { claim_id: "z_first", role: "supporting", call_ids: ["c1"], },
+      { claim_id: "a_second", role: "supporting", call_ids: ["c2"], },
     ],
     assertions: [
       {
         claim_id: "z_first",
         call_ids: ["c1"],
-        expected_fields: [{ key: "units", value: IntVal(99L) }],
+        expected_fields: [{ key: "units", value: IntVal(99L), }],
       },
       {
         claim_id: "a_second",
         call_ids: ["c2"],
-        expected_fields: [{ key: "units", value: IntVal(12L) }],
+        expected_fields: [{ key: "units", value: IntVal(12L), }],
       },
     ],
     evidence: [
@@ -108,13 +108,13 @@ fn main {
         call_id: "c1",
         status: "success",
         delivered_at: "2026-12-01T00:00:06Z",
-        fields: [{ key: "units", value: IntVal(12L) }],
+        fields: [{ key: "units", value: IntVal(12L), }],
       },
       {
         call_id: "c2",
         status: "success",
         delivered_at: "2026-12-01T00:00:06Z",
-        fields: [{ key: "units", value: IntVal(12L) }],
+        fields: [{ key: "units", value: IntVal(12L), }],
       },
     ],
   }

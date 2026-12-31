@@ -539,6 +539,52 @@ expectGateFail('gate_neg_all_reject', () => ({
   overall_pass: false, overall_verdict: 'ADAPTER_REJECTED', reason_codes: ['blocked'], overall_verified_rate_bps: 0,
 }))
 
+// 6 precision regressions + 5 bounded/safety checks (via raw JSON stdin into snapshot_to_moonbit.py)
+const precisionResults = []
+const runRawAdapterCli = (caseId, rawJson, expectExit, expectErrCode = null, expectVerdict = null) => {
+  const proc = spawnSync(pyBin, ['-B', join(dir, 'snapshot_to_moonbit.py')], {
+    input: rawJson,
+    encoding: 'utf8',
+  })
+  assert.equal(proc.status, expectExit, `${caseId}: expected exit ${expectExit}, got ${proc.status} (${proc.stderr})`)
+  if (expectExit === 0) {
+    const payloadObj = JSON.parse(proc.stdout)
+    const mb = runMoonBitPayloadBoth(caseId, payloadObj)
+    assert.equal(mb.verdict, expectVerdict, `${caseId}: expected verdict ${expectVerdict}, got ${mb.verdict}`)
+    precisionResults.push({case_id: caseId, exit: 0, verdict: mb.verdict})
+  } else {
+    const errObj = JSON.parse(proc.stderr)
+    assert.ok(errObj.ok === false && typeof errObj.error === 'string', `${caseId}: invalid stderr error JSON`)
+    if (expectErrCode) {
+      assert.ok(errObj.error.includes(expectErrCode), `${caseId}: expected ${expectErrCode} in ${errObj.error}`)
+    }
+    precisionResults.push({case_id: caseId, exit: proc.status, error: errObj.error})
+  }
+}
+
+const mkPrecisionRaw = token => {
+  const baseClaims = structuredClone(allDet.asserted_claims)
+  baseClaims.find(c => c.claim_id === 'sale_price').price_amount = '__PREC_TOKEN__'
+  return JSON.stringify({jsonl: allDet.jsonl, asserted_claims: baseClaims, required_claim_ids: reqIds})
+    .replace('"__PREC_TOKEN__"', token)
+}
+runRawAdapterCli('p_unquoted_89', mkPrecisionRaw('89'), 0, null, 'VERIFIED')
+runRawAdapterCli('p_unquoted_89_00', mkPrecisionRaw('89.00'), 0, null, 'VERIFIED')
+runRawAdapterCli('p_unquoted_89_01', mkPrecisionRaw('89.01'), 2, 'text_assertion_price_amount_mismatch')
+runRawAdapterCli('p_unquoted_89_plus_1e_16', mkPrecisionRaw('89.0000000000000001'), 2, 'text_assertion_price_amount_mismatch')
+runRawAdapterCli('p_quoted_89_plus_1e_16', mkPrecisionRaw('"89.0000000000000001"'), 2, 'text_assertion_price_amount_mismatch')
+runRawAdapterCli('p_unquoted_89_minus_1e_16', mkPrecisionRaw('88.9999999999999999'), 2, 'text_assertion_price_amount_mismatch')
+runRawAdapterCli('p_non_finite_nan', mkPrecisionRaw('NaN'), 2, 'non_finite_json_number')
+runRawAdapterCli('p_non_finite_inf', mkPrecisionRaw('Infinity'), 2, 'non_finite_json_number')
+runRawAdapterCli('p_overlong_decimal', mkPrecisionRaw(`"89.${'0'.repeat(70)}"`), 2, 'decimal_literal_too_long')
+runRawAdapterCli('p_extreme_exponent', mkPrecisionRaw('1e500'), 2, 'decimal_exponent_out_of_range')
+{
+  const docWithFloat = JSON.parse(allDet.jsonl)
+  docWithFloat.meta_latency_ms = 12.5
+  const benignRaw = JSON.stringify({jsonl: JSON.stringify(docWithFloat), asserted_claims: allDet.asserted_claims, required_claim_ids: reqIds})
+  runRawAdapterCli('p_benign_metadata_float_no_decimal_leak', benignRaw, 0, null, 'VERIFIED')
+}
+
 const summary = {
   ok: true,
   upstream_url: meta.upstream_url,
@@ -553,6 +599,11 @@ const summary = {
   outbound_messages_or_prs: false,
   patch_verified_clean_apply: true,
   wasm_js_parity: true,
+  precision_regression_suite: {
+    ok: true,
+    cases_total: precisionResults.length,
+    cases_passed: precisionResults.length,
+  },
   raw_trajectory_e2e_suite: {
     ok: true,
     cases_total: e2eResults.length,

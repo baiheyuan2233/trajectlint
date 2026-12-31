@@ -15,12 +15,13 @@
 2. **因果诊断、最小复现、策略对照与离线工作台**
    - `causal_graph.mbt` / `causal_analysis.mbt` / `root_cause.mbt`：区分 `Explicit` / `Inferred` 边，按 `ProvableViolation` / `CandidateRootCause` / `InsufficientEvidence` 三类认识论输出零回显根因诊断。
    - `dependency_slice.mbt` / `minimizer.mbt`：反向依赖切片 + 确定性 `ddmin`。
-   - `wait_replay.mbt`：7 类反事实策略对照与 Pareto 前沿。
+   - `wait_replay.mbt`：**8 族（17 项）**等待与重试策略对照与 Pareto 前沿，严格区分 **1 族观察基线**（`immediate_answer`，`observed`）、**6 族反事实等待/暂缓策略**（`wait_first_delivery`、`fixed_wait`、`wait_all_required`、`percentile_budget` P90/P95、`abstain_on_timeout`、`delay_claim_on_partial`，`counterfactual_estimate`）与 **1 族需重跑验证的超时重试策略**（`timeout_then_retry`，`unverifiable_requires_rerun`）。
    - `scripts/build_lab.mjs`：五页离线 WasmGC 工作台（严格 `connect-src 'none'` CSP）。
 3. **PocketFlow 演示适配层严格化（仓内维护者插桩示例）**
-   - 严格 JSON 重复键（含 `\uXXXX` 转义等价键）与嵌套数组/字段类型校验，消除 `str()` / `int()` 强转与空元素崩溃。
+   - 严格 JSON 重复键（含 `\uXXXX` 转义等价键）、十进制精确解析（`parse_float=Decimal` + `parse_constant` 拒收 `NaN`/`Infinity` + 有界长度 `<= 64` 与指数 `|exp| <= 30`；避免 `89.0000000000000001` / `88.9999999999999999` 被浮点舍入为 `89`）与嵌套数组/字段类型校验，消除 `str()` / `int()` 强转与空元素崩溃。
+   - **金额精度建议**：调用方传入精确金额时应优先使用**十进制字符串**（如 `"89.00"`）；若调用方已先经 IEEE-754 `float` 舍入，适配层无法恢复已丢失精度。
    - 受控回答正文、`asserted_claims`、实际 `citations` 与工具证据四方对齐；离线三步对照演示（正常 `89` → 仅改正文 `137` 整条未通过 `0` bps → 工具更新 `137` 重跑通过）。
-   - 39 项原始轨迹端到端用例 + 4 项定向阴性门禁自检全部纳入 CI。
+   - 39 项原始轨迹端到端用例 + 11 项精度与有界拒收回归 + 4 项定向阴性门禁自检全部纳入 CI。
 4. **CI 单一版本来源与严格产物校验**
    - `.github/workflows/stable_check.yml` 仅从根 `moon.mod` 解析一次版本号并通过 job output 传递给全部 6 个矩阵作业；新增 `scripts/verify_canonical_cli_artifact.mjs` 精确校验文件名、SHA-256、文件数、清单版本与冒烟运行（含 6 项负向故障注入自检）。
    - 修正 `cmd/main/main.mbt` 与 `scripts/demo_live_async_producer.mjs` 运行时版本输出。

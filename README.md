@@ -1,11 +1,12 @@
-# TrajectLint (`v0.2.0`)
+# TrajectLint (`v0.3.0-rc` · 已发布稳定版 `v0.2.0`)
 
 **Agent 轨迹因果完整性与隐私审计引擎**  
 **Pure MoonBit Agent Trajectory Causal Integrity & Privacy Audit Engine**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Language: MoonBit](https://img.shields.io/badge/Language-MoonBit-purple.svg)](https://www.moonbitlang.com/)
-[![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-green.svg)](moon.mod)
+[![Candidate: 0.3.0-rc](https://img.shields.io/badge/Candidate-0.3.0--rc-blue.svg)](moon.mod)
+[![Stable: 0.2.0](https://img.shields.io/badge/Stable-0.2.0-green.svg)](https://mooncakes.io/docs/baiheyuan2233/trajectlint)
 **[安装 v0.2.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint)** · [发布源码](https://github.com/baiheyuan2233/trajectlint/tree/6cfddc6e603864f3dc6fd715275b1c2688181ec5) · [下载离线演示与 CLI](https://github.com/baiheyuan2233/trajectlint/actions/runs/52712910257#artifacts)（选择 `trajectlint-replay`，下载需登录 GitHub） · [三种使用场景与复验](docs/release-0.2.0.md)
 
 **工具已完成，助手就一定收到了结果吗？收到了就一定真正用了吗？**  
@@ -41,11 +42,11 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 
 ## 仓库新增 · Agent 故障诊断、最小复现与反事实策略引擎（v0.3 开发分支）
 
-> **发布口径**：`moon.mod` 仍保持 `0.2.0`，不覆盖已发布的 Mooncakes `0.2.0`；下列能力已在本仓库纯 MoonBit 核心与离线 WasmGC 工作台中实现并验证，计划在后续 `0.3.0` 统一发布。
+> **发布口径**：当前候选分支 `release/0.3.0-rc` 的根 `moon.mod` 已切换为 `0.3.0`（Release Candidate，**尚未**执行 `moon publish` 或创建 GitHub Release）；已发布的 Mooncakes `0.2.0` 保持未改动。下列能力已在纯 MoonBit 核心与离线 WasmGC 工作台中实现并验证。
 
 1. **因果依赖图与根因定位**（`causal_graph.mbt` / `causal_analysis.mbt` / `root_cause.mbt`）：将用户输入、助手回答、工具启动/完成/交付、引用、重试建模为有向图，区分 `Explicit` 与 `Inferred`（纯时间顺序绝不当作因果）；提供非递归 `O(V+E)` Kahn 拓扑排序、迭代 Tarjan SCC 环检测、反向 BFS 与 DAG 关键路径，并按 `ProvableViolation` / `CandidateRootCause` / `InsufficientEvidence` 三类认识论输出零原值回显诊断。
 2. **最小故障复现引擎**（`dependency_slice.mbt` / `minimizer.mbt`）：结合行隔离、反向依赖切片（含 `retry_of` 与最早用户锚点闭包）、确定性种子 `ddmin` 和 FNV-1a 结果缓存，严格校验重审后的 Schema、逻辑引用绑定与零新增合成错误；默认仅输出诊断 JSON，`--write-repro` 会先独立脱敏并重审（拒绝导出 `R06-*`/`R07-*` 或残留隐私风险）。10,003 调用合成重试超时样本实测缩减至 2 调用（`99.98%`）。明确标注局部最小 / 依赖切片，不宣称全局最优。
-3. **7 类反事实策略对照与 Pareto 前沿**（`wait_replay.mbt`）：对照 `immediate_answer`、`fixed_wait`、`wait_all_required`、`percentile_budget`（P90/P95）、`abstain_on_timeout`、`delay_claim_on_partial` 和 `timeout_then_retry`（强制标记 `unverifiable_requires_rerun`，绝不用模拟 `GO` 覆盖真实 `HOLD`），输出精确整数最近秩 `P50/P95/P99` 与可验证 Pareto 前沿。
+3. **8 族（17 项）等待与重试策略对照与 Pareto 前沿**（`wait_replay.mbt`）：严格区分 **1 族观察基线**（`immediate_answer`，`observed`）、**6 族反事实等待/暂缓策略**（`wait_first_delivery`、`fixed_wait`、`wait_all_required`、`percentile_budget` P90/P95、`abstain_on_timeout`、`delay_claim_on_partial`，`counterfactual_estimate`）与 **1 族需重跑验证的超时重试策略**（`timeout_then_retry`，`unverifiable_requires_rerun`，绝不用模拟 `GO` 覆盖真实 `HOLD`），输出精确整数最近秩 `P50/P95/P99` 与可验证 Pareto 前沿。
 4. **五页离线 WasmGC 故障诊断工作台**（`scripts/build_lab.mjs`）：`Overview` / `Timeline` / `Causal Graph` / `Minimal Reproducer` / `Policy Lab`，严格 `connect-src 'none'` CSP、零 WasmGC 宿主导入、大图聚合分页、脱敏报告导出。
 5. **纯 MoonBit 轨迹采集 SDK**（`recorder.mbt`）：记录 `trace_id`、`call_id`、`parent_call_id`、`started_at`、`finished_at`、`delivered_at`、`answer_at`、`citation_ids`、`retry_of`；缺失交付时间或引用时绝不伪造字段，直接产出 `HOLD` / `InsufficientEvidence`。
 
@@ -80,7 +81,7 @@ node scripts/build_lab.mjs
 
 > **重要口径提示**：基础 `node cli.mjs`（不带 `--provenance-strict`）**仅运行 `R00`–`R07` 隐私与轨迹级检查，不启用回答级因果证据追溯**，因此对跨轮未来证据会返回 `0 / GO`。**发布门禁请务必使用 `--provenance-strict` 或 `scripts/audit_unified.mjs`**。
 
-从独立 CLI 发行包 `_build/publish/trajectlint-cli-0.2.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过）解压后进入该目录，将下列命令中的 `scripts/audit_unified.mjs` 替换为 `audit_unified.mjs`。以下命令按源码仓库路径展示，需先构建核心和适配器 JS 桥。
+从独立 CLI 候选包 `_build/publish/trajectlint-cli-0.3.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过；正式发布版 `0.2.0` 文档见 `docs/release-0.2.0.md`）解压后进入该目录，将下列命令中的 `scripts/audit_unified.mjs` 替换为 `audit_unified.mjs`。以下命令按源码仓库路径展示，需先构建核心和适配器 JS 桥。
 
 ```sh
 # 1. [推荐发布门禁] 严格回答级证据追溯 -> 退出码 1 (HOLD, R08-FUTURE-EVIDENCE)
