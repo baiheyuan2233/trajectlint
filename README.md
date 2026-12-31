@@ -12,7 +12,7 @@
 请严格区分三个层次：
 1. **已交付（Delivered）**：异步工具的结果已在回答时刻前抵达消费端（`delivered_at <= answer_at`）。
 2. **已引用（Cited）**：助手在轨迹中显式声明了引用该 `call_id` 的主张（TrajectLint `--provenance-strict` 严格审计校验 **Delivered + Cited**，即 `R08`；单独脱敏不执行 `R08`）。
-3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；本仓库开发版（`main` 分支，预 `0.3.0`）提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中通过单个连续场景的四态对照（答对 / 答错与引用互换 / 主动暂缓 / 证据晚到）展示各指标差异（`independent_third_party_adoption = 0`）。
+3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；本仓库开发版（`main` 分支，预 `0.3.0`）提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中提供离线三步对照（正常 `89` → 仅改正文为 `137` 时时序 `GO` 但整条回答核验 `MISMATCH` 且通过率为 `0` → 工具真实更新为 `137` 重跑后 `VERIFIED`，另附未知库存暂缓与晚到对照，`independent_third_party_adoption = 0`）。
    - 注意：`Used` 在本项目中**严格限定**为受控结构化字段一致性与输入干预试验，**不能证明模型内部实际使用过证据**，也不构成通用自然语言事实核查。
 
 ### 稳定版（Mooncakes `0.2.0`）与开发版（`main`，预 `0.3.0`）分栏

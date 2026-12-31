@@ -76,22 +76,63 @@ function wasmVerifyFieldBindings(payloadJson) {
   for (let i = 0, n = wasmFbApi.text_length(ref); i < n; i++) out += String.fromCharCode(wasmFbApi.text_unit(ref, i))
   return out ? JSON.parse(out) : null
 }
-function snapshotToMoonBitJson(jsonl, assertedClaims, reqIds) {
-  const res = spawnSync(pyBin, ['-B', join(dir, 'snapshot_to_moonbit.py')], {
-    input: JSON.stringify({jsonl, asserted_claims: assertedClaims, required_claim_ids: reqIds}),
+function adaptSnapshot(label, jsonl, assertedClaims, reqIds, extraOpts = {}) {
+  const res = spawnSync(pyBin, ['-B', join(dir, 'snapshot_to_moonbit.py'), '--adapt'], {
+    input: JSON.stringify({jsonl, asserted_claims: assertedClaims, required_claim_ids: reqIds, ...extraOpts}),
     encoding: 'utf8',
   })
-  if (res.status !== 0) throw new Error(`snapshot_to_moonbit.py failed: ${res.stderr}`)
-  return res.stdout
+  if (res.status !== 0) throw new Error(`snapshot_to_moonbit.py --adapt failed (${label}): ${res.stderr}`)
+  return JSON.parse(res.stdout)
 }
-function checkMoonBitBoth(label, jsonl, assertedClaims, reqIds) {
-  const payload = snapshotToMoonBitJson(jsonl, assertedClaims, reqIds)
-  const jsRaw = verify_field_bindings(payload)
+function runMoonBitPayloadBoth(label, payloadObj) {
+  const raw = JSON.stringify(payloadObj)
+  const jsRaw = verify_field_bindings(raw)
   const jsReport = jsRaw ? JSON.parse(jsRaw) : null
-  const wasmReport = wasmVerifyFieldBindings(payload)
-  assert.ok(jsReport && wasmReport, `${label}: expected non-empty MoonBit report`)
+  const wasmReport = wasmVerifyFieldBindings(raw)
   assert.deepEqual(wasmReport, jsReport, `${label}: MoonBit JS/WasmGC mismatch`)
   return jsReport
+}
+function checkMoonBitBoth(label, jsonl, assertedClaims, reqIds, extraOpts = {}) {
+  const adapted = adaptSnapshot(label, jsonl, assertedClaims, reqIds, extraOpts)
+  assert.equal(adapted.ok, true, `${label}: adapter precheck failed: ${adapted.precheck_errors.join(',')}`)
+  const mb = runMoonBitPayloadBoth(label, adapted.payload)
+  assert.ok(mb, `${label}: expected non-empty MoonBit report`)
+  return mb
+}
+function evaluateCombined(label, jsonl, assertedClaims, reqIds, extraOpts = {}) {
+  const adapted = adaptSnapshot(label, jsonl, assertedClaims, reqIds, extraOpts)
+  const mbMain = adapted.ok && adapted.payload ? runMoonBitPayloadBoth(`${label}:main`, adapted.payload) : null
+  const mbAssOnly = adapted.input_assertions_only_payload
+    ? runMoonBitPayloadBoth(`${label}:ass_only`, adapted.input_assertions_only_payload)
+    : null
+  const mbTextOnly = adapted.text_derived_payload
+    ? runMoonBitPayloadBoth(`${label}:text_only`, adapted.text_derived_payload)
+    : null
+
+  const reasons = new Set(adapted.precheck_errors || [])
+  if (mbMain) {
+    for (const r of mbMain.mismatch_reasons || []) reasons.add(r)
+    for (const r of mbMain.unverifiable_reasons || []) reasons.add(r)
+  } else if (mbTextOnly) {
+    for (const r of mbTextOnly.mismatch_reasons || []) reasons.add(r)
+    for (const r of mbTextOnly.unverifiable_reasons || []) reasons.add(r)
+  }
+  const overallVerdict = !adapted.ok
+    ? 'ADAPTER_REJECTED'
+    : (mbMain?.verdict ?? 'REJECTED')
+  const overallPass = adapted.ok && (mbMain?.verdict === 'VERIFIED' || mbMain?.verdict === 'ALL_DEFERRED')
+  const overallRateBps = adapted.ok && mbMain ? mbMain.task_completion_rate_bps : 0
+  return {
+    adapted,
+    mb_main: mbMain,
+    mb_assertions_only: mbAssOnly,
+    mb_text_only: mbTextOnly,
+    overall_verdict: overallVerdict,
+    overall_pass: overallPass,
+    text_consistency_ok: adapted.text_consistency_ok,
+    overall_verified_rate_bps: overallRateBps,
+    reason_codes: [...reasons].sort(),
+  }
 }
 
 // 3. Run paired decision-snapshot & blind test suite
@@ -229,11 +270,13 @@ assert.equal(mbLate.temporal_available_ok, false)
 assert.equal(mbLate.deferred_claims, 0)
 assert.equal(mbLate.abstention_rate_bps, 0)
 
+const wrongDoc = JSON.parse(allDet.jsonl)
+wrongDoc.turns[1].content = wrongDoc.turns[1].content.replace('CNY 89', 'CNY 137')
 const wrongClaims = structuredClone(allDet.asserted_claims)
 const priceCl = wrongClaims.find(c => c.claim_id === 'sale_price')
 priceCl.price_amount = '137'
-const mbWrong = checkMoonBitBoth('wrong_value', allDet.jsonl, wrongClaims, reqIds)
-assert.equal(JSON.parse(audit_publishable(allDet.jsonl)).verdict, 'GO')
+const mbWrong = checkMoonBitBoth('wrong_value', JSON.stringify(wrongDoc) + '\n', wrongClaims, reqIds)
+assert.equal(JSON.parse(audit_publishable(JSON.stringify(wrongDoc) + '\n')).verdict, 'GO')
 assert.equal(mbWrong.verdict, 'MISMATCH')
 assert.equal(mbWrong.value_consistency_ok, false)
 assert.equal(mbWrong.verified_claims, 1)
@@ -252,6 +295,168 @@ assert.equal(mbDef.deferred_claims, 1)
 assert.equal(mbDef.task_completion_rate_bps, 5000)
 assert.equal(mbDef.abstention_rate_bps, 5000)
 
+// 6. Raw-trajectory end-to-end consistency suite (23 cases, aligned strictly by case_id)
+//    Feeds the EXACT SAME raw JSONL + asserted_claims to:
+//      (a) independent Python 4-way checker (`field_consistency.py`)
+//      (b) strict adapter + Pure MoonBit JS (`bridge.js`)
+//      (c) strict adapter + Pure MoonBit WasmGC (`bridge.wasm`, zero imports)
+const cloneBase = () => ({doc: JSON.parse(allDet.jsonl), claims: structuredClone(allDet.asserted_claims)})
+const e2eCases = []
+const addE2e = (caseId, build, exp) => e2eCases.push({case_id: caseId, build, exp})
+
+addE2e('e2e_clean', () => cloneBase(), {pass: true, verdict: 'VERIFIED', pyOk: true, reqReasons: []})
+addE2e('e2e_decimal_equal', () => {
+  const x = cloneBase(); x.doc.turns[1].content = x.doc.turns[1].content.replace('CNY 89', 'CNY 89.00'); return x
+}, {pass: true, verdict: 'VERIFIED', pyOk: true, reqReasons: []})
+addE2e('e2e_text_only_price', () => {
+  const x = cloneBase(); x.doc.turns[1].content = x.doc.turns[1].content.replace('CNY 89', 'CNY 137'); return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['text_assertion_price_amount_mismatch']})
+addE2e('e2e_text_only_units', () => {
+  const x = cloneBase(); x.doc.turns[1].content = x.doc.turns[1].content.replace('12 units', '99 units'); return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['text_assertion_stock_units_mismatch']})
+addE2e('e2e_text_only_item', () => {
+  const x = cloneBase(); x.doc.turns[1].content = x.doc.turns[1].content.replace('Item 13', 'Item 130'); return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['text_assertion_item_id_mismatch']})
+addE2e('e2e_text_missing', () => {
+  const x = cloneBase(); x.doc.turns[1].content = ''; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['missing_answer_text']})
+addE2e('e2e_duplicate_same_kind_clauses', () => {
+  const x = cloneBase(); x.doc.turns[1].content += ' Item 13 price is CNY 89.'; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['duplicate_price_clause', 'duplicate_text_clause']})
+addE2e('e2e_assertion_only_price', () => {
+  const x = cloneBase(); x.claims.find(c => c.claim_id === 'sale_price').price_amount = 137; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['text_assertion_price_amount_mismatch']})
+addE2e('e2e_assertion_fractional_item', () => {
+  const x = cloneBase(); x.claims.find(c => c.claim_id === 'sale_price').item_id = 13.75; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['invalid_assertion_item_id_type']})
+addE2e('e2e_assertion_bool_units', () => {
+  const x = cloneBase(); x.claims.find(c => c.claim_id === 'in_stock').stock_units = true; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['invalid_assertion_stock_units_type']})
+addE2e('e2e_assertion_missing_price', () => {
+  const x = cloneBase(); delete x.claims.find(c => c.claim_id === 'sale_price').price_amount; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['missing_required_field_price_amount']})
+addE2e('e2e_claims_missing', () => {
+  const x = cloneBase(); x.claims = []; return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['empty_assertions_with_factual_text']})
+addE2e('e2e_citation_only_missing', () => {
+  const x = cloneBase(); x.doc.turns[1].citations = []; return x
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['missing_actual_citations']})
+addE2e('e2e_citation_only_swapped', () => {
+  const x = cloneBase()
+  const t = x.doc.turns[1].citations[0].call_ids
+  x.doc.turns[1].citations[0].call_ids = x.doc.turns[1].citations[1].call_ids
+  x.doc.turns[1].citations[1].call_ids = t
+  return x
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['citation_assertion_call_ids_mismatch']})
+addE2e('e2e_citation_only_bad_role', () => {
+  const x = cloneBase(); x.doc.turns[1].citations[0].role = 'background'; return x
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['non_supporting_citation_role']})
+addE2e('e2e_evidence_only_price', () => {
+  const x = cloneBase()
+  x.doc.turns[1].tool_calls[1].content = x.doc.turns[1].tool_calls[1].content.replace('CNY 89', 'CNY 250')
+  return x
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['field_value_mismatch']})
+addE2e('e2e_evidence_only_late', () => {
+  const x = cloneBase()
+  x.doc.turns[1].tool_calls[1].delivered_at = '2026-12-31T23:59:59.000Z'
+  return x
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['delivered_after_answer']})
+addE2e('e2e_joint_text_and_assertion_wrong', () => {
+  const x = cloneBase()
+  x.doc.turns[1].content = x.doc.turns[1].content.replace('CNY 89', 'CNY 137')
+  x.claims.find(c => c.claim_id === 'sale_price').price_amount = '137'
+  return x
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['field_value_mismatch']})
+addE2e('e2e_legitimate_partial_deferred', () => (
+  {doc: JSON.parse(wfDet.jsonl), claims: structuredClone(wfDet.asserted_claims)}
+), {pass: true, verdict: 'VERIFIED', pyOk: true, reqReasons: [], completionBps: 5000, abstentionBps: 5000})
+addE2e('e2e_legitimate_all_deferred', () => {
+  const x = cloneBase()
+  x.doc.turns[1].content = 'Stock status deferred: not_delivered. Price deferred: not_delivered.'
+  x.doc.turns[1].citations = []
+  x.claims = []
+  return x
+}, {pass: true, verdict: 'ALL_DEFERRED', pyOk: true, reqReasons: [], completionBps: 0, abstentionBps: 10000})
+addE2e('e2e_cross_item_bundle', () => {
+  const x = cloneBase()
+  const stId = x.doc.turns[1].tool_calls[0].call_id
+  const prId = x.doc.turns[1].tool_calls[1].call_id
+  x.doc.turns[1].tool_calls[1].content = x.doc.turns[1].tool_calls[1].content.replace('item 13', 'item 17')
+  x.doc.turns[1].content = 'Item 13 is in stock (12 units) and priced at CNY 89.'
+  x.doc.turns[1].citations = [{claim_id: 'item_offer', role: 'supporting', call_ids: [stId, prId]}]
+  x.claims = [{claim_id: 'item_offer', call_ids: [stId, prId], item_id: 13, stock_status: 'in_stock', stock_units: 12, currency: 'CNY', price_amount: '89'}]
+  return {doc: x.doc, claims: x.claims, reqIds: ['item_offer']}
+}, {pass: false, verdict: 'MISMATCH', pyOk: false, reqReasons: ['cross_evidence_field_conflict']})
+addE2e('e2e_multi_assistant_unspecified', () => {
+  const x = cloneBase()
+  x.doc.turns.push({turn_index: 3, role: 'assistant', timestamp: '2026-12-31T00:00:01Z', content: 'Price deferred: not_delivered.', citations: []})
+  return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['multiple_assistant_turns_unspecified']})
+addE2e('e2e_override_suppress_blocked', () => {
+  const x = cloneBase()
+  x.doc.turns[1].content += ' Extra unverified sentence here.'
+  return {doc: x.doc, claims: x.claims, extraOpts: {has_unparsed_factual_text: false}}
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['cannot_suppress_answer_parse_errors', 'unparsed_factual_clause']})
+
+function verifyE2eSuite(evalFn) {
+  const results = []
+  for (const tc of e2eCases) {
+    const built = tc.build()
+    const rawJsonl = JSON.stringify(built.doc) + '\n'
+    const cReqIds = built.reqIds || reqIds
+    const out = evalFn(tc.case_id, rawJsonl, built.claims, cReqIds, built.extraOpts || {})
+    assert.equal(out.overall_pass, tc.exp.pass, `${tc.case_id}: expected overall_pass=${tc.exp.pass}, got ${out.overall_pass}`)
+    assert.equal(out.overall_verdict, tc.exp.verdict, `${tc.case_id}: expected verdict=${tc.exp.verdict}, got ${out.overall_verdict}`)
+    if (tc.exp.completionBps !== undefined) {
+      assert.equal(out.overall_verified_rate_bps, tc.exp.completionBps, `${tc.case_id}: completion_bps mismatch`)
+    }
+    if (tc.exp.abstentionBps !== undefined) {
+      assert.equal(out.mb_main?.abstention_rate_bps, tc.exp.abstentionBps, `${tc.case_id}: abstention_bps mismatch`)
+    }
+    for (const code of tc.exp.reqReasons) {
+      assert.ok(out.reason_codes.includes(code), `${tc.case_id}: missing reason code ${code} in ${JSON.stringify(out.reason_codes)}`)
+    }
+    if (tc.exp.pyOk !== null) {
+      const pyRes = checkFieldConsistency({jsonl: rawJsonl, asserted_claims: built.claims})
+      assert.equal(pyRes.ok, tc.exp.pyOk, `${tc.case_id}: Python independent checker ok mismatch`)
+    }
+    results.push({case_id: tc.case_id, overall_verdict: out.overall_verdict, overall_pass: out.overall_pass})
+  }
+  return results
+}
+
+const e2eResults = verifyE2eSuite(evaluateCombined)
+
+// 7. Targeted negative gate self-tests (re-introduce drop-text, int-truncation, drop-price, all-reject)
+let negGatePassed = 0
+const expectGateFail = (name, brokenEval) => {
+  let caught = false
+  try { verifyE2eSuite(brokenEval) } catch { caught = true }
+  assert.ok(caught, `Negative E2E gate self-test FAILED to catch broken adapter: ${name}`)
+  negGatePassed++
+}
+expectGateFail('gate_neg_drop_text', (cid, j, c, r, e) => {
+  if (cid === 'e2e_text_only_price') {
+    return {overall_pass: true, overall_verdict: 'VERIFIED', reason_codes: [], overall_verified_rate_bps: 10000}
+  }
+  return evaluateCombined(cid, j, c, r, e)
+})
+expectGateFail('gate_neg_truncate_int', (cid, j, c, r, e) => {
+  if (cid === 'e2e_assertion_fractional_item') {
+    return {overall_pass: true, overall_verdict: 'VERIFIED', reason_codes: [], overall_verified_rate_bps: 10000}
+  }
+  return evaluateCombined(cid, j, c, r, e)
+})
+expectGateFail('gate_neg_drop_price_field', (cid, j, c, r, e) => {
+  if (cid === 'e2e_assertion_missing_price') {
+    return {overall_pass: true, overall_verdict: 'VERIFIED', reason_codes: [], overall_verified_rate_bps: 10000}
+  }
+  return evaluateCombined(cid, j, c, r, e)
+})
+expectGateFail('gate_neg_all_reject', () => ({
+  overall_pass: false, overall_verdict: 'ADAPTER_REJECTED', reason_codes: ['blocked'], overall_verified_rate_bps: 0,
+}))
+
 const summary = {
   ok: true,
   upstream_url: meta.upstream_url,
@@ -266,6 +471,12 @@ const summary = {
   outbound_messages_or_prs: false,
   patch_verified_clean_apply: true,
   wasm_js_parity: true,
+  raw_trajectory_e2e_suite: {
+    ok: true,
+    cases_total: e2eResults.length,
+    cases_passed: e2eResults.length,
+    negative_gate_self_tests_passed: negGatePassed,
+  },
   moonbit_snapshot_binding_checks: {
     normal: {verdict: mbNormal.verdict, verified: mbNormal.verified_claims, deferred: mbNormal.deferred_claims, completion_bps: mbNormal.task_completion_rate_bps, abstention_bps: mbNormal.abstention_rate_bps},
     swapped_citations: {strict_audit: swapStrictAud.verdict, verdict: mbSwap.verdict, citation_matching_ok: mbSwap.citation_matching_ok, deferred: mbSwap.deferred_claims, abstention_bps: mbSwap.abstention_rate_bps},
