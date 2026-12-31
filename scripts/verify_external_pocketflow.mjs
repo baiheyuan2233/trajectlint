@@ -123,6 +123,10 @@ function evaluateCombined(label, jsonl, assertedClaims, reqIds, extraOpts = {}) 
   const overallPass = adapted.ok && (mbMain?.verdict === 'VERIFIED' || mbMain?.verdict === 'ALL_DEFERRED')
   const overallRateBps = adapted.ok && mbMain ? mbMain.task_completion_rate_bps : 0
   return {
+    parse_status: adapted.parse_status ?? (adapted.ok ? 'ok' : 'error'),
+    adapter_status: adapted.adapter_status ?? (adapted.ok ? 'accepted' : 'rejected'),
+    field_binding_status: mbMain ? mbMain.verdict : 'not_run',
+    combined_status: overallVerdict,
     adapted,
     mb_main: mbMain,
     mb_assertions_only: mbAssOnly,
@@ -398,15 +402,82 @@ addE2e('e2e_override_suppress_blocked', () => {
   return {doc: x.doc, claims: x.claims, extraOpts: {has_unparsed_factual_text: false}}
 }, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: false, reqReasons: ['cannot_suppress_answer_parse_errors', 'unparsed_factual_clause']})
 
+// 16 raw-format boundary cases (duplicate keys, escaped-equiv keys, normal escaped key,
+// bad array entries, numeric/bool IDs, empty/non-object root, invalid assistant_turn_index)
+const dupRawContent = (key, first) => {
+  const x = cloneBase()
+  const ans = x.doc.turns[1]
+  const raw = JSON.stringify(x.doc)
+  const needle = `"content":${JSON.stringify(ans.content)}`
+  assert.ok(raw.includes(needle), 'needle missing in serialized base doc')
+  const alt = `"${key}":"Item 13 price is CNY 137."`
+  const patched = raw.replace(needle, first ? `${alt},${needle}` : `${needle},${alt}`)
+  return {rawJsonl: patched + '\n', claims: x.claims}
+}
+addE2e('b_duplicate_text_first', () => dupRawContent('content', true), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['duplicate_json_key'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_duplicate_text_reversed', () => dupRawContent('content', false), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['duplicate_json_key'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_escaped_duplicate_first', () => dupRawContent('cont\\u0065nt', true), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['duplicate_json_key'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_escaped_duplicate_reversed', () => dupRawContent('cont\\u0065nt', false), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['duplicate_json_key'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_escaped_normal_key', () => {
+  const x = cloneBase()
+  const ans = x.doc.turns[1]
+  const raw = JSON.stringify(x.doc).replace(`"content":${JSON.stringify(ans.content)}`, `"cont\\u0065nt":${JSON.stringify(ans.content)}`)
+  return {rawJsonl: raw + '\n', claims: x.claims}
+}, {pass: true, verdict: 'VERIFIED', pyOk: true, reqReasons: [], cliExit: 0, fieldStatus: 'VERIFIED'})
+addE2e('b_nested_duplicate_field', () => {
+  const x = cloneBase()
+  const tc = x.doc.turns[1].tool_calls[0]
+  const raw = JSON.stringify(x.doc).replace(`"status":${JSON.stringify(tc.status)}`, `"status":"failed","status":${JSON.stringify(tc.status)}`)
+  return {rawJsonl: raw + '\n', claims: x.claims}
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['duplicate_json_key'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_null_extra_citation', () => {
+  const x = cloneBase(); x.doc.turns[1].citations.push(null); return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_citation_entry'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_string_extra_citation', () => {
+  const x = cloneBase(); x.doc.turns[1].citations.push('invalid'); return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_citation_entry'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_null_extra_call', () => {
+  const x = cloneBase(); x.doc.turns[1].tool_calls.push(null); return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_tool_call_entry'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_numeric_tool_id', () => {
+  const x = cloneBase()
+  const call = x.doc.turns[1].tool_calls[0]
+  const old = call.call_id
+  call.call_id = 123
+  for (const obj of [...x.doc.turns[1].citations, ...x.claims]) {
+    obj.call_ids = obj.call_ids.map(v => (v === old ? '123' : v))
+  }
+  return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_tool_call_id'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_bool_tool_id', () => {
+  const x = cloneBase()
+  x.doc.turns[1].tool_calls[0].call_id = true
+  return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_tool_call_id'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_empty_call_id_in_citation', () => {
+  const x = cloneBase()
+  x.doc.turns[1].citations[0].call_ids = ['']
+  return x
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_citation_call_ids'], cliExit: 1, fieldStatus: 'not_run'})
+addE2e('b_empty_object_root', () => ({rawJsonl: '{}\n', claims: []}), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_turns'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_non_object_root', () => ({rawJsonl: '[1,2,3]\n', claims: []}), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['root_must_be_object'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_invalid_turn_entry', () => ({rawJsonl: '{"turns":[null]}\n', claims: []}), {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_turn_entry'], cliExit: 2, fieldStatus: 'not_run'})
+addE2e('b_invalid_assistant_turn_index', () => {
+  const x = cloneBase(); return {doc: x.doc, claims: x.claims, extraOpts: {assistant_turn_index: true}}
+}, {pass: false, verdict: 'ADAPTER_REJECTED', pyOk: null, reqReasons: ['invalid_assistant_turn_index'], fieldStatus: 'not_run'})
+
 function verifyE2eSuite(evalFn) {
   const results = []
   for (const tc of e2eCases) {
     const built = tc.build()
-    const rawJsonl = JSON.stringify(built.doc) + '\n'
+    const rawJsonl = built.rawJsonl !== undefined ? built.rawJsonl : (JSON.stringify(built.doc) + '\n')
     const cReqIds = built.reqIds || reqIds
     const out = evalFn(tc.case_id, rawJsonl, built.claims, cReqIds, built.extraOpts || {})
     assert.equal(out.overall_pass, tc.exp.pass, `${tc.case_id}: expected overall_pass=${tc.exp.pass}, got ${out.overall_pass}`)
     assert.equal(out.overall_verdict, tc.exp.verdict, `${tc.case_id}: expected verdict=${tc.exp.verdict}, got ${out.overall_verdict}`)
+    if (tc.exp.fieldStatus !== undefined && out.field_binding_status !== undefined) {
+      assert.equal(out.field_binding_status, tc.exp.fieldStatus, `${tc.case_id}: field_binding_status mismatch`)
+    }
     if (tc.exp.completionBps !== undefined) {
       assert.equal(out.overall_verified_rate_bps, tc.exp.completionBps, `${tc.case_id}: completion_bps mismatch`)
     }
@@ -416,11 +487,22 @@ function verifyE2eSuite(evalFn) {
     for (const code of tc.exp.reqReasons) {
       assert.ok(out.reason_codes.includes(code), `${tc.case_id}: missing reason code ${code} in ${JSON.stringify(out.reason_codes)}`)
     }
+    if (tc.exp.cliExit !== undefined) {
+      const cli = spawnSync(process.execPath, ['cli.mjs', '--provenance-strict', '-'], {input: rawJsonl, encoding: 'utf8'})
+      assert.equal(cli.status, tc.exp.cliExit, `${tc.case_id}: CLI exit mismatch (expected ${tc.exp.cliExit}, got ${cli.status})`)
+    }
     if (tc.exp.pyOk !== null) {
       const pyRes = checkFieldConsistency({jsonl: rawJsonl, asserted_claims: built.claims})
       assert.equal(pyRes.ok, tc.exp.pyOk, `${tc.case_id}: Python independent checker ok mismatch`)
     }
-    results.push({case_id: tc.case_id, overall_verdict: out.overall_verdict, overall_pass: out.overall_pass})
+    results.push({
+      case_id: tc.case_id,
+      parse_status: out.parse_status ?? 'unknown',
+      adapter_status: out.adapter_status ?? 'unknown',
+      field_binding_status: out.field_binding_status ?? 'unknown',
+      combined_status: out.overall_verdict,
+      overall_pass: out.overall_pass,
+    })
   }
   return results
 }

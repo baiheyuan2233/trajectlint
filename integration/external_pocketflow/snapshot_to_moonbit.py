@@ -48,6 +48,33 @@ from field_consistency import (
 CHECKER_SCOPE = "structured_field_binding_only_not_general_fact_checking"
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
+
+class _DuplicateJsonKeyError(ValueError):
+    pass
+
+
+def _no_dup_object_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _DuplicateJsonKeyError("duplicate_json_key")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    if not isinstance(raw_text, str):
+        raise ValueError("invalid_json")
+    return json.loads(raw_text.strip(), object_pairs_hook=_no_dup_object_pairs_hook)
+
+
+def _is_nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and len(val) > 0
+
+
+def _is_str_list_nonempty_items(val: Any) -> bool:
+    return isinstance(val, list) and all(_is_nonempty_str(x) for x in val)
+
 _REQUIRED_FIELDS: Dict[str, Tuple[str, ...]] = {
     "in_stock": ("item_id", "stock_status", "stock_units"),
     "sale_price": ("item_id", "currency", "price_amount"),
@@ -201,7 +228,7 @@ def _validate_assertion_record(cl: Any) -> Tuple[Optional[str], Optional[Dict[st
         return cid, None, ["unknown_assertion_claim_id"]
 
     call_ids_raw = cl.get("call_ids")
-    if not isinstance(call_ids_raw, list) or not all(isinstance(x, str) for x in call_ids_raw):
+    if not _is_str_list_nonempty_items(call_ids_raw):
         _push_unique(errs, "invalid_assertion_call_ids")
         call_ids: List[str] = []
     else:
@@ -281,10 +308,47 @@ def _expected_fields_from_norm(cid: str, norm: Dict[str, Any]) -> List[Dict[str,
     return fields
 
 
-def _extract_evidence(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _validate_and_extract_evidence(turns: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Strictly validate every turn's `tool_calls` (ZERO str() coercion, ZERO
+    element filtering, ZERO crashes) and extract typed evidence records.
+    """
     evidence: List[Dict[str, Any]] = []
+    errs: List[str] = []
     for t in turns:
-        for tc in t.get("tool_calls", []):
+        if not isinstance(t, dict):
+            continue
+        if "tool_calls" not in t:
+            continue
+        tcs = t["tool_calls"]
+        if not isinstance(tcs, list):
+            _push_unique(errs, "invalid_tool_calls_type")
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                _push_unique(errs, "invalid_tool_call_entry")
+                continue
+            call_id = tc.get("call_id")
+            if not _is_nonempty_str(call_id):
+                _push_unique(errs, "invalid_tool_call_id")
+                continue
+            tool_name = tc.get("tool_name")
+            if not _is_nonempty_str(tool_name):
+                _push_unique(errs, "invalid_tool_name")
+                continue
+            status = tc.get("status")
+            if not _is_nonempty_str(status):
+                _push_unique(errs, "invalid_tool_status")
+                continue
+            if "content" in tc and not isinstance(tc["content"], str):
+                _push_unique(errs, "invalid_tool_content_type")
+                continue
+            delivered_at_val: Optional[str] = None
+            if "delivered_at" in tc and tc["delivered_at"] is not None:
+                if not _is_nonempty_str(tc["delivered_at"]):
+                    _push_unique(errs, "invalid_tool_delivered_at")
+                    continue
+                delivered_at_val = tc["delivered_at"]
+
             kind, parsed = _parse_tool_evidence_independent(tc)
             fields: List[Dict[str, Any]] = []
             iid = _require_strict_int(parsed.get("item_id"), 1)
@@ -294,10 +358,10 @@ def _extract_evidence(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 fields.append({"key": "item_id", "type": "unknown"})
 
             if kind == "stock":
-                status = parsed.get("stock_status")
+                s_status = parsed.get("stock_status")
                 units = _require_strict_int(parsed.get("stock_units"), 0)
-                if status in ("in_stock", "out_of_stock") and parsed.get("valid"):
-                    fields.append({"key": "stock_status", "type": "enum", "value": status})
+                if s_status in ("in_stock", "out_of_stock") and parsed.get("valid"):
+                    fields.append({"key": "stock_status", "type": "enum", "value": s_status})
                 else:
                     fields.append({"key": "stock_status", "type": "unknown"})
                 if units is not None and parsed.get("valid"):
@@ -317,14 +381,14 @@ def _extract_evidence(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     fields.append({"key": "price_amount", "type": "unknown"})
 
             ev_row: Dict[str, Any] = {
-                "call_id": str(tc.get("call_id", "")),
-                "status": str(tc.get("status", "")),
+                "call_id": call_id,
+                "status": status,
                 "fields": fields,
             }
-            if tc.get("delivered_at") is not None:
-                ev_row["delivered_at"] = str(tc["delivered_at"])
+            if delivered_at_val is not None:
+                ev_row["delivered_at"] = delivered_at_val
             evidence.append(ev_row)
-    return evidence
+    return evidence, errs
 
 
 def _build_moonbit_payload(
@@ -371,6 +435,24 @@ def _select_assistant_turn(
     return matches[0], None
 
 
+def _fail_result(code: str, parse_status: str = "error") -> Dict[str, Any]:
+    return {
+        "checker_scope": CHECKER_SCOPE,
+        "ok": False,
+        "parse_status": parse_status,
+        "adapter_status": "rejected",
+        "text_consistency_ok": False,
+        "assertion_schema_ok": False,
+        "is_legit_all_deferred": False,
+        "precheck_errors": [code],
+        "text_clause_counts": {},
+        "claim_alignments": [],
+        "payload": None,
+        "input_assertions_only_payload": None,
+        "text_derived_payload": None,
+    }
+
+
 def adapt_pocketflow_snapshot(
     jsonl_line: str,
     asserted_claims: List[Dict[str, Any]],
@@ -383,70 +465,80 @@ def adapt_pocketflow_snapshot(
     `tool_calls` returning strictly anonymous diagnostics plus validated payloads.
     """
     try:
-        doc = json.loads(jsonl_line.strip())
+        doc = _strict_json_loads(jsonl_line)
+    except _DuplicateJsonKeyError:
+        return _fail_result("duplicate_json_key", parse_status="error")
     except Exception:
-        return {
-            "checker_scope": CHECKER_SCOPE,
-            "ok": False,
-            "text_consistency_ok": False,
-            "assertion_schema_ok": False,
-            "precheck_errors": ["invalid_jsonl"],
-            "claim_alignments": [],
-            "payload": None,
-            "input_assertions_only_payload": None,
-            "text_derived_payload": None,
-        }
+        return _fail_result("invalid_jsonl", parse_status="error")
 
-    turns = doc.get("turns", [])
-    if not isinstance(turns, list):
-        return {
-            "checker_scope": CHECKER_SCOPE,
-            "ok": False,
-            "text_consistency_ok": False,
-            "assertion_schema_ok": False,
-            "precheck_errors": ["invalid_turns"],
-            "claim_alignments": [],
-            "payload": None,
-            "input_assertions_only_payload": None,
-            "text_derived_payload": None,
-        }
+    if not isinstance(doc, dict):
+        return _fail_result("root_must_be_object", parse_status="error")
+
+    if assistant_turn_index is not None and (isinstance(assistant_turn_index, bool) or not isinstance(assistant_turn_index, int)):
+        return _fail_result("invalid_assistant_turn_index", parse_status="ok")
+
+    turns = doc.get("turns")
+    if not isinstance(turns, list) or len(turns) == 0:
+        return _fail_result("invalid_turns", parse_status="ok")
+
+    for t in turns:
+        if not isinstance(t, dict):
+            return _fail_result("invalid_turn_entry", parse_status="ok")
+        if not _is_nonempty_str(t.get("role")):
+            return _fail_result("invalid_turn_role", parse_status="ok")
 
     ans_turn, sel_err = _select_assistant_turn(turns, assistant_turn_index)
     if sel_err is not None or ans_turn is None:
-        return {
-            "checker_scope": CHECKER_SCOPE,
-            "ok": False,
-            "text_consistency_ok": False,
-            "assertion_schema_ok": False,
-            "precheck_errors": [sel_err or "missing_assistant_turn"],
-            "claim_alignments": [],
-            "payload": None,
-            "input_assertions_only_payload": None,
-            "text_derived_payload": None,
-        }
+        return _fail_result(sel_err or "missing_assistant_turn", parse_status="ok")
+
+    ans_ts_raw = ans_turn.get("timestamp")
+    if not _is_nonempty_str(ans_ts_raw):
+        return _fail_result("invalid_answer_timestamp", parse_status="ok")
+    answer_at = ans_ts_raw
 
     ans_content_raw = ans_turn.get("content")
     ans_text = ans_content_raw if isinstance(ans_content_raw, str) else ""
-    answer_at = str(ans_turn.get("timestamp", ""))
-    citations_raw = ans_turn.get("citations") or []
-    citations: List[Dict[str, Any]] = [
-        {
-            "claim_id": str(c.get("claim_id", "")),
-            "role": str(c.get("role", "")),
-            "call_ids": [str(x) for x in (c.get("call_ids") or [])],
-        }
-        for c in citations_raw
-        if isinstance(c, dict)
-    ]
+
+    precheck_errors: List[str] = []
+    text_ok = True
+    assertion_schema_ok = True
+
+    citations: List[Dict[str, Any]] = []
+    if "citations" in ans_turn:
+        citations_raw = ans_turn["citations"]
+        if not isinstance(citations_raw, list):
+            _push_unique(precheck_errors, "invalid_citations_type")
+        else:
+            for c in citations_raw:
+                if not isinstance(c, dict):
+                    _push_unique(precheck_errors, "invalid_citation_entry")
+                    continue
+                c_claim_id = c.get("claim_id")
+                c_role = c.get("role")
+                c_call_ids = c.get("call_ids")
+                if not _is_nonempty_str(c_claim_id):
+                    _push_unique(precheck_errors, "invalid_citation_claim_id")
+                    continue
+                if not _is_nonempty_str(c_role):
+                    _push_unique(precheck_errors, "invalid_citation_role")
+                    continue
+                if not _is_str_list_nonempty_items(c_call_ids):
+                    _push_unique(precheck_errors, "invalid_citation_call_ids")
+                    continue
+                citations.append({
+                    "claim_id": c_claim_id,
+                    "role": c_role,
+                    "call_ids": list(c_call_ids),
+                })
+
     cit_pos_by_key: Dict[str, int] = {}
     for idx, c in enumerate(citations, start=1):
         if c["claim_id"] and c["claim_id"] not in cit_pos_by_key:
             cit_pos_by_key[c["claim_id"]] = idx
 
-    evidence = _extract_evidence(turns)
-    precheck_errors: List[str] = []
-    text_ok = True
-    assertion_schema_ok = True
+    evidence, ev_errors = _validate_and_extract_evidence(turns)
+    for ee in ev_errors:
+        _push_unique(precheck_errors, ee)
 
     if not isinstance(ans_content_raw, str):
         text_ok = False
@@ -653,6 +745,8 @@ def adapt_pocketflow_snapshot(
     return {
         "checker_scope": CHECKER_SCOPE,
         "ok": ok,
+        "parse_status": "ok",
+        "adapter_status": "accepted" if ok else "rejected",
         "text_consistency_ok": text_ok,
         "assertion_schema_ok": assertion_schema_ok,
         "is_legit_all_deferred": is_legit_all_deferred,
@@ -690,7 +784,17 @@ def build_field_binding_payload(
 
 
 def _main() -> None:
-    req = json.loads(sys.stdin.read())
+    try:
+        req = _strict_json_loads(sys.stdin.read())
+    except _DuplicateJsonKeyError:
+        sys.stderr.write(json.dumps({"ok": False, "error": "duplicate_json_key"}) + "\n")
+        sys.exit(2)
+    except Exception:
+        sys.stderr.write(json.dumps({"ok": False, "error": "invalid_request_json"}) + "\n")
+        sys.exit(2)
+    if not isinstance(req, dict) or "jsonl" not in req or "asserted_claims" not in req:
+        sys.stderr.write(json.dumps({"ok": False, "error": "invalid_request_schema"}) + "\n")
+        sys.exit(2)
     if "--adapt" in sys.argv[1:]:
         out = adapt_pocketflow_snapshot(
             jsonl_line=req["jsonl"],

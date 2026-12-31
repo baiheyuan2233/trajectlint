@@ -20,7 +20,7 @@
 | 分支 / 来源 | 包含的公开 API | 安装与一键复验 | 备注 |
 | :--- | :--- | :--- | :--- |
 | **稳定版：Mooncakes `0.2.0`**（已发布） | `audit_jsonl`、`audit_trajectories`、`redact_sensitive`、`audit_publishable_jsonl`、`ProvenanceStreamSession::new_publishable`、`B2TwoPassSession::new_publishable` | `moon add baiheyuan2233/trajectlint@0.2.0`（见 [最小稳定版示例](examples/registry_smoke_consumer/main.mbt) 与 [v0.2.0 复验](docs/release-0.2.0.md)） | **不包含** `verify_field_bindings*`；用 `0.2.0` 缓存编译开发版消费者会报 `Error [4021]` 缺新符号 |
-| **开发版：`main` 分支**（预 `0.3.0`，未发布） | 上述全部稳定 API + 可选 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json` + `diagnose_causal` / `minimize_fault` / `compare_policies` | `node scripts/verify_package.mjs && node scripts/verify_out_of_repo_field_binding_consumer.mjs`（仓外解压候选归档并跑 `js` 与 `wasm-gc`） | `integration/field_binding_consumer` 为**仓内本地工作区示例**，非独立第三方采用；迁移与发布门禁见 [v0.3.0 清单](docs/release-0.3.0-checklist.md) |
+| **候选版：`release/0.3.0-rc`**（`0.3.0` RC，未发布） | 上述全部稳定 API + 可选 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json` + `diagnose_causal` / `minimize_fault` / `compare_policies` | `node scripts/verify_package.mjs && node scripts/verify_out_of_repo_field_binding_consumer.mjs`（仓外解压候选归档并跑 `js` 与 `wasm-gc`） | `integration/field_binding_consumer` 为**仓内本地工作区示例**，非独立第三方采用；详见 [v0.3.0 迁移指南](docs/release-0.3.0-migration.md)、[发行说明草稿](docs/release-0.3.0-draft.md) 与 [发布清单](docs/release-0.3.0-checklist.md) |
 
 ```sh
 node scripts/demo_pocketflow_decision_tradeoff.mjs

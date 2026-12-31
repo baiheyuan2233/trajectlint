@@ -175,7 +175,7 @@ try {
 
   console.log(JSON.stringify({
     ok: true,
-    audit_engine: 'Pure MoonBit (trajectlint@0.2.0 compiled JS release bridge)',
+    audit_engine: `Pure MoonBit (trajectlint@${ver} compiled JS release bridge)`,
     orchestration_runtime: 'Node.js JavaScript Promise barrier scheduler (offline synthetic tools)',
     integration_kind: 'self_built_demo',
     cwd_style: 'outside_repo_cjk_with_spaces',

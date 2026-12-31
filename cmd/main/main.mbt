@@ -1,7 +1,7 @@
 ///|
 fn main {
   println("============================================================")
-  println("  TrajectLint v0.2.0 — Pure MoonBit Agent Trajectory QA")
+  println("  TrajectLint v0.3.0 — Pure MoonBit Agent Trajectory QA")
   println("============================================================\n")
 
   // Demo 1: Clean, compliant multi-turn trajectory (including RFC 9110 Section 5.3.2.1 & real 404)

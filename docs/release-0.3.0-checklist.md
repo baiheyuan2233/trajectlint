@@ -1,6 +1,6 @@
 # TrajectLint `v0.3.0` 候选发布与迁移检查清单（尚未发布）
 
-> **当前发布状态**：`moon.mod` 仍保持 `version = "0.2.0"`，本轮**不**执行 `moon publish`，**不**覆盖已发布的 Mooncakes `0.2.0`，**不**修改已提交报名材料。
+> **当前发布状态**：当前位于候选分支 `release/0.3.0-rc`（根 `moon.mod` 已切换为 `version = "0.3.0"` 进行候选构建与全量 CI 验证），本轮**不**执行 `moon publish`，**不**创建正式 GitHub Release，**不**覆盖已发布的 Mooncakes `0.2.0`，**不**修改已提交报名材料。
 
 ## 1. 稳定版 `0.2.0` vs 开发版 `main`（候选 `0.3.0`）API 对照
 
@@ -35,14 +35,12 @@
 - [x] `REVIEW_0f99514/binding.mjs` 11/11（JS === WasmGC）
 - [x] `REVIEW_cae495e/adapter.py` 11/11（JS === WasmGC，拒绝只改正文/小数截断/缺必填金额，保持 `89 == 89.00`）
 - [x] `scripts/verify_field_binding_contract.mjs` 56/56 三方共享输入差分 + 5 项阴性对照自检
-- [x] `scripts/verify_external_pocketflow.mjs` 23/23 原始轨迹端到端用例 + 4 项定向门禁阴性自检
-- [x] `scripts/demo_pocketflow_decision_tradeoff.mjs` 离线三步对照（89 -> 仅改正文 137 未通过 -> 工具更新 137 重跑通过）
-- [x] `scripts/verify_package.mjs` 仓外独立解包、LF 行尾、零多余文件与双打包哈希一致
-- [x] `scripts/verify_out_of_repo_field_binding_consumer.mjs`（保持已发布 `0.2.0` 报 `Error [4021]` 预期对照，仓外候选包 `js`/`wasm-gc` 通过）
-- [x] 全部历史回归（`fields.py` 10/10、`answer_probe.py`、`paired_check.py` 保留 P90 偏差、`verify_all_clean_clone.mjs` 69/69）
-- [x] 远端 CI 12 项作业全绿
-- [ ] 待显式确认发布时：将 `moon.mod` 从 `0.2.0` 升级至 `0.3.0`，撰写正式 `docs/release-0.3.0.md`
-- [ ] 执行 `moon publish` 并验证全新独立工程 `moon add baiheyuan2233/trajectlint@0.3.0`
+- [x] `.github/workflows/stable_check.yml` 消除硬编码 `0.2.0`，统一从 `moon.mod` 解析版本并通过 `verify_canonical_cli_artifact.mjs` 精确校验（含 6 项负向故障注入自检）
+- [x] `REVIEW_02975f0/boundary.py` 8/8 与 `REVIEW_02975f0/release_check.py` exit `0`
+- [x] `scripts/verify_external_pocketflow.mjs` 39/39 原始轨迹端到端用例（含 16 项原始格式边界）+ 4 项定向门禁阴性自检
+- [x] `docs/release-0.3.0-migration.md` 与 `docs/release-0.3.0-draft.md` 已就绪
+- [ ] 远端 CI 12 项作业在真实 `0.3.0` 元数据候选分支全绿（待 `release/0.3.0-rc` 推送后确认）
+- [ ] 待显式授权后执行 `moon publish`、创建正式 GitHub Release，并验证全新独立工程 `moon add baiheyuan2233/trajectlint@0.3.0`
 
 ## 4. 诚实边界与剩余限制
 

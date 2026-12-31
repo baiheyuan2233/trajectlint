@@ -91,6 +91,7 @@ const steps = [
   ['eval_pipeline', process.execPath, ['scripts/eval_pipeline.mjs']],
   ['build_cli_bundle', process.execPath, ['scripts/build_cli_bundle.mjs']],
   ['verify_cli_bundle', process.execPath, ['scripts/verify_cli_bundle.mjs']],
+  ['verify_canonical_cli_artifact', process.execPath, ['scripts/verify_canonical_cli_artifact.mjs', '--self-test']],
   ['verify_parity', process.execPath, ['scripts/verify_parity.mjs']],
   ['build_replay.py', pyBin, ['scripts/build_replay.py']],
   ['verify_workflows', process.execPath, ['scripts/verify_workflows.mjs']],

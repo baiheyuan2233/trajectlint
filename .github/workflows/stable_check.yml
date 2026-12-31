@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'release/**'
   pull_request:
 
 jobs:
@@ -173,6 +174,7 @@ jobs:
           node scripts/verify_openhands_review.mjs
           node scripts/build_cli_bundle.mjs
           node scripts/verify_cli_bundle.mjs
+          node scripts/verify_canonical_cli_artifact.mjs --self-test
           node scripts/verify_publishable_api.mjs
           node scripts/verify_parity.mjs
           node scripts/verify_acceptance_generator.mjs
@@ -236,6 +238,8 @@ jobs:
     name: canonical-cli-build (ubuntu-latest)
     runs-on: ubuntu-latest
     continue-on-error: false
+    outputs:
+      version: ${{ steps.pkg_version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -246,6 +250,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: Resolve package version from moon.mod
+        id: pkg_version
+        shell: bash
+        run: |
+          VER="$(node -e "const fs=require('fs');const m=fs.readFileSync('moon.mod','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m);if(!m||!/^\d+\.\d+\.\d+$/.test(m[1])){console.error('Invalid or missing semver in moon.mod');process.exit(1)}process.stdout.write(m[1])")"
+          echo "Resolved package version: $VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: moon update & build release bridges
         run: |
@@ -263,13 +275,17 @@ jobs:
       - name: Build canonical standalone CLI bundle
         run: node scripts/build_cli_bundle.mjs
 
+      - name: Verify canonical CLI artifact before upload
+        run: node scripts/verify_canonical_cli_artifact.mjs --self-test
+
       - name: Upload canonical CLI bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: trajectlint-cli-canonical
           path: |
-            _build/publish/trajectlint-cli-0.2.0.zip
-            _build/publish/trajectlint-cli-0.2.0.files.json
+            _build/publish/trajectlint-cli-${{ steps.pkg_version.outputs.version }}.zip
+            _build/publish/trajectlint-cli-${{ steps.pkg_version.outputs.version }}.files.json
+          if-no-files-found: error
 
   cli-bundle-node-matrix:
     name: cli-bundle (${{ matrix.os }}, node ${{ matrix.node }})
@@ -302,8 +318,7 @@ jobs:
           path: _build/canonical
 
       - name: Verify canonical CLI bundle SHA-256 & run under Node ${{ matrix.node }}
-        run: |
-          node -e "const fs=require('fs'),c=require('crypto'),{spawnSync}=require('child_process'),os=require('os'),path=require('path');const m=JSON.parse(fs.readFileSync('_build/canonical/trajectlint-cli-0.2.0.files.json','utf8'));const z='_build/canonical/trajectlint-cli-0.2.0.zip';const h=c.createHash('sha256').update(fs.readFileSync(z)).digest('hex');if(h!==m.zip_sha256)process.exit(1);const d=fs.mkdtempSync(path.join(os.tmpdir(),'tl-canon-'));try{const u=spawnSync(process.platform==='win32'?'tar':'unzip',process.platform==='win32'?['-xf',z,'-C',d]:['-q',z,'-d',d],{encoding:'utf8'});if(u.status!==0)throw new Error(u.stderr);const r1=spawnSync(process.execPath,[path.join(d,'cli.mjs'),'--provenance-strict',path.join(d,'examples/future_evidence.jsonl')],{cwd:d,encoding:'utf8'});const r2=spawnSync(process.execPath,[path.join(d,'cli.mjs'),'--provenance-strict',path.join(d,'examples/future_evidence_fixed.jsonl')],{cwd:d,encoding:'utf8'});if(r1.status!==1||r2.status!==0)throw new Error('canonical run failed: '+r1.status+'/'+r2.status);console.log('CANONICAL_OK',h)}finally{fs.rmSync(d,{recursive:true,force:true})}"
+        run: node scripts/verify_canonical_cli_artifact.mjs --dir _build/canonical --expected-version ${{ needs.canonical-cli-build.outputs.version }}
 
       - name: Build root release JS bridge
         run: |
@@ -322,6 +337,7 @@ jobs:
         run: |
           node scripts/build_cli_bundle.mjs
           node scripts/verify_cli_bundle.mjs
+          node scripts/verify_canonical_cli_artifact.mjs --self-test
           node scripts/verify_parity.mjs
 
   native-ubuntu:
