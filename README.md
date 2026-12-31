@@ -1,27 +1,27 @@
-# TrajectLint (`v0.3.0-rc` · 已发布稳定版 `v0.2.0`)
+# TrajectLint (`v0.3.0` · 历史稳定版 `v0.2.0`)
 
 **Agent 轨迹因果完整性与隐私审计引擎**  
 **Pure MoonBit Agent Trajectory Causal Integrity & Privacy Audit Engine**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Language: MoonBit](https://img.shields.io/badge/Language-MoonBit-purple.svg)](https://www.moonbitlang.com/)
-[![Candidate: 0.3.0-rc](https://img.shields.io/badge/Candidate-0.3.0--rc-blue.svg)](moon.mod)
-[![Stable: 0.2.0](https://img.shields.io/badge/Stable-0.2.0-green.svg)](https://mooncakes.io/docs/baiheyuan2233/trajectlint)
-**[安装 v0.2.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint)** · [发布源码](https://github.com/baiheyuan2233/trajectlint/tree/6cfddc6e603864f3dc6fd715275b1c2688181ec5) · [下载离线演示与 CLI](https://github.com/baiheyuan2233/trajectlint/actions/runs/52712910257#artifacts)（选择 `trajectlint-replay`，下载需登录 GitHub） · [三种使用场景与复验](docs/release-0.2.0.md)
+[![Stable: 0.3.0](https://img.shields.io/badge/Stable-0.3.0-green.svg)](https://mooncakes.io/docs/baiheyuan2233/trajectlint)
+[![GitHub Release: v0.3.0](https://img.shields.io/badge/Release-v0.3.0-blue.svg)](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)
+**[安装 v0.3.0（Mooncakes）](https://mooncakes.io/docs/baiheyuan2233/trajectlint)** · **[下载独立 CLI（GitHub Release v0.3.0）](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)** · [发布源码（`v0.3.0`）](https://github.com/baiheyuan2233/trajectlint/tree/63e13854dc0279b5c8d31ee495701d6e72f6f07e) · [v0.3.0 正式发行说明](docs/release-0.3.0.md) · [0.2.0 → 0.3.0 迁移指南](docs/release-0.3.0-migration.md) · [历史 v0.2.0 发布与复验](docs/release-0.2.0.md)
 
 **工具已完成，助手就一定收到了结果吗？收到了就一定真正用了吗？**  
 请严格区分三个层次：
 1. **已交付（Delivered）**：异步工具的结果已在回答时刻前抵达消费端（`delivered_at <= answer_at`）。
 2. **已引用（Cited）**：助手在轨迹中显式声明了引用该 `call_id` 的主张（TrajectLint `--provenance-strict` 严格审计校验 **Delivered + Cited**，即 `R08`；单独脱敏不执行 `R08`）。
-3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；本仓库开发版（`main` 分支，预 `0.3.0`）提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中提供离线三步对照（正常 `89` → 仅改正文为 `137` 时时序 `GO` 但整条回答核验 `MISMATCH` 且通过率为 `0` → 工具真实更新为 `137` 重跑后 `VERIFIED`，另附未知库存暂缓与晚到对照，`independent_third_party_adoption = 0`）。
+3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；`v0.3.0` 正式版提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中提供离线三步对照（正常 `89` → 仅改正文为 `137` 时时序 `GO` 但整条回答核验 `MISMATCH` 且通过率为 `0` → 工具真实更新为 `137` 重跑后 `VERIFIED`，另附未知库存暂缓与晚到对照，`independent_third_party_adoption = 0`）。
    - 注意：`Used` 在本项目中**严格限定**为受控结构化字段一致性与输入干预试验，**不能证明模型内部实际使用过证据**，也不构成通用自然语言事实核查。
 
-### 稳定版（Mooncakes `0.2.0`）与开发版（`main`，预 `0.3.0`）分栏
+### 稳定版（Mooncakes `0.3.0`）与历史稳定版（Mooncakes `0.2.0`）对照
 
-| 分支 / 来源 | 包含的公开 API | 安装与一键复验 | 备注 |
+| 版本 / 来源 | 包含的公开 API | 安装与一键复验 | 备注 |
 | :--- | :--- | :--- | :--- |
-| **稳定版：Mooncakes `0.2.0`**（已发布） | `audit_jsonl`、`audit_trajectories`、`redact_sensitive`、`audit_publishable_jsonl`、`ProvenanceStreamSession::new_publishable`、`B2TwoPassSession::new_publishable` | `moon add baiheyuan2233/trajectlint@0.2.0`（见 [最小稳定版示例](examples/registry_smoke_consumer/main.mbt) 与 [v0.2.0 复验](docs/release-0.2.0.md)） | **不包含** `verify_field_bindings*`；用 `0.2.0` 缓存编译开发版消费者会报 `Error [4021]` 缺新符号 |
-| **候选版：`release/0.3.0-rc`**（`0.3.0` RC，未发布） | 上述全部稳定 API + 可选 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json` + `diagnose_causal` / `minimize_fault` / `compare_policies` | `node scripts/verify_package.mjs && node scripts/verify_out_of_repo_field_binding_consumer.mjs`（仓外解压候选归档并跑 `js` 与 `wasm-gc`） | `integration/field_binding_consumer` 为**仓内本地工作区示例**，非独立第三方采用；详见 [v0.3.0 迁移指南](docs/release-0.3.0-migration.md)、[发行说明草稿](docs/release-0.3.0-draft.md) 与 [发布清单](docs/release-0.3.0-checklist.md) |
+| **当前稳定版：Mooncakes `0.3.0`**（2026-12-31 正式发布） | 全部 `0.2.0` 稳定 API + 可选 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json` + `diagnose_causal` / `minimize_fault` / `compare_policies` / `replay_wait_partial` | `moon update && moon add baiheyuan2233/trajectlint@0.3.0`（独立 CLI 见 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)） | 已在全新无 `moon.work` 临时工程验证 `js` 与 `wasm-gc` 双端安装运行；详见 [v0.3.0 正式发行说明](docs/release-0.3.0.md)、[迁移指南](docs/release-0.3.0-migration.md) 与 [发布清单](docs/release-0.3.0-checklist.md) |
+| **历史稳定版：Mooncakes `0.2.0`**（2026-12-30 发布，保留未覆盖） | `audit_jsonl`、`audit_trajectories`、`redact_sensitive`、`audit_publishable_jsonl`、`ProvenanceStreamSession::new_publishable`、`B2TwoPassSession::new_publishable` | `moon add baiheyuan2233/trajectlint@0.2.0`（见 [最小稳定版示例](examples/registry_smoke_consumer/main.mbt) 与 [v0.2.0 复验](docs/release-0.2.0.md)） | **不包含** `verify_field_bindings*`；用 `0.2.0` 编译字段绑定消费者按预期报 `Error [4021]` 缺新符号 |
 
 ```sh
 node scripts/demo_pocketflow_decision_tradeoff.mjs
@@ -40,9 +40,9 @@ TrajectLint 是一个纯 MoonBit（核心库零外部依赖）实现的 **Agent 
 
 本功能只在仓库开发版提供，未包含在 Mooncakes 0.2.0 或上方发布时的归档里。模拟固定其他事件，用已知的未来交付时间做事后分析，不改变输入、原始裁决或 CI 放行条件。
 
-## 仓库新增 · Agent 故障诊断、最小复现与反事实策略引擎（v0.3 开发分支）
+## v0.3.0 正式新增 · Agent 故障诊断、最小复现与反事实策略引擎
 
-> **发布口径**：当前候选分支 `release/0.3.0-rc` 的根 `moon.mod` 已切换为 `0.3.0`（Release Candidate，**尚未**执行 `moon publish` 或创建 GitHub Release）；已发布的 Mooncakes `0.2.0` 保持未改动。下列能力已在纯 MoonBit 核心与离线 WasmGC 工作台中实现并验证。
+> **发布口径**：`v0.3.0` 已于 2026-12-31 正式发布至 [Mooncakes `0.3.0`](https://mooncakes.io/docs/baiheyuan2233/trajectlint) 与 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)（标签锁定于 `63e13854dc0279b5c8d31ee495701d6e72f6f07e`）；历史 Mooncakes `0.2.0` 保持未改动。下列能力已在纯 MoonBit 核心与离线 WasmGC 工作台中实现并验证。
 
 1. **因果依赖图与根因定位**（`causal_graph.mbt` / `causal_analysis.mbt` / `root_cause.mbt`）：将用户输入、助手回答、工具启动/完成/交付、引用、重试建模为有向图，区分 `Explicit` 与 `Inferred`（纯时间顺序绝不当作因果）；提供非递归 `O(V+E)` Kahn 拓扑排序、迭代 Tarjan SCC 环检测、反向 BFS 与 DAG 关键路径，并按 `ProvableViolation` / `CandidateRootCause` / `InsufficientEvidence` 三类认识论输出零原值回显诊断。
 2. **最小故障复现引擎**（`dependency_slice.mbt` / `minimizer.mbt`）：结合行隔离、反向依赖切片（含 `retry_of` 与最早用户锚点闭包）、确定性种子 `ddmin` 和 FNV-1a 结果缓存，严格校验重审后的 Schema、逻辑引用绑定与零新增合成错误；默认仅输出诊断 JSON，`--write-repro` 会先独立脱敏并重审（拒绝导出 `R06-*`/`R07-*` 或残留隐私风险）。10,003 调用合成重试超时样本实测缩减至 2 调用（`99.98%`）。明确标注局部最小 / 依赖切片，不宣称全局最优。
@@ -81,7 +81,7 @@ node scripts/build_lab.mjs
 
 > **重要口径提示**：基础 `node cli.mjs`（不带 `--provenance-strict`）**仅运行 `R00`–`R07` 隐私与轨迹级检查，不启用回答级因果证据追溯**，因此对跨轮未来证据会返回 `0 / GO`。**发布门禁请务必使用 `--provenance-strict` 或 `scripts/audit_unified.mjs`**。
 
-从独立 CLI 候选包 `_build/publish/trajectlint-cli-0.3.0.zip`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过；正式发布版 `0.2.0` 文档见 `docs/release-0.2.0.md`）解压后进入该目录，将下列命令中的 `scripts/audit_unified.mjs` 替换为 `audit_unified.mjs`。以下命令按源码仓库路径展示，需先构建核心和适配器 JS 桥。
+从 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0) 下载经过 CI 矩阵验证的独立 CLI 发行包 `trajectlint-cli-0.3.0.zip` 与配套清单 `trajectlint-cli-0.3.0.files.json`（与 Mooncakes 纯库归档分离，内置 `.mjs` ESM 桥、`"type": "module"` `package.json`、共享验证器 `trajectlint_validate.mjs` 及最小示例 `examples/*.jsonl`，已在 `commonjs` / `module` / 无 `package.json` 父目录中实测通过；历史 `0.2.0` 文档见 `docs/release-0.2.0.md`），解压后进入该目录，将下列命令中的 `scripts/audit_unified.mjs` 替换为 `audit_unified.mjs`。以下命令按源码仓库路径展示，需先构建核心和适配器 JS 桥。
 
 ```sh
 # 1. [推荐发布门禁] 严格回答级证据追溯 -> 退出码 1 (HOLD, R08-FUTURE-EVIDENCE)
@@ -147,13 +147,14 @@ echo '{"id":"t","overall_status":"success","turns":[{"turn_index":1,"role":"user
 | **已实现并已验证 (`v0.2.0`)** | 三库联合消费与真实三库 60 秒对照演示 ([`integration/`](integration/README.md)) | 通过本地 `integration/moon.work` 运行 `integration/consumer`（5 条对照场景）及 `integration/demo_60s`（真实调用 `moon_scrub@0.5.2` + `mooneval@0.2.2` + `trajectlint@0.2.0` 完整 5 拍对照） |
 | **已实现并已验证 (`Phase 2`)** | **Answer-level Evidence Provenance（回答级证据追溯）** | 纯 MoonBit [`provenance.mbt`](provenance.mbt) + `cli.mjs --provenance` / `--provenance-strict`：拦截跨轮未来证据引用（`R08-FUTURE-EVIDENCE`）、统一交付时间校验（违规引用不计入 `verified_citations`）、合法并行（`parallel_group`）、显式 `retry_of` 恢复/错序/跨目标/环检测、时钟偏差容忍及严格模式 `P0` 三态阻断；旧 `v0.2.0` 核心 API 保持不变（`integration/consumer/main.mbt` 零改动通过），Phase 2 增量 API 迁移说明见下文 |
 | **已实现并已验证 (`离线适配器`)** | **Moon Trace 离线适配器与冻结评测管线** ([`integration/moon_trace/`](integration/moon_trace/README.md)) | 面向 `guo-dong-123/moon-trace@0.1.3`（MIT）导出格式（Group A：32 条合成输入轨迹 / 64 个 Span，SHA256 已锁定）的纯 MoonBit 只读解析、作用域 ID 投影、结构/时序/隐私审计及显式 sidecar 对照；`scripts/eval_pipeline.mjs` 严格分离 **A/B/C/D** 四组（该 Moon Trace 测试批次 C=0、D=0，OpenHands 公开样本另计） |
-| **已发布** | [Mooncakes v0.2.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint) | 2026-12-30 发布。独立工程从注册表安装，JS 与 WasmGC 均验证了 GO、HOLD 和非法输入拒收。见[版本与重现实验](docs/release-0.2.0.md)。 |
+| **已发布（当前稳定版）** | [Mooncakes v0.3.0](https://mooncakes.io/docs/baiheyuan2233/trajectlint) · [GitHub Release v0.3.0](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0) | 2026-12-31 发布（提交 `63e13854dc0279b5c8d31ee495701d6e72f6f07e`）。全新无 `moon.work` 临时工程实测 `moon add baiheyuan2233/trajectlint@0.3.0`，JS 与 WasmGC 双端通过新增字段绑定 API 与既有 `0.2.0` 冒烟消费。详见[正式发行说明](docs/release-0.3.0.md)。 |
+| **已发布（历史稳定版）** | [Mooncakes v0.2.0](https://mooncakes.io/api/v0/manifest/baiheyuan2233/trajectlint@0.2.0) | 2026-12-30 发布，完整保留未覆盖。详见[历史版本与重现实验](docs/release-0.2.0.md)。 |
 
 ---
 
 ## 安装与消费（区分 MoonBit 库与 Node CLI）
 
-在已有 MoonBit 工程中执行 `moon add baiheyuan2233/trajectlint@0.2.0`。参考[最小消费示例](examples/registry_smoke_consumer/main.mbt)与[安装复验](docs/release-0.2.0.md)。注册表制品内的 README 保存了发布前的状态，当前安装方式以此处及注册表为准。
+在已有 MoonBit 工程中执行 `moon update && moon add baiheyuan2233/trajectlint@0.3.0`（如需历史版本 `0.2.0`，仍可安装 `baiheyuan2233/trajectlint@0.2.0`）。参考[字段绑定消费示例](integration/field_binding_consumer/main.mbt)、[最小稳定版示例](examples/registry_smoke_consumer/main.mbt)与[正式发行说明](docs/release-0.3.0.md)。独立离线 CLI 请直接从 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0) 下载 `trajectlint-cli-0.3.0.zip`。
 
 - **MoonBit 核心库（本地 workspace 开发方式）**：参考 [`integration/moon.work`](integration/moon.work) 与 [`integration/consumer/`](integration/consumer/main.mbt)。发布归档通过 [`.moonignore`](.moonignore) 排除了 `integration/`、`review/`、`scripts/`、`docs/` 等开发目录，确保安装包自身不携带嵌套模块或本地工作区依赖。
 - **Node CLI（从仓库检出目录运行）**：`cli.mjs` 不在 Mooncakes 归档内；发布归档 **包含** `cmd/bridge` 与 `cmd/main` 源码文件，排除了 `cli.mjs`、`cli.test.mjs`、`evaluate.mjs`、`integration/`、`review/`、`scripts/`、`docs/`、`AGENTS.md`、`HACKATHON.md` 等开发文件（由 `node scripts/verify_package.mjs` 自动断言并在独立解压目录验证）。在仓库根目录运行 `moon build --target js` 后通过 `node cli.mjs ...` 使用。
@@ -275,8 +276,8 @@ node scripts/generate_acceptance_manifest.mjs --run --strict
 - **流式等价、压力与规模门禁**：`verify_stream_diff.mjs`、`verify_b2_diff.mjs`、`verify_stress_equiv.mjs`（显式声明流式与全量间 `findings` 顺序不承诺稳定）、`verify_scale_curve_gate.mjs`（18 点精确 `p0_count` / `dup_call_p0` / `unverifiable_citations` / `citation_conserved` 门禁；`bench_scale_curve.mjs` 默认写入 `_build/bench/` 不污染 `docs/`）。
 - **OpenHands 统计边界**：冻结 **128** 条命中表 + **v1 120**（零入样层**禁止**全总体估计）+ **v2 120**（19 层全非零，1 个重叠叶值 / 239 个不同叶值，**不可拼接**）。非二元标签（`MIXED`/`UNCLEAR`/`OUT_OF_SCOPE`）出现时正式指标一律 `null`；有限总体区间采用 Bonferroni 精确超几何 95% 同时区间（全净 `ci[1] > 0`，绝非退化 `[0,0]`）；分母明确命名为“未变更字段中的泄漏比例”（不可当作经典 FNR 或推算召回率）。全部真实样本保持 **`confirmed_n=0, formal_precision=null, unchanged_leak_rate=null, recall=null`**。
 - **两类独立发行归档（严格分离）**：
-  - **纯 MoonBit 核心库归档**（Mooncakes 候选，零外部依赖）：`_build/publish/baiheyuan2233-trajectlint-0.2.0.zip`
-  - **独立本地离线 CLI 归档**（**不在** Mooncakes 包内）：`_build/publish/trajectlint-cli-0.2.0.zip`
+  - **纯 MoonBit 核心库归档**（Mooncakes 正式包，零外部依赖）：`_build/publish/baiheyuan2233-trajectlint-0.3.0.zip`（对应 Mooncakes `0.3.0`）
+  - **独立本地离线 CLI 归档**（**不在** Mooncakes 包内，发布于 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)）：`_build/publish/trajectlint-cli-0.3.0.zip`
 - **明确未运行 / 待人工事项**：Windows Native（缺 MSVC，Linux Native 由 CI `native-ubuntu` 覆盖）、人工双人复核、独立第三方采用（Group D = `0`）与个人申报书。
 
 ### 历史记录（带日期快照，不再作为当前数字）
@@ -321,7 +322,7 @@ node scripts/generate_acceptance_manifest.mjs --run --strict
 ## 项目结构
 
 - `types.mbt` / `timestamp.mbt` / `scanner.mbt` / `parser.mbt` / `auditor.mbt` / `stats.mbt` / `reporter.mbt` — 纯 MoonBit 核心库
-- `cmd/main/main.mbt` — 4 场景演示程序 (`TrajectLint v0.2.0`)
+- `cmd/main/main.mbt` — 4 场景演示程序 (`TrajectLint v0.3.0`)
 - `cmd/bridge/bridge.mbt` — JS ESM 桥接导出 (`audit`, `audit_provenance`, `redact`, `stream_*`, `b2_*`)
 - `cli.mjs` / `cli.test.mjs` / `trajectlint_validate.mjs` — Node.js 24 CLI、共享严格验证器与 11 项端到端测试
 - `evaluate.mjs` — 开发集与保留集基准脚本

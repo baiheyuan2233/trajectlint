@@ -1,6 +1,6 @@
-# TrajectLint `0.2.0` → `0.3.0` 迁移指南（Release Candidate）
+# TrajectLint `0.2.0` → `0.3.0` 迁移指南
 
-> **发布状态**：当前为候选分支 `release/0.3.0-rc`，**尚未**在 Mooncakes 或 GitHub Releases 正式发布 `0.3.0`。已发布的稳定版仍为 `baiheyuan2233/trajectlint@0.2.0`。
+> **发布状态**：`baiheyuan2233/trajectlint@0.3.0` 已于 2026-12-31 基于提交 `63e13854dc0279b5c8d31ee495701d6e72f6f07e` 正式发布至 [Mooncakes](https://mooncakes.io/docs/baiheyuan2233/trajectlint) 与 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)。历史稳定版 `0.2.0` 与其[发布记录](release-0.2.0.md)完整保留，未被覆盖。
 
 ## 1. 向后兼容性总览
 
@@ -42,13 +42,20 @@
 
 ## 5. 安装与升级路径
 
-- **继续使用已发布稳定版 `0.2.0`**（不含 `verify_field_bindings*`）：
+- **升级至最新稳定版 `0.3.0`（Mooncakes，包含 `verify_field_bindings*` 与全部 `0.2.0` 兼容 API）**：
+  ```sh
+  moon update
+  moon add baiheyuan2233/trajectlint@0.3.0
+  ```
+- **独立离线 CLI（GitHub Release `v0.3.0` 附件，不在 Mooncakes 库包内）**：
+  从 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0) 下载 `trajectlint-cli-0.3.0.zip` 与 `trajectlint-cli-0.3.0.files.json`（SHA-256 见 [docs/release-0.3.0.md](release-0.3.0.md)），解压后运行 `node cli.mjs --provenance-strict ...`。
+- **继续保留使用历史稳定版 `0.2.0`**（不含 `verify_field_bindings*`）：
   ```sh
   moon add baiheyuan2233/trajectlint@0.2.0
   ```
-- **本地/仓外复验 `0.3.0` 候选包**（尚未上注册表）：
+- **从发布标签 `v0.3.0` 源码全量复验**：
   ```sh
-  git clone --branch release/0.3.0-rc https://github.com/baiheyuan2233/trajectlint.git
+  git clone --branch v0.3.0 https://github.com/baiheyuan2233/trajectlint.git
   cd trajectlint
   node scripts/verify_all_clean_clone.mjs
   ```

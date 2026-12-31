@@ -1,6 +1,6 @@
-# TrajectLint `v0.3.0` 发行说明草稿（Release Candidate · 尚未发布）
+# TrajectLint `v0.3.0` 发行说明草稿（已归档）
 
-> **注意**：本文件为 `release/0.3.0-rc` 分支上的候选发行说明草稿。**尚未执行 `moon publish`，尚未创建正式 GitHub Release**。
+> **状态更新（2026-12-31）**：`v0.3.0` 已基于提交 `63e13854dc0279b5c8d31ee495701d6e72f6f07e` 正式发布至 [Mooncakes `0.3.0`](https://mooncakes.io/docs/baiheyuan2233/trajectlint) 与 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)。请查阅正式发行说明：[docs/release-0.3.0.md](release-0.3.0.md)。本草稿保留作发布前历史记录。
 
 ## 概述
 

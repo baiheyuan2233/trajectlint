@@ -1,6 +1,6 @@
-# TrajectLint `v0.3.0` 候选发布与迁移检查清单（尚未发布）
+# TrajectLint `v0.3.0` 发布与迁移核对清单（已发布）
 
-> **当前发布状态**：当前位于候选分支 `release/0.3.0-rc`（根 `moon.mod` 已切换为 `version = "0.3.0"` 进行候选构建与全量 CI 验证），本轮**不**执行 `moon publish`，**不**创建正式 GitHub Release，**不**覆盖已发布的 Mooncakes `0.2.0`，**不**修改已提交报名材料。
+> **当前发布状态（2026-12-31）**：`v0.3.0` 已基于提交 `63e13854dc0279b5c8d31ee495701d6e72f6f07e` 正式发布至 [Mooncakes `baiheyuan2233/trajectlint@0.3.0`](https://mooncakes.io/docs/baiheyuan2233/trajectlint)（校验和 `55c77f7bd89090560860812fe30f67bdf6be270490ad4ad8af69c1e7c371f48f`）与 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)。未覆盖历史 Mooncakes `0.2.0` 或 [`docs/release-0.2.0.md`](release-0.2.0.md)，未修改已提交报名材料。正式发行说明见 [`docs/release-0.3.0.md`](release-0.3.0.md)。
 
 ## 1. 稳定版 `0.2.0` vs 开发版 `main`（候选 `0.3.0`）API 对照
 
@@ -41,16 +41,16 @@
 - [x] `scripts/verify_external_pocketflow.mjs` 39/39 原始轨迹端到端用例 + 11/11 精度与有界拒收回归 + 4 项定向门禁阴性自检
 - [x] `docs/release-0.3.0-migration.md` 与 `docs/release-0.3.0-draft.md` 已就绪（8 族 / 17 项策略、精确金额字符串建议、RC 与正式版边界明确）
 - [x] 前序基线 `046f03dbbdf4381e3ff9eb43168d51787a449e57`（`release/0.3.0-rc`）Run [`52912032146`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52912032146) 12/12 `success`
-- [ ] 最终候选提交在 `release/0.3.0-rc` 上完成 12/12 远端 CI 并下载 canonical CLI 归档与 SHA-256 记录
+- [x] 最终候选提交 `63e13854dc0279b5c8d31ee495701d6e72f6f07e` 在 `release/0.3.0-rc`（Run [`52921332476`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52921332476)）与快进合并后的 `main`（Run [`52931271387`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52931271387)）均完成 12/12 远端 CI，且两轮 Linux canonical CLI 归档字节一致（SHA-256 `9e074d9f6d63a9b78a1e977e4c6952692cf41a582917f0394a3ba6428d0ae83e`）
 
-## 4. 获维护者正式授权后的发布操作清单（当前未执行）
+## 4. 正式发布执行与复验记录（2026-12-31 已完成）
 
-1. 将已核验通过的 `release/0.3.0-rc` 合并至 `main`；确认 `main` 最终 SHA 与核验提交一致且远端 CI 12/12 全绿（若产生新 merge commit，须按新 SHA 重新构建并核验双包）。
-2. 在干净检出根目录执行 `moon publish` 发布 `baiheyuan2233/trajectlint@0.3.0`（切勿覆盖历史 `0.2.0` 文档或黑客松报名材料）。
-3. 创建 GitHub Release `v0.3.0`，附带**通过 6 项矩阵核验的 Linux CI canonical CLI 归档**及其 `.files.json`（不混用 Windows 本地产物哈希）。
-4. 在全新无 `moon.work` 的独立目录执行 `moon add baiheyuan2233/trajectlint@0.3.0`，验证新 API `verify_field_bindings*` 在 **JS 与 WasmGC** 双后端编译运行通过，并归档实测结果后再对外宣布正式可安装。
+1. [x] 将 `release/0.3.0-rc` 无损快进合并至 `main`（`63e13854dc0279b5c8d31ee495701d6e72f6f07e`），远端 CI Run [`52931271387`](https://github.com/baiheyuan2233/trajectlint/actions/runs/52931271387) 12/12 全绿。
+2. [x] 在干净检出（`63e13854dc0279b5c8d31ee495701d6e72f6f07e`）执行 `moon publish` 发布 `baiheyuan2233/trajectlint@0.3.0`（`Server status: 200 OK`，[注册表清单](https://mooncakes.io/api/v0/manifest/baiheyuan2233/trajectlint@0.3.0) `checksum = 55c77f7bd89090560860812fe30f67bdf6be270490ad4ad8af69c1e7c371f48f`）。
+3. [x] 在全新无 `moon.work`、无本地路径依赖的独立临时目录执行 `moon add baiheyuan2233/trajectlint@0.3.0`，实测解析版本 `0.3.0`，`field_binding_consumer` 与 `registry_smoke_consumer` 在 **JS 与 WasmGC** 双后端均编译运行通过（`FIELD_BINDING_CONSUMER_OK`、`REGISTRY_SMOKE_CONSUMER_OK GO,HOLD,ERR`）。
+4. [x] 创建 `v0.3.0` 附注标签（永久锁定于 `63e13854dc0279b5c8d31ee495701d6e72f6f07e`）及 [GitHub Release `v0.3.0`](https://github.com/baiheyuan2233/trajectlint/releases/tag/v0.3.0)，上传 Linux CI canonical CLI 归档 `trajectlint-cli-0.3.0.zip` 与 `trajectlint-cli-0.3.0.files.json`，并从公开 URL 重新下载复验 SHA-256 与 12 文件清单全通过。
 
-## 4. 诚实边界与剩余限制
+## 5. 诚实边界与剩余限制
 
 - **`independent_third_party_adoption = 0`**：PocketFlow 接入、仓内示例与仓外候选包校验均为维护者自建验证，无独立第三方采用。
 - **能力边界**：结构化字段绑定核验与受控演示语法适配**不**证明模型内部实际使用过证据，**不是**通用自然语言事实核查。
