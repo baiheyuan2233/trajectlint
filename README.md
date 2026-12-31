@@ -12,11 +12,15 @@
 请严格区分三个层次：
 1. **已交付（Delivered）**：异步工具的结果已在回答时刻前抵达消费端（`delivered_at <= answer_at`）。
 2. **已引用（Cited）**：助手在轨迹中显式声明了引用该 `call_id` 的主张（TrajectLint `--provenance-strict` 严格审计校验 **Delivered + Cited**，即 `R08`；单独脱敏不执行 `R08`）。
-3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；本仓库提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中通过三步对照演示（`independent_third_party_adoption = 0`）：
-   - **第 1 步**：工具新价格驱动回答动态变化（`GO` + MoonBit/Python 字段核验 `VERIFIED`）；
-   - **第 2 步**：保持时序正常、仅篡改正文或互换引用（时序仍 `GO`，而字段核验均拒绝 `MISMATCH`）；
-   - **第 3 步**：库存未知时仅断言有效价格并显式暂缓库存，完成率 `1/2`（`5000` bps）。
-   - 注意：结构化字段一致**不能证明模型内部实际使用过证据**，受控干预仅说明在测试场景中回答对输入敏感，不构成通用自然语言事实核查。
+3. **已使用（Used）**：回答正文与显式引用确实和决策时刻冻结的证据快照字段一致，而非静态模板、前缀误配或跨商品错拼。TrajectLint 默认审计（`R08`）**不猜测自然语言事实**；本仓库开发版（`main` 分支，预 `0.3.0`）提供独立可选的纯 MoonBit 核心入口 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json`（`field_binding.mbt`，保持既有接口与默认 `GO`/`HOLD` 语义不变），并在仓外开源框架接入示例 [PocketFlow 决策快照演示](integration/external_pocketflow/README.md) 中通过单个连续场景的四态对照（答对 / 答错与引用互换 / 主动暂缓 / 证据晚到）展示各指标差异（`independent_third_party_adoption = 0`）。
+   - 注意：`Used` 在本项目中**严格限定**为受控结构化字段一致性与输入干预试验，**不能证明模型内部实际使用过证据**，也不构成通用自然语言事实核查。
+
+### 稳定版（Mooncakes `0.2.0`）与开发版（`main`，预 `0.3.0`）分栏
+
+| 分支 / 来源 | 包含的公开 API | 安装与一键复验 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **稳定版：Mooncakes `0.2.0`**（已发布） | `audit_jsonl`、`audit_trajectories`、`redact_sensitive`、`audit_publishable_jsonl`、`ProvenanceStreamSession::new_publishable`、`B2TwoPassSession::new_publishable` | `moon add baiheyuan2233/trajectlint@0.2.0`（见 [最小稳定版示例](examples/registry_smoke_consumer/main.mbt) 与 [v0.2.0 复验](docs/release-0.2.0.md)） | **不包含** `verify_field_bindings*`；用 `0.2.0` 缓存编译开发版消费者会报 `Error [4021]` 缺新符号 |
+| **开发版：`main` 分支**（预 `0.3.0`，未发布） | 上述全部稳定 API + 可选 `verify_field_bindings` / `verify_field_bindings_strict` / `verify_field_bindings_json` + `diagnose_causal` / `minimize_fault` / `compare_policies` | `node scripts/verify_package.mjs && node scripts/verify_out_of_repo_field_binding_consumer.mjs`（仓外解压候选归档并跑 `js` 与 `wasm-gc`） | `integration/field_binding_consumer` 为**仓内本地工作区示例**，非独立第三方采用；迁移与发布门禁见 [v0.3.0 清单](docs/release-0.3.0-checklist.md) |
 
 ```sh
 node scripts/demo_pocketflow_decision_tradeoff.mjs

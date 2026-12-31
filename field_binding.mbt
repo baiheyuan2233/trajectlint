@@ -10,9 +10,23 @@
 ///   internally attended to the evidence.
 ///
 /// Privacy contract:
-///   Reports emit ONLY anonymous 1-based coordinates, counts, booleans,
+///   Reports emit ONLY anonymous 1-based input coordinates, counts, booleans,
 ///   verdict strings, and fixed reason codes — NEVER raw call IDs, claim IDs,
 ///   timestamps, or field values.
+///
+/// Denominator & abstention contract:
+///   - `deferred_claims` and `abstention_rate_bps` count ONLY explicitly
+///     unanswered required claims. Answered-but-wrong, late, duplicate, or
+///     unverifiable claims NEVER inflate `deferred_claims` or
+///     `abstention_rate_bps`.
+///   - `verify_field_bindings` (`denominator_mode = "count_only_inferred"`)
+///     receives only `required_claims_total` without claim identities; it
+///     infers unanswered count as `max(0, total - answered)` (unless
+///     `has_unparsed_factual_text`) and caps verified completion so extra
+///     unrelated claims cannot mask failed/unverifiable required claims.
+///   - `verify_field_bindings_strict` (`denominator_mode = "explicit_required_ids"`)
+///     accepts explicit `required_claim_ids` and computes completion and
+///     abstention strictly over those required identities.
 
 ///|
 #derive(Eq, Debug)
@@ -68,14 +82,73 @@ pub(all) struct AnswerFieldCheckInput {
 }
 
 ///|
-#derive(ToJson, Eq, Debug)
+#derive(Eq, Debug)
+pub(all) struct StrictAnswerFieldCheckInput {
+  answer_at : String
+  required_claim_ids : Array[String]
+  has_unparsed_factual_text : Bool
+  citations : Array[CitationBinding]
+  assertions : Array[ClaimAssertion]
+  evidence : Array[EvidenceRecord]
+}
+
+///|
+#derive(Eq, Debug)
 pub struct ClaimFieldCheckResult {
   claim_pos : Int32
+  assertion_pos : Int32?
+  citation_pos : Int32?
+  assertion_positions : Array[Int32]
+  citation_positions : Array[Int32]
   temporal_available : Bool
   citation_matched : Bool
   value_consistent : Bool
   unverifiable_reasons : Array[String]
   mismatch_reasons : Array[String]
+}
+
+///|
+pub impl ToJson for ClaimFieldCheckResult with fn to_json(self) -> Json {
+  let obj : Map[String, Json] = Map([])
+  obj.set("claim_pos", Json::number(self.claim_pos.to_double()))
+  obj.set(
+    "assertion_pos",
+    match self.assertion_pos {
+      Some(p) => Json::number(p.to_double())
+      None => Json::null()
+    },
+  )
+  obj.set(
+    "citation_pos",
+    match self.citation_pos {
+      Some(p) => Json::number(p.to_double())
+      None => Json::null()
+    },
+  )
+  obj.set(
+    "assertion_positions",
+    Json::array(
+      self.assertion_positions.map(fn(p) { Json::number(p.to_double()) }),
+    ),
+  )
+  obj.set(
+    "citation_positions",
+    Json::array(
+      self.citation_positions.map(fn(p) { Json::number(p.to_double()) }),
+    ),
+  )
+  obj.set("temporal_available", Json::boolean(self.temporal_available))
+  obj.set("citation_matched", Json::boolean(self.citation_matched))
+  obj.set("value_consistent", Json::boolean(self.value_consistent))
+  obj.set(
+    "unverifiable_reasons",
+    Json::array(self.unverifiable_reasons.map(fn(s) { Json::string(s) })),
+  )
+  obj.set(
+    "mismatch_reasons",
+    Json::array(self.mismatch_reasons.map(fn(s) { Json::string(s) })),
+  )
+  Json::object(obj)
 }
 
 ///|
@@ -86,6 +159,8 @@ pub struct FieldBindingReport {
   citation_matching_ok : Bool
   value_consistency_ok : Bool
   required_claims_total : Int32
+  denominator_mode : String
+  answered_claims : Int32
   verified_claims : Int32
   mismatched_claims : Int32
   unverifiable_claims : Int32
@@ -106,15 +181,15 @@ fn fb_push_unique(arr : Array[String], code : String) -> Unit {
 }
 
 ///|
-/// Normalize a fixed-point decimal `(mantissa, scale)` by stripping trailing
-/// decimal zeros so `DecimalVal(89L, 0)` equals `DecimalVal(8900L, 2)` and
-/// `DecimalVal(0L, 3)` equals `DecimalVal(0L, 0)`.
+/// Normalize a fixed-point decimal `(mantissa, scale)` with non-negative scale
+/// by stripping trailing decimal zeros so `DecimalVal(89L, 0)` equals
+/// `DecimalVal(8900L, 2)` and `DecimalVal(0L, 3)` equals `DecimalVal(0L, 0)`.
 fn fb_normalize_decimal(mantissa : Int64, scale : Int32) -> (Int64, Int32) {
   if mantissa == 0L {
     return (0L, 0)
   }
   let mut m = mantissa
-  let mut s = if scale < 0 { 0 } else { scale }
+  let mut s = scale
   while s > 0 && m % 10L == 0L {
     m = m / 10L
     s = s - 1
@@ -127,11 +202,41 @@ fn fb_values_equal(a : TypedFieldValue, b : TypedFieldValue) -> Bool {
   match (a, b) {
     (IntVal(x), IntVal(y)) => x == y
     (DecimalVal(m1, s1), DecimalVal(m2, s2)) =>
-      fb_normalize_decimal(m1, s1) == fb_normalize_decimal(m2, s2)
+      if s1 < 0 || s2 < 0 {
+        false
+      } else {
+        fb_normalize_decimal(m1, s1) == fb_normalize_decimal(m2, s2)
+      }
     (BoolVal(x), BoolVal(y)) => x == y
     (EnumVal(x), EnumVal(y)) => x == y
     _ => false
   }
+}
+
+///|
+fn fb_lex_cmp(a : String, b : String) -> Int32 {
+  let la = a.length()
+  let lb = b.length()
+  let n = if la < lb { la } else { lb }
+  for i = 0; i < n; i = i + 1 {
+    let ca = a[i].to_int()
+    let cb = b[i].to_int()
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+  }
+  if la < lb {
+    -1
+  } else if la > lb {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+fn fb_sort_strings(arr : Array[String]) -> Unit {
+  arr.sort_by(fb_lex_cmp)
 }
 
 ///|
@@ -147,7 +252,7 @@ fn fb_sorted_unique_ids(ids : Array[String]) -> (Array[String], Bool) {
       out.push(id)
     }
   }
-  out.sort()
+  fb_sort_strings(out)
   (out, has_dup)
 }
 
@@ -165,16 +270,37 @@ fn fb_string_arrays_eq(a : Array[String], b : Array[String]) -> Bool {
 }
 
 ///|
-/// Verify structured claim-evidence bindings for a single assistant answer.
-pub fn verify_field_bindings(
-  input : AnswerFieldCheckInput,
+fn fb_validate_required_ids(ids : Array[String]) -> Bool {
+  let seen : Map[String, Bool] = Map([])
+  for id in ids {
+    if id == "" || seen.contains(id) {
+      return false
+    }
+    seen.set(id, true)
+  }
+  true
+}
+
+///|
+fn fb_rate_bps(numerator : Int32, denominator : Int32) -> Int32 {
+  if denominator <= 0 || numerator <= 0 {
+    return 0
+  }
+  let clamped = if numerator > denominator { denominator } else { numerator }
+  (clamped.to_int64() * 10000L / denominator.to_int64()).to_int()
+}
+
+///|
+fn fb_verify_impl(
+  answer_at : String,
+  req_total_raw : Int32,
+  req_ids_opt : Array[String]?,
+  has_unparsed_factual_text : Bool,
+  citations : Array[CitationBinding],
+  assertions : Array[ClaimAssertion],
+  evidence : Array[EvidenceRecord],
 ) -> FieldBindingReport {
   let scope_notice = "structured_field_binding_only_not_general_fact_checking"
-  let req_total = if input.required_claims_total < 0 {
-    0
-  } else {
-    input.required_claims_total
-  }
   let mut temporal_ok = true
   let mut citation_ok = true
   let mut value_ok = true
@@ -182,7 +308,40 @@ pub fn verify_field_bindings(
   let mis_global : Array[String] = []
   let claim_results : Array[ClaimFieldCheckResult] = []
 
-  let ans_inst : AuditInstant? = match parse_audit_instant(input.answer_at) {
+  // Validate denominator contract
+  let mut denom_valid = true
+  let mut req_total = 0
+  let mut denominator_mode = "zero_or_invalid"
+  let req_id_set : Map[String, Bool] = Map([])
+  match req_ids_opt {
+    Some(ids) =>
+      if !fb_validate_required_ids(ids) {
+        denom_valid = false
+        citation_ok = false
+        fb_push_unique(mis_global, "invalid_required_claim_ids")
+      } else {
+        req_total = ids.length()
+        if req_total > 0 {
+          denominator_mode = "explicit_required_ids"
+          for id in ids {
+            req_id_set.set(id, true)
+          }
+        }
+      }
+    None =>
+      if req_total_raw < 0 {
+        denom_valid = false
+        value_ok = false
+        fb_push_unique(mis_global, "negative_required_claims_total")
+      } else {
+        req_total = req_total_raw
+        if req_total > 0 {
+          denominator_mode = "count_only_inferred"
+        }
+      }
+  }
+
+  let ans_inst : AuditInstant? = match parse_audit_instant(answer_at) {
     Ok(t) => Some(t)
     Err(_) => {
       temporal_ok = false
@@ -191,76 +350,139 @@ pub fn verify_field_bindings(
     }
   }
 
-  if input.has_unparsed_factual_text {
+  if has_unparsed_factual_text {
     value_ok = false
     fb_push_unique(mis_global, "unparsed_factual_text")
   }
 
-  // Index evidence by call_id (detecting duplicates)
+  // Index evidence by call_id (detecting empty call_id, duplicate call_id, and
+  // per-record field validation defects matching JSON strictness).
   let ev_map : Map[String, EvidenceRecord] = Map([])
   let dup_ev_ids : Map[String, Bool] = Map([])
-  for ev in input.evidence {
+  let ev_bad_key : Map[String, Bool] = Map([])
+  let ev_neg_scale : Map[String, Bool] = Map([])
+  for ev in evidence {
     if ev.call_id == "" {
+      temporal_ok = false
+      fb_push_unique(mis_global, "empty_evidence_call_id")
       continue
+    }
+    let mut rec_has_empty_key = false
+    let mut rec_has_neg_scale = false
+    for f in ev.fields {
+      if f.key == "" {
+        rec_has_empty_key = true
+        value_ok = false
+        fb_push_unique(mis_global, "empty_field_key")
+      }
+      if f.value is DecimalVal(_, s) && s < 0 {
+        rec_has_neg_scale = true
+        value_ok = false
+        fb_push_unique(mis_global, "negative_decimal_scale")
+      }
     }
     if ev_map.contains(ev.call_id) {
       dup_ev_ids.set(ev.call_id, true)
     } else {
       ev_map.set(ev.call_id, ev)
     }
+    if rec_has_empty_key {
+      ev_bad_key.set(ev.call_id, true)
+    }
+    if rec_has_neg_scale {
+      ev_neg_scale.set(ev.call_id, true)
+    }
   }
 
-  // Map actual citations by non-empty claim_id (reject duplicates)
-  let cit_map : Map[String, CitationBinding] = Map([])
-  for c in input.citations {
+  // Index ALL assertions in input order (never discard duplicates)
+  let all_keys : Array[String] = []
+  let key_seen : Map[String, Bool] = Map([])
+  let ass_by_key : Map[String, Array[ClaimAssertion]] = Map([])
+  let ass_pos_by_key : Map[String, Array[Int32]] = Map([])
+  let mut empty_claim_entries = 0
+
+  for idx = 0; idx < assertions.length(); idx = idx + 1 {
+    let a = assertions[idx]
+    if a.claim_id == "" {
+      citation_ok = false
+      empty_claim_entries = empty_claim_entries + 1
+      fb_push_unique(mis_global, "empty_assertion_claim_id")
+      for ef in a.expected_fields {
+        if ef.key == "" {
+          value_ok = false
+          fb_push_unique(mis_global, "empty_field_key")
+        }
+        if ef.value is DecimalVal(_, s) && s < 0 {
+          value_ok = false
+          fb_push_unique(mis_global, "negative_decimal_scale")
+        }
+      }
+      continue
+    }
+    if !key_seen.contains(a.claim_id) {
+      key_seen.set(a.claim_id, true)
+      all_keys.push(a.claim_id)
+    }
+    match ass_by_key.get(a.claim_id) {
+      Some(arr) => arr.push(a)
+      None => ass_by_key.set(a.claim_id, [a])
+    }
+    match ass_pos_by_key.get(a.claim_id) {
+      Some(arr) => arr.push(idx + 1)
+      None => ass_pos_by_key.set(a.claim_id, [idx + 1])
+    }
+  }
+
+  // Index ALL citations in input order (never discard duplicates)
+  let cit_by_key : Map[String, Array[CitationBinding]] = Map([])
+  let cit_pos_by_key : Map[String, Array[Int32]] = Map([])
+
+  for idx = 0; idx < citations.length(); idx = idx + 1 {
+    let c = citations[idx]
     if c.claim_id == "" {
       citation_ok = false
+      empty_claim_entries = empty_claim_entries + 1
       fb_push_unique(mis_global, "empty_citation_claim_id")
       continue
     }
-    if cit_map.contains(c.claim_id) {
-      citation_ok = false
-      fb_push_unique(mis_global, "duplicate_citation_claim_id")
-      continue
+    if !key_seen.contains(c.claim_id) {
+      key_seen.set(c.claim_id, true)
+      all_keys.push(c.claim_id)
     }
-    cit_map.set(c.claim_id, c)
+    match cit_by_key.get(c.claim_id) {
+      Some(arr) => arr.push(c)
+      None => cit_by_key.set(c.claim_id, [c])
+    }
+    match cit_pos_by_key.get(c.claim_id) {
+      Some(arr) => arr.push(idx + 1)
+      None => cit_pos_by_key.set(c.claim_id, [idx + 1])
+    }
   }
 
-  // Map assertions by non-empty claim_id (reject duplicates)
-  let ass_map : Map[String, ClaimAssertion] = Map([])
-  for a in input.assertions {
-    if a.claim_id == "" {
-      citation_ok = false
-      fb_push_unique(mis_global, "empty_assertion_claim_id")
-      continue
-    }
-    if ass_map.contains(a.claim_id) {
-      citation_ok = false
-      fb_push_unique(mis_global, "duplicate_assertion_claim_id")
-      continue
-    }
-    ass_map.set(a.claim_id, a)
-  }
-
-  // Legitimate ALL_DEFERRED when no factual text, no citations, no assertions, and no parse errors
-  if input.citations.is_empty() &&
-    input.assertions.is_empty() &&
-    !input.has_unparsed_factual_text {
+  // Legitimate ALL_DEFERRED only when no citations, no assertions, no unparsed
+  // text, valid denominator, and no global evidence validation defects.
+  if citations.is_empty() &&
+    assertions.is_empty() &&
+    !has_unparsed_factual_text &&
+    denom_valid &&
+    mis_global.is_empty() {
     let deferred = req_total
-    let comp_bps = 0
     let abs_bps = if req_total > 0 { 10000 } else { 0 }
     let verdict = if temporal_ok { "ALL_DEFERRED" } else { "UNVERIFIABLE" }
+    fb_sort_strings(unv_global)
     return {
       verdict,
       temporal_available_ok: temporal_ok,
       citation_matching_ok: true,
       value_consistency_ok: true,
       required_claims_total: req_total,
+      denominator_mode,
+      answered_claims: 0,
       verified_claims: 0,
       mismatched_claims: 0,
       unverifiable_claims: 0,
       deferred_claims: deferred,
-      task_completion_rate_bps: comp_bps,
+      task_completion_rate_bps: 0,
       abstention_rate_bps: abs_bps,
       unverifiable_reasons: unv_global,
       mismatch_reasons: [],
@@ -269,191 +491,266 @@ pub fn verify_field_bindings(
     }
   }
 
-  if input.assertions.is_empty() &&
-    (!input.citations.is_empty() || input.has_unparsed_factual_text) {
+  if assertions.is_empty() &&
+    (!citations.is_empty() || has_unparsed_factual_text) {
     citation_ok = false
     value_ok = false
     fb_push_unique(mis_global, "empty_assertions_with_nonempty_answer")
   }
-  if input.citations.is_empty() &&
-    (!input.assertions.is_empty() || input.has_unparsed_factual_text) {
+  if citations.is_empty() &&
+    (!assertions.is_empty() || has_unparsed_factual_text) {
     citation_ok = false
     fb_push_unique(mis_global, "missing_actual_citations")
   }
 
-  // Collect union of claim IDs in sorted deterministic order
-  let key_seen : Map[String, Bool] = Map([])
-  let all_keys : Array[String] = []
-  for k, _ in cit_map {
-    if !key_seen.contains(k) {
-      key_seen.set(k, true)
-      all_keys.push(k)
-    }
-  }
-  for k, _ in ass_map {
-    if !key_seen.contains(k) {
-      key_seen.set(k, true)
-      all_keys.push(k)
-    }
-  }
-  all_keys.sort()
-
   let mut verified = 0
+  let mut req_verified = 0
+  let mut req_answered = 0
   let mut mismatched = 0
   let mut unverifiable = 0
 
   for i = 0; i < all_keys.length(); i = i + 1 {
     let key = all_keys[i]
+    let cits = match cit_by_key.get(key) {
+      Some(arr) => arr
+      None => []
+    }
+    let asses = match ass_by_key.get(key) {
+      Some(arr) => arr
+      None => []
+    }
+    let ass_positions = match ass_pos_by_key.get(key) {
+      Some(arr) => arr
+      None => []
+    }
+    let cit_positions = match cit_pos_by_key.get(key) {
+      Some(arr) => arr
+      None => []
+    }
+    let assertion_pos : Int32? = if ass_positions.is_empty() {
+      None
+    } else {
+      Some(ass_positions[0])
+    }
+    let citation_pos : Int32? = if cit_positions.is_empty() {
+      None
+    } else {
+      Some(cit_positions[0])
+    }
+    let claim_pos : Int32 = match assertion_pos {
+      Some(p) => p
+      None =>
+        match citation_pos {
+          Some(p) => p
+          None => i + 1
+        }
+    }
+
     let mut c_temp_ok = ans_inst is Some(_)
     let mut c_cit_ok = true
     let mut c_val_ok = true
     let c_unv : Array[String] = []
     let c_mis : Array[String] = []
 
-    let cit_opt = cit_map.get(key)
-    let ass_opt = ass_map.get(key)
-
-    if cit_opt is None {
+    if cits.is_empty() {
       c_cit_ok = false
       fb_push_unique(c_mis, "missing_citation_entry")
     }
-    if ass_opt is None {
+    if asses.is_empty() {
       c_cit_ok = false
       fb_push_unique(c_mis, "missing_assertion_entry")
     }
+    if cits.length() > 1 {
+      c_cit_ok = false
+      fb_push_unique(c_mis, "duplicate_citation_claim_id")
+    }
+    if asses.length() > 1 {
+      c_cit_ok = false
+      c_val_ok = false
+      fb_push_unique(c_mis, "duplicate_assertion_claim_id")
+    }
 
-    // Gather evidence fields across actual cited call_ids
+    // Gather evidence fields across ALL citations for this claim (order-invariant)
     let merged_ev_fields : Map[String, TypedFieldValue] = Map([])
     let conflicting_ev_keys : Map[String, Bool] = Map([])
+    let dup_ev_field_keys : Map[String, Bool] = Map([])
+    let all_cit_call_ids : Array[String] = []
 
-    match cit_opt {
-      Some(cit) => {
-        if cit.role != "supporting" {
+    for cit in cits {
+      if cit.role != "supporting" {
+        c_cit_ok = false
+        fb_push_unique(c_mis, "non_supporting_citation_role")
+      }
+      if cit.call_ids.is_empty() {
+        c_cit_ok = false
+        fb_push_unique(c_mis, "empty_citation_call_ids")
+      }
+      let (cit_sorted, cit_dup) = fb_sorted_unique_ids(cit.call_ids)
+      if cit_dup {
+        c_cit_ok = false
+        fb_push_unique(c_mis, "duplicate_call_id_in_citation")
+      }
+      for cid in cit_sorted {
+        if !all_cit_call_ids.contains(cid) {
+          all_cit_call_ids.push(cid)
+        }
+      }
+      for ass in asses {
+        let (ass_sorted, ass_dup) = fb_sorted_unique_ids(ass.call_ids)
+        if ass_dup {
           c_cit_ok = false
-          fb_push_unique(c_mis, "non_supporting_citation_role")
+          fb_push_unique(c_mis, "duplicate_call_id_in_assertion")
         }
-        if cit.call_ids.is_empty() {
+        if !fb_string_arrays_eq(cit_sorted, ass_sorted) {
           c_cit_ok = false
-          fb_push_unique(c_mis, "empty_citation_call_ids")
+          fb_push_unique(c_mis, "citation_assertion_call_ids_mismatch")
         }
-        let (cit_sorted, cit_dup) = fb_sorted_unique_ids(cit.call_ids)
-        if cit_dup {
-          c_cit_ok = false
-          fb_push_unique(c_mis, "duplicate_call_id_in_citation")
+      }
+    }
+    fb_sort_strings(all_cit_call_ids)
+
+    for cid in all_cit_call_ids {
+      if cid == "" {
+        c_cit_ok = false
+        fb_push_unique(c_mis, "empty_evidence_call_id")
+        continue
+      }
+      if dup_ev_ids.contains(cid) {
+        c_temp_ok = false
+        fb_push_unique(c_unv, "ambiguous_duplicate_call_id")
+        continue
+      }
+      match ev_map.get(cid) {
+        None => {
+          c_temp_ok = false
+          fb_push_unique(c_mis, "missing_evidence_record")
         }
-        match ass_opt {
-          Some(ass) => {
-            let (ass_sorted, ass_dup) = fb_sorted_unique_ids(ass.call_ids)
-            if ass_dup {
-              c_cit_ok = false
-              fb_push_unique(c_mis, "duplicate_call_id_in_assertion")
-            }
-            if !fb_string_arrays_eq(cit_sorted, ass_sorted) {
-              c_cit_ok = false
-              fb_push_unique(c_mis, "citation_assertion_call_ids_mismatch")
-            }
-          }
-          None => ()
-        }
-        for cid in cit_sorted {
-          if dup_ev_ids.contains(cid) {
+        Some(ev) => {
+          if ev.status != "success" {
             c_temp_ok = false
-            fb_push_unique(c_unv, "ambiguous_duplicate_call_id")
+            fb_push_unique(c_mis, "non_success_evidence")
             continue
           }
-          match ev_map.get(cid) {
-            None => {
+          if ev.delivered_at == "" {
+            c_temp_ok = false
+            fb_push_unique(c_unv, "missing_delivered_at")
+            continue
+          }
+          match (parse_audit_instant(ev.delivered_at), ans_inst) {
+            (Ok(t_del), Some(t_ans)) =>
+              if t_del > t_ans {
+                c_temp_ok = false
+                fb_push_unique(c_mis, "delivered_after_answer")
+              }
+            (Err(_), _) => {
               c_temp_ok = false
-              fb_push_unique(c_mis, "missing_evidence_record")
+              fb_push_unique(c_unv, "invalid_delivered_at")
             }
-            Some(ev) => {
-              if ev.status != "success" {
-                c_temp_ok = false
-                fb_push_unique(c_mis, "non_success_evidence")
-                continue
-              }
-              if ev.delivered_at == "" {
-                c_temp_ok = false
-                fb_push_unique(c_unv, "missing_delivered_at")
-                continue
-              }
-              match (parse_audit_instant(ev.delivered_at), ans_inst) {
-                (Ok(t_del), Some(t_ans)) =>
-                  if t_del > t_ans {
-                    c_temp_ok = false
-                    fb_push_unique(c_mis, "delivered_after_answer")
-                  }
-                (Err(_), _) => {
-                  c_temp_ok = false
-                  fb_push_unique(c_unv, "invalid_delivered_at")
+            _ => ()
+          }
+          if ev_bad_key.contains(cid) {
+            c_val_ok = false
+            fb_push_unique(c_mis, "empty_field_key")
+          }
+          if ev_neg_scale.contains(cid) {
+            c_val_ok = false
+            fb_push_unique(c_mis, "negative_decimal_scale")
+          }
+          // Detect duplicate keys inside a single evidence record
+          let seen_in_rec : Map[String, Bool] = Map([])
+          for f in ev.fields {
+            if f.key == "" {
+              continue
+            }
+            if f.value is DecimalVal(_, s) && s < 0 {
+              conflicting_ev_keys.set(f.key, true)
+              continue
+            }
+            if seen_in_rec.contains(f.key) {
+              c_val_ok = false
+              dup_ev_field_keys.set(f.key, true)
+              conflicting_ev_keys.set(f.key, true)
+              fb_push_unique(c_mis, "duplicate_evidence_field_key")
+              continue
+            }
+            seen_in_rec.set(f.key, true)
+            match merged_ev_fields.get(f.key) {
+              None => merged_ev_fields.set(f.key, f.value)
+              Some(prev) =>
+                if prev is Unknown || f.value is Unknown {
+                  merged_ev_fields.set(f.key, Unknown)
+                  conflicting_ev_keys.set(f.key, true)
+                } else if !fb_values_equal(prev, f.value) {
+                  conflicting_ev_keys.set(f.key, true)
                 }
-                _ => ()
-              }
-              for f in ev.fields {
-                match merged_ev_fields.get(f.key) {
-                  None => merged_ev_fields.set(f.key, f.value)
-                  Some(prev) =>
-                    if prev is Unknown || f.value is Unknown {
-                      merged_ev_fields.set(f.key, Unknown)
-                      conflicting_ev_keys.set(f.key, true)
-                    } else if !fb_values_equal(prev, f.value) {
-                      conflicting_ev_keys.set(f.key, true)
-                    }
-                }
-              }
             }
           }
         }
       }
-      None => ()
     }
 
-    match ass_opt {
-      Some(ass) => {
-        if ass.expected_fields.is_empty() {
+    // Evaluate ALL assertions for this claim (order-invariant union of defects)
+    for ass in asses {
+      if ass.expected_fields.is_empty() {
+        c_val_ok = false
+        fb_push_unique(c_unv, "empty_expected_fields")
+      }
+      let seen_exp : Map[String, Bool] = Map([])
+      for ef in ass.expected_fields {
+        if ef.key == "" {
           c_val_ok = false
-          fb_push_unique(c_unv, "empty_expected_fields")
+          fb_push_unique(c_mis, "empty_field_key")
+          continue
         }
-        let seen_exp : Map[String, Bool] = Map([])
-        for ef in ass.expected_fields {
-          if seen_exp.contains(ef.key) {
-            c_val_ok = false
-            fb_push_unique(c_mis, "duplicate_expected_field_key")
-            continue
-          }
-          seen_exp.set(ef.key, true)
-          if ef.value is Unknown {
-            c_val_ok = false
-            fb_push_unique(c_unv, "assertion_field_unknown")
-            continue
-          }
-          if conflicting_ev_keys.contains(ef.key) {
-            c_val_ok = false
-            match merged_ev_fields.get(ef.key) {
-              Some(Unknown) => fb_push_unique(c_unv, "evidence_field_unknown")
-              _ => fb_push_unique(c_mis, "cross_evidence_field_conflict")
-            }
-            continue
-          }
+        if ef.value is DecimalVal(_, s) && s < 0 {
+          c_val_ok = false
+          fb_push_unique(c_mis, "negative_decimal_scale")
+          continue
+        }
+        if seen_exp.contains(ef.key) {
+          c_val_ok = false
+          fb_push_unique(c_mis, "duplicate_expected_field_key")
+          continue
+        }
+        seen_exp.set(ef.key, true)
+        if ef.value is Unknown {
+          c_val_ok = false
+          fb_push_unique(c_unv, "assertion_field_unknown")
+          continue
+        }
+        if dup_ev_field_keys.contains(ef.key) {
+          c_val_ok = false
+          fb_push_unique(c_mis, "duplicate_evidence_field_key")
+          continue
+        }
+        if conflicting_ev_keys.contains(ef.key) {
+          c_val_ok = false
           match merged_ev_fields.get(ef.key) {
-            None => {
-              c_val_ok = false
-              fb_push_unique(c_unv, "missing_evidence_field")
-            }
-            Some(Unknown) => {
-              c_val_ok = false
-              fb_push_unique(c_unv, "evidence_field_unknown")
-            }
-            Some(ev_val) =>
-              if !fb_values_equal(ef.value, ev_val) {
-                c_val_ok = false
-                fb_push_unique(c_mis, "field_value_mismatch")
-              }
+            Some(Unknown) => fb_push_unique(c_unv, "evidence_field_unknown")
+            _ => fb_push_unique(c_mis, "cross_evidence_field_conflict")
           }
+          continue
+        }
+        match merged_ev_fields.get(ef.key) {
+          None => {
+            c_val_ok = false
+            fb_push_unique(c_mis, "missing_evidence_field")
+          }
+          Some(Unknown) => {
+            c_val_ok = false
+            fb_push_unique(c_unv, "evidence_field_unknown")
+          }
+          Some(ev_val) =>
+            if !fb_values_equal(ef.value, ev_val) {
+              c_val_ok = false
+              fb_push_unique(c_mis, "field_value_mismatch")
+            }
         }
       }
-      None => ()
     }
+
+    fb_sort_strings(c_unv)
+    fb_sort_strings(c_mis)
 
     if !c_temp_ok {
       temporal_ok = false
@@ -471,8 +768,21 @@ pub fn verify_field_bindings(
       fb_push_unique(mis_global, m)
     }
 
-    if c_temp_ok && c_cit_ok && c_val_ok && c_unv.is_empty() && c_mis.is_empty() {
+    let is_req = req_id_set.contains(key)
+    if is_req {
+      req_answered = req_answered + 1
+    }
+
+    let is_claim_verified = c_temp_ok &&
+      c_cit_ok &&
+      c_val_ok &&
+      c_unv.is_empty() &&
+      c_mis.is_empty()
+    if is_claim_verified {
       verified = verified + 1
+      if is_req {
+        req_verified = req_verified + 1
+      }
     } else if !c_mis.is_empty() {
       mismatched = mismatched + 1
     } else {
@@ -480,7 +790,11 @@ pub fn verify_field_bindings(
     }
 
     claim_results.push({
-      claim_pos: i + 1,
+      claim_pos,
+      assertion_pos,
+      citation_pos,
+      assertion_positions: ass_positions,
+      citation_positions: cit_positions,
       temporal_available: c_temp_ok,
       citation_matched: c_cit_ok,
       value_consistent: c_val_ok,
@@ -489,19 +803,56 @@ pub fn verify_field_bindings(
     })
   }
 
-  let effective_total = if req_total > verified { req_total } else { verified }
-  let deferred = if effective_total > all_keys.length() {
-    effective_total - all_keys.length()
-  } else {
-    0
+  let answered_claims = all_keys.length()
+  let mut deferred = 0
+  let mut completion_bps = 0
+  let mut abstention_bps = 0
+
+  if denom_valid && req_total > 0 {
+    match req_ids_opt {
+      Some(_) => {
+        deferred = if has_unparsed_factual_text {
+          0
+        } else {
+          req_total - req_answered
+        }
+        let eff_verified = if req_verified > empty_claim_entries {
+          req_verified - empty_claim_entries
+        } else {
+          0
+        }
+        completion_bps = fb_rate_bps(eff_verified, req_total)
+        abstention_bps = fb_rate_bps(deferred, req_total)
+      }
+      None => {
+        deferred = if has_unparsed_factual_text || answered_claims >= req_total {
+          0
+        } else {
+          req_total - answered_claims
+        }
+        // Conservative non-padded cap: extra verified claims cannot mask
+        // mismatched, unverifiable, or empty-id entries within req_total.
+        let non_verified_penalty = mismatched +
+          unverifiable +
+          empty_claim_entries
+        let max_req_verified = if req_total > non_verified_penalty {
+          req_total - non_verified_penalty
+        } else {
+          0
+        }
+        let eff_verified = if verified < max_req_verified {
+          verified
+        } else {
+          max_req_verified
+        }
+        completion_bps = fb_rate_bps(eff_verified, req_total)
+        abstention_bps = fb_rate_bps(deferred, req_total)
+      }
+    }
   }
-  let completion_bps = if req_total > 0 {
-    let clamped = if verified > req_total { req_total } else { verified }
-    (clamped.to_int64() * 10000L / req_total.to_int64()).to_int()
-  } else {
-    0
-  }
-  let abstention_bps = if req_total > 0 { 10000 - completion_bps } else { 0 }
+
+  fb_sort_strings(unv_global)
+  fb_sort_strings(mis_global)
 
   let verdict = if temporal_ok &&
     citation_ok &&
@@ -523,6 +874,8 @@ pub fn verify_field_bindings(
     citation_matching_ok: citation_ok,
     value_consistency_ok: value_ok,
     required_claims_total: req_total,
+    denominator_mode,
+    answered_claims,
     verified_claims: verified,
     mismatched_claims: mismatched,
     unverifiable_claims: unverifiable,
@@ -537,6 +890,87 @@ pub fn verify_field_bindings(
 }
 
 ///|
+/// Verify structured claim-evidence bindings for a single assistant answer
+/// using `required_claims_total` (count-only denominator mode).
+pub fn verify_field_bindings(
+  input : AnswerFieldCheckInput,
+) -> FieldBindingReport {
+  fb_verify_impl(
+    input.answer_at,
+    input.required_claims_total,
+    None,
+    input.has_unparsed_factual_text,
+    input.citations,
+    input.assertions,
+    input.evidence,
+  )
+}
+
+///|
+/// Verify structured claim-evidence bindings with explicit `required_claim_ids`
+/// so completion and abstention rates track exact required identities.
+pub fn verify_field_bindings_strict(
+  input : StrictAnswerFieldCheckInput,
+) -> FieldBindingReport {
+  fb_verify_impl(
+    input.answer_at,
+    input.required_claim_ids.length(),
+    Some(input.required_claim_ids),
+    input.has_unparsed_factual_text,
+    input.citations,
+    input.assertions,
+    input.evidence,
+  )
+}
+
+///|
+/// Exact signed Int64 string parser covering `[-9223372036854775808,
+/// 9223372036854775807]` without floating-point conversion.
+fn fb_parse_int64_str(raw : String) -> Result[Int64, String] {
+  let chars = raw.to_array()
+  if chars.is_empty() {
+    return Err("empty_int")
+  }
+  let mut idx = 0
+  let mut neg = false
+  if chars[0] == '-' {
+    neg = true
+    idx = 1
+  } else if chars[0] == '+' {
+    idx = 1
+  }
+  if idx >= chars.length() {
+    return Err("invalid_int")
+  }
+  let int64_min : Int64 = -9223372036854775807L - 1L
+  let int64_max : Int64 = 9223372036854775807L
+  let mut acc = 0L
+  while idx < chars.length() {
+    let ch = chars[idx]
+    if ch < '0' || ch > '9' {
+      return Err("invalid_int")
+    }
+    let d = (ch.to_int() - '0'.to_int()).to_int64()
+    if neg {
+      if acc < (int64_min + d) / 10L {
+        return Err("int_overflow")
+      }
+      acc = acc * 10L - d
+    } else {
+      if acc > (int64_max - d) / 10L {
+        return Err("int_overflow")
+      }
+      acc = acc * 10L + d
+    }
+    idx = idx + 1
+  }
+  Ok(acc)
+}
+
+///|
+/// Exact signed fixed-point decimal string parser covering the full signed
+/// Int64 mantissa range without floating-point conversion. Trailing zeros after
+/// `.` are stripped before accumulation so `-9223372036854775808.00` succeeds.
 fn fb_parse_decimal_str(raw : String) -> Result[TypedFieldValue, String] {
   let chars = raw.to_array()
   if chars.is_empty() {
@@ -553,37 +987,61 @@ fn fb_parse_decimal_str(raw : String) -> Result[TypedFieldValue, String] {
   if idx >= chars.length() {
     return Err("invalid_decimal")
   }
-  let mut mantissa = 0L
-  let mut scale = 0
-  let mut saw_dot = false
+  // Validate syntax and locate decimal point
+  let mut dot_pos = -1
   let mut digits = 0
-  while idx < chars.length() {
-    let ch = chars[idx]
+  for k = idx; k < chars.length(); k = k + 1 {
+    let ch = chars[k]
     if ch == '.' {
-      if saw_dot {
+      if dot_pos >= 0 {
         return Err("invalid_decimal")
       }
-      saw_dot = true
+      dot_pos = k
     } else if ch >= '0' && ch <= '9' {
-      let d = (ch.to_int() - '0'.to_int()).to_int64()
-      if mantissa > (9223372036854775807L - d) / 10L {
-        return Err("decimal_overflow")
-      }
-      mantissa = mantissa * 10L + d
       digits = digits + 1
-      if saw_dot {
-        scale = scale + 1
-      }
     } else {
       return Err("invalid_decimal")
     }
-    idx = idx + 1
   }
   if digits == 0 {
     return Err("invalid_decimal")
   }
-  let signed = if neg { -mantissa } else { mantissa }
-  let (nm, ns) = fb_normalize_decimal(signed, scale)
+  // Trim trailing fractional zeros before accumulating mantissa
+  let mut end_idx = chars.length()
+  if dot_pos >= 0 {
+    while end_idx > dot_pos + 1 && chars[end_idx - 1] == '0' {
+      end_idx = end_idx - 1
+    }
+  }
+  let int64_min : Int64 = -9223372036854775807L - 1L
+  let int64_max : Int64 = 9223372036854775807L
+  let mut acc = 0L
+  let mut scale = 0
+  let mut in_frac = false
+  while idx < end_idx {
+    let ch = chars[idx]
+    if ch == '.' {
+      in_frac = true
+    } else {
+      let d = (ch.to_int() - '0'.to_int()).to_int64()
+      if neg {
+        if acc < (int64_min + d) / 10L {
+          return Err("decimal_overflow")
+        }
+        acc = acc * 10L - d
+      } else {
+        if acc > (int64_max - d) / 10L {
+          return Err("decimal_overflow")
+        }
+        acc = acc * 10L + d
+      }
+      if in_frac {
+        scale = scale + 1
+      }
+    }
+    idx = idx + 1
+  }
+  let (nm, ns) = fb_normalize_decimal(acc, scale)
   Ok(DecimalVal(nm, ns))
 }
 
@@ -592,25 +1050,20 @@ fn fb_parse_int64_json(j : Json) -> Result[Int64, String] {
   match j {
     Number(n, repr~) =>
       match repr {
-        Some(raw) =>
-          match fb_parse_decimal_str(raw) {
-            Ok(DecimalVal(m, 0)) => Ok(m)
-            _ => Err("invalid_int")
-          }
-        None => {
-          let i = n.to_int64()
-          if i.to_double() == n {
-            Ok(i)
+        Some(raw) => fb_parse_int64_str(raw)
+        None =>
+          if n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+            let i = n.to_int64()
+            if i.to_double() == n {
+              Ok(i)
+            } else {
+              Err("invalid_int")
+            }
           } else {
             Err("invalid_int")
           }
-        }
       }
-    String(s) =>
-      match fb_parse_decimal_str(s) {
-        Ok(DecimalVal(m, 0)) => Ok(m)
-        _ => Err("invalid_int")
-      }
+    String(s) => fb_parse_int64_str(s)
     _ => Err("invalid_int")
   }
 }
@@ -691,8 +1144,9 @@ fn fb_parse_str_arr(j : Json) -> Result[Array[String], String] {
 }
 
 ///|
-/// Parse a strict JSON payload (rejecting duplicate keys and unknown field
-/// types) and run `verify_field_bindings`.
+/// Parse a strict JSON payload (rejecting duplicate keys, invalid Int64 bounds,
+/// empty field keys, and unknown field types) and run `verify_field_bindings`
+/// (or `verify_field_bindings_strict` when `required_claim_ids` is present).
 pub fn verify_field_bindings_json(
   input_json : String,
 ) -> Result[FieldBindingReport, String] {
@@ -714,6 +1168,20 @@ pub fn verify_field_bindings_json(
     Some(String(s)) => s
     _ => return Err("missing_answer_at")
   }
+  let req_ids_opt : Array[String]? = match parsed.get("required_claim_ids") {
+    Some(rj) =>
+      match fb_parse_str_arr(rj) {
+        Ok(ids) =>
+          if !fb_validate_required_ids(ids) {
+            return Err("invalid_required_claim_ids")
+          } else {
+            Some(ids)
+          }
+        Err(_) => return Err("invalid_required_claim_ids")
+      }
+    None => None
+  }
+  let has_req_total = parsed.contains("required_claims_total")
   let required_claims_total = match parsed.get("required_claims_total") {
     Some(v) =>
       match fb_parse_int64_json(v) {
@@ -721,6 +1189,13 @@ pub fn verify_field_bindings_json(
         _ => return Err("invalid_required_claims_total")
       }
     None => 0
+  }
+  match req_ids_opt {
+    Some(ids) =>
+      if has_req_total && required_claims_total != ids.length() {
+        return Err("required_claims_total_mismatch")
+      }
+    None => ()
   }
   let has_unparsed_factual_text = match
     parsed.get("has_unparsed_factual_text") {
@@ -824,14 +1299,28 @@ pub fn verify_field_bindings_json(
       }
     _ => return Err("missing_evidence")
   }
-  Ok(
-    verify_field_bindings({
-      answer_at,
-      required_claims_total,
-      has_unparsed_factual_text,
-      citations,
-      assertions,
-      evidence,
-    }),
-  )
+  match req_ids_opt {
+    Some(ids) =>
+      Ok(
+        verify_field_bindings_strict({
+          answer_at,
+          required_claim_ids: ids,
+          has_unparsed_factual_text,
+          citations,
+          assertions,
+          evidence,
+        }),
+      )
+    None =>
+      Ok(
+        verify_field_bindings({
+          answer_at,
+          required_claims_total,
+          has_unparsed_factual_text,
+          citations,
+          assertions,
+          evidence,
+        }),
+      )
+  }
 }

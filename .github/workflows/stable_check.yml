@@ -107,6 +107,9 @@ jobs:
       - name: Mooncakes package archive & standalone unpack verification
         run: node scripts/verify_package.mjs
 
+      - name: Out-of-repo field-binding consumer & registry separation check
+        run: node scripts/verify_out_of_repo_field_binding_consumer.mjs
+
       - name: Three-library consumer integration verification
         working-directory: integration/consumer
         run: |

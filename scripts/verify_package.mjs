@@ -153,6 +153,22 @@ const hashUnpackedArchive = zPath => {
 const firstCheck = hashUnpackedArchive(zipPath)
 let mooncakesFilesJson = null
 try {
+  if (resolve(firstCheck.d).startsWith(resolve(process.cwd()))) {
+    throw new Error(`Unpacked archive dir must be outside repo root: ${firstCheck.d}`)
+  }
+  const actualUnpackedFiles = []
+  const walk = (dir, prefix = '') => {
+    for (const ent of readdirSync(dir, {withFileTypes: true})) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name
+      if (ent.isDirectory()) walk(join(dir, ent.name), rel)
+      else actualUnpackedFiles.push(rel)
+    }
+  }
+  walk(firstCheck.d)
+  const extraUnpacked = actualUnpackedFiles.filter(f => !listedFiles.includes(f))
+  if (extraUnpacked.length > 0) {
+    throw new Error(`Unexpected extra files inside unpacked archive: ${extraUnpacked.join(', ')}`)
+  }
   if (firstCheck.mismatches.length > 0) {
     throw new Error(`Archive file SHA256 mismatch: ${firstCheck.mismatches.join(', ')}`)
   }

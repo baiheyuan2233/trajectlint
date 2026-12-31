@@ -59,6 +59,7 @@ const steps = [
   ['verify_external (old 8+5)', process.execPath, ['scripts/verify_external.mjs']],
   ['demo_60s', process.execPath, ['scripts/demo_60s.mjs']],
   ['verify_package', process.execPath, ['scripts/verify_package.mjs']],
+  ['verify_out_of_repo_field_binding_consumer', process.execPath, ['scripts/verify_out_of_repo_field_binding_consumer.mjs']],
   ['integration/consumer check', 'moon', ['check', '--target', 'js', '--deny-warn'], resolve(root, 'integration/consumer')],
   ['integration/consumer js', 'moon', ['run', '.', '--target', 'js'], resolve(root, 'integration/consumer')],
   ['integration/consumer wasm-gc', 'moon', ['run', '.', '--target', 'wasm-gc'], resolve(root, 'integration/consumer')],

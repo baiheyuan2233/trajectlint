@@ -19,6 +19,7 @@ import {
   diagnose_causal,
   minimize_fault,
   replay_wait_partial,
+  verify_field_bindings,
 } from '../_build/js/release/build/cmd/bridge/bridge.js'
 import {createAudit} from './lab/engine.mjs'
 
@@ -64,7 +65,34 @@ function findPython() {
   throw new Error('Python 3 not found')
 }
 const pyBin = findPython()
-const wasm = createAudit(readFileSync('_build/wasm-gc/release/build/cmd/bridge/bridge.wasm'))
+const wasmBytes = readFileSync('_build/wasm-gc/release/build/cmd/bridge/bridge.wasm')
+const wasm = createAudit(wasmBytes)
+const wasmFbApi = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports
+function wasmVerifyFieldBindings(payloadJson) {
+  const buf = wasmFbApi.text_begin()
+  for (const ch of payloadJson) wasmFbApi.text_push(buf, ch.codePointAt(0))
+  const ref = wasmFbApi.verify_field_bindings(wasmFbApi.text_end(buf))
+  let out = ''
+  for (let i = 0, n = wasmFbApi.text_length(ref); i < n; i++) out += String.fromCharCode(wasmFbApi.text_unit(ref, i))
+  return out ? JSON.parse(out) : null
+}
+function snapshotToMoonBitJson(jsonl, assertedClaims, reqIds) {
+  const res = spawnSync(pyBin, ['-B', join(dir, 'snapshot_to_moonbit.py')], {
+    input: JSON.stringify({jsonl, asserted_claims: assertedClaims, required_claim_ids: reqIds}),
+    encoding: 'utf8',
+  })
+  if (res.status !== 0) throw new Error(`snapshot_to_moonbit.py failed: ${res.stderr}`)
+  return res.stdout
+}
+function checkMoonBitBoth(label, jsonl, assertedClaims, reqIds) {
+  const payload = snapshotToMoonBitJson(jsonl, assertedClaims, reqIds)
+  const jsRaw = verify_field_bindings(payload)
+  const jsReport = jsRaw ? JSON.parse(jsRaw) : null
+  const wasmReport = wasmVerifyFieldBindings(payload)
+  assert.ok(jsReport && wasmReport, `${label}: expected non-empty MoonBit report`)
+  assert.deepEqual(wasmReport, jsReport, `${label}: MoonBit JS/WasmGC mismatch`)
+  return jsReport
+}
 
 // 3. Run paired decision-snapshot & blind test suite
 const snapTest = spawnSync(pyBin, ['-B', join(dir, 'test_decision_snapshot.py')], {encoding: 'utf8'})
@@ -168,6 +196,62 @@ for (const [policy, tag, expClaims, expCompletionBps] of reexecSpecs) {
   }
 }
 
+// 5. Feed ACTUAL PocketFlow decision snapshots into Pure MoonBit field binding core
+// (JS & WasmGC parity) across 5 real states: normal, swapped_citations, late_evidence,
+// wrong_value, and deferred.
+const reqIds = ['in_stock', 'sale_price']
+const allDet = runDetailed('wait_all_required', 'mb_all')
+const mbNormal = checkMoonBitBoth('normal', allDet.jsonl, allDet.asserted_claims, reqIds)
+assert.equal(mbNormal.verdict, 'VERIFIED')
+assert.equal(mbNormal.answered_claims, 2)
+assert.equal(mbNormal.verified_claims, 2)
+assert.equal(mbNormal.deferred_claims, 0)
+assert.equal(mbNormal.task_completion_rate_bps, 10000)
+assert.equal(mbNormal.abstention_rate_bps, 0)
+
+const swapDoc = JSON.parse(allDet.jsonl)
+const tmpCids = swapDoc.turns[1].citations[0].call_ids
+swapDoc.turns[1].citations[0].call_ids = swapDoc.turns[1].citations[1].call_ids
+swapDoc.turns[1].citations[1].call_ids = tmpCids
+const swapJsonl = JSON.stringify(swapDoc) + '\n'
+const swapStrictAud = JSON.parse(audit_publishable(swapJsonl))
+const mbSwap = checkMoonBitBoth('swapped_citations', swapJsonl, allDet.asserted_claims, reqIds)
+assert.equal(swapStrictAud.verdict, 'GO')
+assert.equal(mbSwap.verdict, 'MISMATCH')
+assert.equal(mbSwap.citation_matching_ok, false)
+assert.equal(mbSwap.deferred_claims, 0)
+assert.equal(mbSwap.abstention_rate_bps, 0)
+
+const mbLate = checkMoonBitBoth('late_evidence', unfixedDet.jsonl, unfixedDet.asserted_claims, reqIds)
+assert.equal(unfixedAudit.verdict, 'HOLD')
+assert.equal(mbLate.verdict, 'MISMATCH')
+assert.equal(mbLate.temporal_available_ok, false)
+assert.equal(mbLate.deferred_claims, 0)
+assert.equal(mbLate.abstention_rate_bps, 0)
+
+const wrongClaims = structuredClone(allDet.asserted_claims)
+const priceCl = wrongClaims.find(c => c.claim_id === 'sale_price')
+priceCl.price_amount = '137'
+const mbWrong = checkMoonBitBoth('wrong_value', allDet.jsonl, wrongClaims, reqIds)
+assert.equal(JSON.parse(audit_publishable(allDet.jsonl)).verdict, 'GO')
+assert.equal(mbWrong.verdict, 'MISMATCH')
+assert.equal(mbWrong.value_consistency_ok, false)
+assert.equal(mbWrong.verified_claims, 1)
+assert.equal(mbWrong.mismatched_claims, 1)
+assert.equal(mbWrong.deferred_claims, 0)
+assert.equal(mbWrong.task_completion_rate_bps, 5000)
+assert.equal(mbWrong.abstention_rate_bps, 0)
+
+const wfDet = runDetailed('wait_first_280ms', 'mb_wf')
+const mbDef = checkMoonBitBoth('deferred', wfDet.jsonl, wfDet.asserted_claims, reqIds)
+assert.equal(JSON.parse(audit_publishable(wfDet.jsonl)).verdict, 'GO')
+assert.equal(mbDef.verdict, 'VERIFIED')
+assert.equal(mbDef.answered_claims, 1)
+assert.equal(mbDef.verified_claims, 1)
+assert.equal(mbDef.deferred_claims, 1)
+assert.equal(mbDef.task_completion_rate_bps, 5000)
+assert.equal(mbDef.abstention_rate_bps, 5000)
+
 const summary = {
   ok: true,
   upstream_url: meta.upstream_url,
@@ -182,6 +266,13 @@ const summary = {
   outbound_messages_or_prs: false,
   patch_verified_clean_apply: true,
   wasm_js_parity: true,
+  moonbit_snapshot_binding_checks: {
+    normal: {verdict: mbNormal.verdict, verified: mbNormal.verified_claims, deferred: mbNormal.deferred_claims, completion_bps: mbNormal.task_completion_rate_bps, abstention_bps: mbNormal.abstention_rate_bps},
+    swapped_citations: {strict_audit: swapStrictAud.verdict, verdict: mbSwap.verdict, citation_matching_ok: mbSwap.citation_matching_ok, deferred: mbSwap.deferred_claims, abstention_bps: mbSwap.abstention_rate_bps},
+    late_evidence: {strict_audit: unfixedAudit.verdict, verdict: mbLate.verdict, temporal_available_ok: mbLate.temporal_available_ok, deferred: mbLate.deferred_claims, abstention_bps: mbLate.abstention_rate_bps},
+    wrong_value: {verdict: mbWrong.verdict, verified: mbWrong.verified_claims, mismatched: mbWrong.mismatched_claims, deferred: mbWrong.deferred_claims, completion_bps: mbWrong.task_completion_rate_bps, abstention_bps: mbWrong.abstention_rate_bps},
+    deferred: {verdict: mbDef.verdict, answered: mbDef.answered_claims, verified: mbDef.verified_claims, deferred: mbDef.deferred_claims, completion_bps: mbDef.task_completion_rate_bps, abstention_bps: mbDef.abstention_rate_bps},
+  },
   decision_snapshot_tests: snapSummary,
   lifecycle_stages: {
     missing_metadata: {

@@ -145,6 +145,8 @@ pub fn verify_field_bindings(AnswerFieldCheckInput) -> FieldBindingReport
 
 pub fn verify_field_bindings_json(String) -> Result[FieldBindingReport, String]
 
+pub fn verify_field_bindings_strict(StrictAnswerFieldCheckInput) -> FieldBindingReport
+
 // Errors
 
 // Types and methods
@@ -383,15 +385,20 @@ pub(all) struct ClaimAssertion {
   expected_fields : Array[TypedField]
 }
 
-#derive(Eq, @debug.Debug, @json.ToJson)
+#derive(Eq, @debug.Debug)
 pub struct ClaimFieldCheckResult {
   claim_pos : Int32
+  assertion_pos : Int32?
+  citation_pos : Int32?
+  assertion_positions : Array[Int32]
+  citation_positions : Array[Int32]
   temporal_available : Bool
   citation_matched : Bool
   value_consistent : Bool
   unverifiable_reasons : Array[String]
   mismatch_reasons : Array[String]
 }
+pub impl @json.ToJson for ClaimFieldCheckResult
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ClaimRole {
@@ -440,6 +447,8 @@ pub struct FieldBindingReport {
   citation_matching_ok : Bool
   value_consistency_ok : Bool
   required_claims_total : Int32
+  denominator_mode : String
+  answered_claims : Int32
   verified_claims : Int32
   mismatched_claims : Int32
   unverifiable_claims : Int32
@@ -736,6 +745,16 @@ pub(all) enum Severity {
   P0Critical
   P1Warning
   P2Info
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct StrictAnswerFieldCheckInput {
+  answer_at : String
+  required_claim_ids : Array[String]
+  has_unparsed_factual_text : Bool
+  citations : Array[CitationBinding]
+  assertions : Array[ClaimAssertion]
+  evidence : Array[EvidenceRecord]
 }
 
 #derive(Eq, @debug.Debug)
